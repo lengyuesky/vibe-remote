@@ -92,7 +92,7 @@ docker compose logs vibe-server
 
 - `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
 - `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
-- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.2` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
 - `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
 
 更新发布镜像时，在部署目录执行 `docker compose up -d --pull always`。Web Push、升级等出站连接使用容器内的 CA 证书。
