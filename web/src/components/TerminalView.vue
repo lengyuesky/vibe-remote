@@ -1,0 +1,133 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { rpc } from '../bridge'
+import { online } from '../catalog'
+import type { Session } from '../groups'
+import { controls, mobile, prefs, report, theme } from '../ui'
+
+const props = defineProps<{
+  hostId: string; session: Session; content: string; offset: number; reset: number; active: boolean; loaded: boolean
+}>()
+const container = ref<HTMLElement>()
+const canWrite = computed(() => online(props.hostId) && props.loaded && controls(props.session) && !['ended', 'interrupted', 'error'].includes(props.session.status))
+const font = computed(() => prefs.terminalFamily.trim() || 'SFMono-Regular, Consolas, Menlo, monospace')
+const palette = computed(() => theme.value === 'dark'
+  ? { background: '#15181d', foreground: '#d6dce7', cursor: '#81bfff', selectionBackground: '#354f75' }
+  : { background: '#ffffff', foreground: '#1d2736', cursor: '#246adb', selectionBackground: '#cbddff' })
+const keys = [
+  { key: 'Esc', data: '\x1b' }, { key: 'Tab', data: '\t' }, { key: 'Ctrl C', data: '\x03' },
+  { key: '↑', data: '\x1b[A' }, { key: '↓', data: '\x1b[B' }, { key: '←', data: '\x1b[D' }, { key: '→', data: '\x1b[C' },
+]
+const fitAddon = new FitAddon()
+let term: Terminal | undefined
+let resizeTimer: number
+let lastSize = ''
+let replaying = false
+let writing = false
+let buffered = ''
+let disposed = false
+
+async function input(data: string) {
+  if (!canWrite.value || replaying || disposed) return
+  buffered += data
+  if (writing) return
+  const { id, epoch } = props.session
+  writing = true
+  try {
+    while (buffered && !disposed && canWrite.value && epoch === props.session.epoch) {
+      const limit = 16 * 1024
+      const splitPair = buffered.length > limit && /[\uD800-\uDBFF]/.test(buffered[limit - 1])
+      const packet = buffered.slice(0, splitPair ? limit - 1 : limit)
+      buffered = buffered.slice(packet.length)
+      await rpc(props.hostId, 'terminal.input', { id, epoch, data: packet })
+    }
+  } catch (error) { report(error) }
+  finally { writing = false; buffered = '' }
+}
+function fit() {
+  if (!term || !container.value?.clientWidth || !container.value.clientHeight) return
+  if (canWrite.value) fitAddon.fit()
+  if (!canWrite.value) {
+    const dims = fitAddon.proposeDimensions()
+    if (dims) term.resize(dims.cols, dims.rows)
+    return
+  }
+  const { cols, rows } = term
+  const { id, epoch } = props.session
+  const next = [epoch, cols, rows].join(':')
+  if (lastSize === next || cols < 2 || rows < 2) return
+  lastSize = next
+  rpc(props.hostId, 'terminal.resize', { id, epoch, cols, rows }).catch(err => {
+    if (canWrite.value && !disposed) { lastSize = ''; report(err) }
+  })
+}
+function scheduleFit() {
+  clearTimeout(resizeTimer)
+  resizeTimer = window.setTimeout(fit, 90)
+}
+const observer = new ResizeObserver(scheduleFit)
+function replay() {
+  if (!term) return
+  replaying = true
+  term.reset()
+  term.write(props.content, () => { replaying = false })
+  lastSize = ''
+  scheduleFit()
+}
+onMounted(() => {
+  if (!container.value) return
+  term = new Terminal({
+    cursorBlink: true, cols: 96, rows: 28, scrollback: 6000, fontFamily: font.value, fontSize: prefs.terminal,
+    theme: palette.value, disableStdin: !canWrite.value, allowProposedApi: false,
+  })
+  term.loadAddon(fitAddon)
+  term.open(container.value)
+  term.onData(input)
+  observer.observe(container.value)
+  replay()
+  if (props.active && canWrite.value && !mobile.value) term.focus()
+})
+watch([() => props.content, () => props.offset, () => props.reset], ([content, offset, id], [prior, oldOffset, oldId]) => {
+  if (!term) return
+  // 主机滚动保留最近的终端内容。越过缓存上限时仅输出新增片段。
+  const from = oldOffset + prior.length - offset
+  if (id !== oldId || from < 0 || from > content.length) replay()
+  else term.write(content.slice(from))
+})
+watch([canWrite, () => props.active], () => {
+  if (!term) return
+  term.options.disableStdin = !canWrite.value
+  if (!canWrite.value) { lastSize = ''; buffered = '' }
+  else if (props.active && !mobile.value) term.focus()
+  scheduleFit()
+})
+watch([font, () => prefs.terminal, palette], () => {
+  if (!term) return
+  term.options.fontFamily = font.value
+  term.options.fontSize = prefs.terminal
+  term.options.theme = palette.value
+  scheduleFit()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(resizeTimer)
+  observer.disconnect()
+  term?.dispose()
+  term = undefined
+})
+</script>
+<template>
+  <div class="terminal-area" :style="{ background: palette.background }">
+    <div ref="container" class="terminal-container" />
+    <div class="terminal-keys" v-if="mobile && canWrite"><button v-for="key in keys" :key="key.key" @pointerdown.prevent @click="input(key.data)">{{ key.key }}</button></div>
+  </div>
+</template>
+<style scoped>
+.terminal-area { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
+.terminal-container { margin: 8px 5px 6px 9px; min-height: 0; flex: 1; overflow: hidden; }
+.terminal-keys { display: flex; flex: none; background: var(--panel); gap: 4px; padding: 5px; }
+.terminal-keys button { flex: 1; min-width: max-content; background: var(--hover); padding: 7px 4px; }
+</style>

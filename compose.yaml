@@ -1,0 +1,25 @@
+services:
+  vibe-server:
+    image: ${VIBE_IMAGE:-vibe-server:local}
+    build: .
+    ports:
+      - "127.0.0.1:${VIBE_PORT:-8787}:8787"
+    environment:
+      VIBE_ORIGIN: ${VIBE_ORIGIN:-http://127.0.0.1:${VIBE_PORT:-8787}}
+      VIBE_PUSH_CONTACT: ${VIBE_PUSH_CONTACT:-mailto:admin@localhost}
+      VIBE_DOCKER: "1"
+      VIBE_UPDATE_URL:
+      VIBE_UPDATE_PUBLIC_KEY:
+    volumes:
+      - data:/data
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=32m
+
+volumes:
+  data:

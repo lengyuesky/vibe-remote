@@ -1,0 +1,387 @@
+//! Claude Code 的原生双向 stream-json 协议与权限回调。
+pub mod history;
+use anyhow::{Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tokio::process::Command;
+use vibe_agent_api::*;
+
+pub struct Claude {
+    session: String,
+    fresh: bool,
+    partials: HashMap<String, String>,
+    text_seen: bool,
+    running: bool,
+}
+
+impl Claude {
+    pub fn new(launch: &Launch) -> Self {
+        Self {
+            session: launch.native_id.clone().unwrap_or_else(id),
+            fresh: launch.native_id.is_none(),
+            partials: HashMap::new(),
+            text_seen: false,
+            running: false,
+        }
+    }
+    fn send(&mut self, input: Input, out: &mut Output) -> Result<()> {
+        let mut content = vec![];
+        if !input.text.is_empty() {
+            content.push(json!({"type":"text","text":input.text}));
+        }
+        let mut total = 0usize;
+        for path in input.attachments {
+            if let Some(media) = image_type(&path) {
+                let data = std::fs::read(&path)?;
+                total += data.len();
+                ensure!(total <= 16 * 1024 * 1024, "本轮图片总大小超过 16 MiB");
+                content.push(json!({"type":"image","source":{"type":"base64","media_type":media,"data":STANDARD.encode(data)}}));
+            } else {
+                content.push(json!({"type":"text","text":format!("附件路径：{path}")}));
+            }
+        }
+        if !self.running {
+            self.text_seen = false;
+            self.partials.clear();
+        }
+        self.running = true;
+        out.send(json!({"type":"user","uuid":input.id,"session_id":self.session,"parent_tool_use_id":null,
+            "message":{"role":"user","content":content}}));
+        Ok(())
+    }
+    fn result(&mut self, frame: &Value, out: &mut Output) {
+        let usage = &frame["usage"];
+        let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+        let input = count("input_tokens")
+            + count("cache_creation_input_tokens")
+            + count("cache_read_input_tokens");
+        let output = count("output_tokens");
+        let context = frame["modelUsage"]
+            .as_object()
+            .and_then(|models| models.values().find_map(|m| m["contextWindow"].as_u64()));
+        out.emit(Event::Usage(
+            json!({"input":input,"output":output,"total":input+output,"context":context}),
+        ));
+        self.running = false;
+        if frame["is_error"] == true || frame["subtype"] != "success" {
+            let reason = if let Some(code) = frame["api_error_status"].as_u64() {
+                format!("Claude Code 模型请求失败，HTTP {code}。请在主机核对原生登录和路由。")
+            } else if !array(&frame["errors"]).is_empty() {
+                clipped(&frame["errors"].to_string(), 2048)
+            } else {
+                clipped(
+                    frame["result"].as_str().unwrap_or("Claude Code 回合失败"),
+                    2048,
+                )
+            };
+            out.emit(Event::Failed(reason));
+            return;
+        }
+        let text = str_at(frame, "result");
+        if !self.text_seen && !text.is_empty() {
+            out.message(Message::new("assistant", text));
+        }
+        out.emit(Event::Finished);
+    }
+    fn review(req: &Value) -> String {
+        let mut remaining = req["input"].clone();
+        let Some(fields) = remaining.as_object_mut() else {
+            return String::new();
+        };
+        let mut lines = Vec::new();
+        if let Some(description) = req["description"].as_str().filter(|s| !s.is_empty()) {
+            lines.push(description.to_owned());
+        }
+        for (key, label) in [
+            ("file_path", "文件"),
+            ("path", "目录"),
+            ("command", "命令"),
+            ("old_string", "替换前"),
+            ("new_string", "替换后"),
+            ("content", "写入内容"),
+        ] {
+            if let Some(value) = fields.get(key).and_then(Value::as_str) {
+                lines.push(format!("{label}\n{value}"));
+                fields.remove(key);
+            }
+        }
+        if !fields.is_empty() {
+            lines.push(serde_json::to_string_pretty(fields).unwrap_or_default());
+        }
+        if lines.is_empty() {
+            lines.push("Claude Code 未提供本次工具调用的参数，请核对会话中的工具信息。".to_owned());
+        }
+        lines.join("\n\n")
+    }
+    fn request(frame: Value, out: &mut Output) {
+        let req = &frame["request"];
+        let request_id = &frame["request_id"];
+        let input = &req["input"];
+        let detail = Self::review(req);
+        if req["subtype"] != "can_use_tool" || !input.is_object() || detail.len() > 80 * 1024 {
+            out.send(json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"Unsupported or oversized approval request"}}));
+            out.message(Message::new(
+                "system",
+                "Claude Code 请求类型或大小超出可审批范围，操作已拒绝。",
+            ));
+            return;
+        }
+        let mut questions = vec![];
+        if req["tool_name"] == "AskUserQuestion" {
+            for q in array(&input["questions"]) {
+                let question = str_at(q, "question");
+                questions.push(Question {
+                    id: question.into(),
+                    text: question.into(),
+                    multi: q["multiSelect"] == true,
+                    options: array(&q["options"])
+                        .iter()
+                        .map(|o| str_at(o, "label").into())
+                        .collect(),
+                });
+            }
+        }
+        let title = str_at(req, "tool_name").to_owned();
+        out.emit(Event::Request(Approval {
+            id: id(),
+            title,
+            detail,
+            questions,
+            request: frame,
+        }));
+    }
+    fn answer(reply: Answer) -> Value {
+        let frame = reply.request;
+        let mut input = frame["request"]["input"].clone();
+        let decision = if reply.allow {
+            if frame["request"]["tool_name"] == "AskUserQuestion" {
+                let mut answers = json!({});
+                for (question, values) in reply.answers {
+                    answers[question] = json!(values.join(", "));
+                }
+                input["answers"] = answers;
+            }
+            json!({"behavior":"allow","updatedInput":input})
+        } else {
+            json!({"behavior":"deny","message":"用户拒绝此次操作"})
+        };
+        json!({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":decision}})
+    }
+}
+
+impl Adapter for Claude {
+    fn start(&self, launch: &Launch, out: &mut Output) -> Result<Command> {
+        let mut command = Command::new(&launch.program);
+        command.args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-prompt-tool",
+            "stdio",
+        ]);
+        if launch.stream {
+            command.arg("--include-partial-messages");
+        }
+        command
+            .arg(if self.fresh {
+                "--session-id"
+            } else {
+                "--resume"
+            })
+            .arg(&self.session);
+        for (flag, value) in [
+            ("--model", &launch.options.model),
+            ("--permission-mode", &launch.options.permission),
+            ("--effort", &launch.options.effort),
+        ] {
+            if !value.is_empty() {
+                command.arg(flag).arg(value);
+            }
+        }
+        out.send(json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}));
+        Ok(command)
+    }
+    fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
+        match action {
+            Action::Send(input)|Action::Steer(input)=> self.send(input,out)?,
+            Action::Answer(reply)=>out.send(Self::answer(reply)),
+            Action::Interrupt=>out.send(json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}})),
+            Action::Compact=>self.send(Input{id:id(),text:"/compact".into(),attachments:vec![]},out)?,
+            Action::Revert(_)=>bail!("本机 Claude Code 暂无结构化回退接口"),
+        }
+        Ok(())
+    }
+    fn frame(&mut self, frame: Value, out: &mut Output) -> Result<()> {
+        let subtype = str_at(&frame, "subtype");
+        let assistant = str_at(&frame, "parent_tool_use_id");
+        match str_at(&frame, "type") {
+            "control_request" => Self::request(frame, out),
+            "control_cancel_request" => out.emit(Event::Resolved(frame["request_id"].clone())),
+            "control_response" => {
+                let response = &frame["response"];
+                if response["request_id"] == "init" {
+                    ensure!(
+                        response["subtype"] == "success",
+                        "Claude Code 初始化被拒绝，请核对原生版本和登录"
+                    );
+                    let meta = &response["response"];
+                    out.emit(Event::Features("models", names(&meta["models"], "value")));
+                    out.emit(Event::Features(
+                        "commands",
+                        names(&meta["commands"], "name"),
+                    ));
+                    out.emit(Event::Ready(self.session.clone()));
+                } else if response["request_id"] == "stop" && response["subtype"] != "success" {
+                    out.message(Message::new(
+                        "system",
+                        "Claude Code 未确认停止请求，请检查任务状态。",
+                    ));
+                }
+            }
+            "system" if subtype == "init" => {
+                ensure!(
+                    frame["session_id"]
+                        .as_str()
+                        .is_none_or(|sid| sid == self.session),
+                    "Claude Code 返回的会话编号已变化，请核实原生历史"
+                );
+                out.emit(Event::Features("mcp", names(&frame["mcp_servers"], "name")));
+                out.emit(Event::Features("skills", names(&frame["skills"], "name")));
+                if frame["slash_commands"].is_array() {
+                    out.emit(Event::Features(
+                        "commands",
+                        names(&frame["slash_commands"], "name"),
+                    ));
+                }
+            }
+            "system" if matches!(subtype, "task_started" | "task_notification") => {
+                let name = str_at(&frame, "task_id");
+                out.emit(Event::Background(name.into(), subtype == "task_started"));
+                out.message(
+                    Message::new("tool", str_at(&frame, "description"))
+                        .title("后台任务")
+                        .identified(name),
+                );
+            }
+            "stream_event" => {
+                let event = &frame["event"];
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    let text = str_at(&event["delta"], "text");
+                    let msg_id = self
+                        .partials
+                        .entry(assistant.to_owned())
+                        .or_insert_with(id)
+                        .clone();
+                    out.emit(Event::Delta {
+                        id: msg_id,
+                        role: "assistant",
+                        text: text.to_owned(),
+                    });
+                    self.text_seen = true;
+                }
+            }
+            "assistant" | "user" => {
+                if frame["is_api_error_message"] == true {
+                    return Ok(());
+                }
+                for mut message in messages(&frame) {
+                    if message.role == "assistant" {
+                        if let Some(message_id) = self.partials.remove(assistant) {
+                            message.id = message_id;
+                        }
+                        self.text_seen = true;
+                    }
+                    if message.role != "user" {
+                        out.message(message);
+                    }
+                }
+            }
+            "result" => self.result(&frame, out),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn names(items: &Value, key: &str) -> Vec<String> {
+    array(items)
+        .iter()
+        .filter_map(|v| v.as_str().or(v[key].as_str()))
+        .map(String::from)
+        .collect()
+}
+
+fn messages(frame: &Value) -> Vec<Message> {
+    let role = str_at(frame, "type");
+    if !matches!(role, "user" | "assistant") || frame["isMeta"] == true {
+        return vec![];
+    }
+    let content = &frame["message"]["content"];
+    if let Some(text) = content.as_str() {
+        return vec![Message::new(role, text).identified(str_at(frame, "uuid"))];
+    }
+    let mut messages = vec![];
+    for block in array(content) {
+        let message = match str_at(block, "type") {
+            "text" => Message::new(role, str_at(block, "text")),
+            "tool_use" => {
+                Message::new("tool", &block["input"].to_string()).title(str_at(block, "name"))
+            }
+            "tool_result" => {
+                let text = block["content"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        array(&block["content"])
+                            .iter()
+                            .map(|s| str_at(s, "text"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                Message::new("tool", &text).title(if block["is_error"] == true {
+                    "工具失败"
+                } else {
+                    "工具结果"
+                })
+            }
+            "image" => Message::new(role, "[图片]"),
+            _ => continue,
+        };
+        if !message.text.is_empty() {
+            messages.push(message);
+        }
+    }
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ask_user_output_keeps_id_and_original_input() {
+        let request = json!({"request_id":"abc","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"平台","multiSelect":true}]}}});
+        let reply = Claude::answer(Answer {
+            request,
+            allow: true,
+            answers: [("平台".into(), vec!["macOS".into(), "Linux".into()])].into(),
+        });
+        assert_eq!(reply["response"]["request_id"], "abc");
+        let input = &reply["response"]["response"]["updatedInput"];
+        assert_eq!(input["questions"][0]["question"], "平台");
+        assert_eq!(input["answers"]["平台"], "macOS, Linux");
+    }
+    #[test]
+    fn unknown_control_is_not_approved() {
+        let mut out = Output::default();
+        Claude::request(
+            json!({"request_id":"r1","request":{"subtype":"unknown"}}),
+            &mut out,
+        );
+        assert_eq!(out.frames[0]["response"]["subtype"], "error");
+    }
+}

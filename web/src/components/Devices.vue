@@ -1,0 +1,122 @@
+<script setup lang="ts">
+import { nextTick, ref } from 'vue'
+import { Check, ChevronDown, ChevronRight, Copy, Globe, Laptop, Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { approve, refresh, rename, revoke, state } from '../bridge'
+import { hosts, pendingHosts, requests } from '../catalog'
+import { show, view } from '../bench'
+import { alertUser, copyText, date, report } from '../ui'
+import HostInfo from './HostInfo.vue'
+const expanded = ref('')
+const authorizing = ref('')
+const selected = ref<string[]>([])
+const hours = ref(0)
+const busy = ref(false)
+const editing = ref(false)
+function expand(id: string) { expanded.value = expanded.value === id ? '' : id }
+function beginApproval(id: string) {
+  const browser = state.browsers.find(b => b.id === id)
+  selected.value = [...(browser?.hosts || [])]
+  editing.value = browser?.status === 'trusted'
+  hours.value = browser?.expires ? -1 : 0
+  authorizing.value = authorizing.value === id ? '' : id
+  if (authorizing.value && editing.value) {
+    nextTick(() => document.getElementById('edit-grant')?.scrollIntoView({ block: 'nearest' }))
+  }
+}
+async function run(action: () => Promise<void>) {
+  busy.value = true
+  try { await action() }
+  catch (err) { report(err) }
+  finally { busy.value = false }
+}
+function edit(id: string, current: string) {
+  const name = prompt('设备名称', current)?.trim()
+  if (name && name !== current) run(() => rename(id, name))
+}
+function remove(id: string, name: string) {
+  if (confirm('撤销“' + name + '”的访问权限并断开连接？')) run(() => revoke(id))
+}
+function confirmBrowser(id: string) {
+  run(async () => {
+    await approve(id, selected.value, hours.value, editing.value)
+    authorizing.value = ''
+    alertUser('授权已提交，等待主机同步')
+  })
+}
+</script>
+<template>
+  <div class="stack devices">
+    <div class="row spread wrap">
+      <span class="row muted"><i class="dot" :class="{ online: state.connected }" />{{ state.connected ? '已连接服务端' : '服务端离线' }}</span>
+      <div class="row">
+        <button class="icon" title="刷新设备" aria-label="刷新设备" :disabled="busy" @click="run(refresh)"><RefreshCw :class="{ spin: busy }" /></button>
+        <button v-if="state.admin" class="btn primary small" :disabled="!state.connected" @click="show('pair')"><Plus />{{ pendingHosts.length ? '确认主机配对' : '添加主机' }}</button>
+      </div>
+    </div>
+    <template v-if="state.admin">
+      <strong v-if="authorizing && editing" class="row">调整主机授权</strong>
+      <strong v-else-if="requests.length" class="row warning"><ShieldAlert />等待授权的浏览器</strong>
+      <div class="box stack" v-for="b in state.browsers.filter(b => b.status === 'pending' || b.id === authorizing)" :key="b.id">
+        <div class="row"><Globe /><strong class="grow ellipsis">{{ b.name }}</strong><button v-if="b.status === 'pending'" class="btn small danger" :disabled="busy" @click="remove(b.id,b.name)">拒绝</button><button class="btn small" @click="beginApproval(b.id)">{{ authorizing === b.id ? '收起' : '核对指纹' }}</button></div>
+        <template v-if="authorizing === b.id">
+          <p id="edit-grant" class="small muted">{{ b.status === 'pending' ? '与新浏览器显示的指纹核对一致后，选择允许访问的主机。' : '保存后该浏览器会重新连接，只能访问选中的主机。' }}</p>
+          <code class="accent">{{ b.fingerprint }}</code>
+          <div>
+            <label v-for="h in hosts" :key="h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
+            <span v-if="!hosts.length" class="muted">请先添加一台主机。</span>
+          </div>
+          <div class="row">
+            <select class="control grow" aria-label="有效期" v-model.number="hours"><option v-if="b.expires" :value="-1">至 {{ date(b.expires) }}</option><option :value="0">长期有效</option><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="168">7 天</option></select>
+            <button class="btn primary" :disabled="busy || !selected.length || !state.connected" @click="confirmBrowser(b.id)"><Check />确认授权</button>
+          </div>
+        </template>
+      </div>
+    </template>
+    <strong>开发主机 · {{ hosts.length }}</strong>
+    <p class="muted small" v-if="!hosts.length">{{ state.admin ? '添加安装有 Agent 的主机后即可开始开发。' : '等待管理员对主机授权。' }}</p>
+    <div class="box stack" v-for="h in hosts" :key="h.id">
+      <div class="row">
+        <button class="row grow expand" @click="expand(h.id)">
+          <Laptop /><strong class="ellipsis">{{ h.name }}</strong><i class="dot" :class="{ online: h.ready }" />
+          <span class="small muted">{{ h.ready ? (h.latency != null ? h.latency + ' ms' : '在线') : h.online ? '连接中' : '离线' }}</span>
+          <ChevronDown v-if="expanded === h.id" /><ChevronRight v-else />
+        </button>
+        <template v-if="state.admin">
+          <button class="icon" :disabled="!state.connected" title="重命名" @click="edit(h.id,h.name)"><Pencil /></button>
+          <button class="icon danger" :disabled="!state.connected" title="移除主机" @click="remove(h.id,h.name)"><Trash2 /></button>
+        </template>
+      </div>
+      <div v-if="h.error" class="note error">{{ h.error }}</div>
+      <template v-if="expanded === h.id">
+        <div class="row"><code class="grow muted small">{{ h.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(h.fingerprint)"><Copy /></button></div>
+        <span v-if="h.expires" class="small muted">授权至 {{ date(h.expires) }}</span>
+        <HostInfo :id="h.id" />
+      </template>
+    </div>
+    <strong>可信浏览器</strong>
+    <div class="box stack" v-for="b in state.browsers.filter(item => item.status === 'trusted')" :key="b.id">
+      <div class="row">
+        <button class="row grow expand" @click="expand(b.id)"><Globe /><strong class="ellipsis">{{ b.name }}</strong><span v-if="state.id === b.id" class="chip">当前浏览器</span><ChevronDown v-if="expanded === b.id" /><ChevronRight v-else /></button>
+        <template v-if="state.admin">
+          <button class="icon" :disabled="!state.connected" title="重命名" @click="edit(b.id,b.name)"><Pencil /></button>
+          <button v-if="state.id !== b.id" class="icon danger" :disabled="!state.connected" title="撤销浏览器" @click="remove(b.id,b.name)"><Trash2 /></button>
+        </template>
+      </div>
+      <div v-if="expanded === b.id" class="stack small muted">
+        <div class="row"><code class="grow">{{ b.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(b.fingerprint)"><Copy /></button></div>
+        <span v-if="b.hosts?.length">已授权 {{ b.hosts.map(id => hosts.find(h => h.id === id)?.name || id).join('、') }}</span>
+        <span>{{ date(b.created) }} 添加 · {{ b.expires ? '授权至 ' + date(b.expires) : '长期有效' }}</span>
+        <button v-if="state.admin && b.id !== state.id" class="btn small" :disabled="busy || !state.connected" @click="beginApproval(b.id)">调整主机授权</button>
+      </div>
+    </div>
+    <div v-if="!state.browsers.some(b => b.id === state.id)" class="box stack"><span class="row"><Globe />当前浏览器</span><code>{{ state.fingerprint }}</code></div>
+    <button v-if="view.screen === 'devices' && view.dialog !== 'devices'" class="btn" @click="show('settings')">偏好设置与通知</button>
+  </div>
+</template>
+<style scoped>
+.devices { overflow-wrap: anywhere; }
+.expand { text-align: left; padding: 5px 0; }
+.expand:hover { color: var(--accent); }
+.expand > .small { white-space: nowrap; }
+.devices .box { gap: 9px; padding: 10px 13px; }
+</style>

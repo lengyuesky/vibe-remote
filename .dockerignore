@@ -1,0 +1,14 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!web/
+!web/index.html
+!web/dist/
+!web/dist/**
+**/.DS_Store
+**/target/
+**/*.sqlite*
+**/*.pem
+**/*.key

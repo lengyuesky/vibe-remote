@@ -1,0 +1,413 @@
+//! Codex 稳定 JSONL 子集。单个 app-server 承载一个活动会话，进程间互不影响。
+pub mod history;
+mod items;
+mod permissions;
+mod review;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tokio::process::Command;
+use vibe_agent_api::*;
+
+pub fn initialize() -> Value {
+    json!({"method":"initialize", "id":"init", "params":{
+        "clientInfo":{"name":"vibe_remote", "title":"Vibe Remote", "version":env!("CARGO_PKG_VERSION")}
+    }})
+}
+
+pub struct Codex {
+    launch: Launch,
+    thread_id: String,
+    turn_id: Option<String>,
+    last_completed: Option<String>,
+    stop_on_start: bool,
+    starting: bool,
+    steer: HashMap<String, Input>,
+    reviews: review::Reviews,
+    revert: usize,
+    compacting: bool,
+}
+
+impl Codex {
+    pub fn new(launch: Launch) -> Self {
+        Self {
+            launch,
+            thread_id: String::new(),
+            turn_id: None,
+            last_completed: None,
+            stop_on_start: false,
+            starting: false,
+            steer: HashMap::new(),
+            reviews: review::Reviews::default(),
+            revert: 0,
+            compacting: false,
+        }
+    }
+    fn open(&self) -> Value {
+        let mut params = json!({"cwd":self.launch.cwd});
+        let options = &self.launch.options;
+        if !options.model.is_empty() {
+            params["model"] = json!(options.model);
+        }
+        if !options.permission.is_empty() {
+            params["approvalPolicy"] = json!(options.permission);
+        }
+        if !options.sandbox.is_empty() {
+            params["sandbox"] = json!(options.sandbox);
+        }
+        let method = if let Some(native_id) = &self.launch.native_id {
+            params["threadId"] = json!(native_id);
+            params["excludeTurns"] = json!(true);
+            if self.launch.fork {
+                "thread/fork"
+            } else {
+                "thread/resume"
+            }
+        } else {
+            "thread/start"
+        };
+        json!({"id":"open", "method":method, "params":params})
+    }
+    fn started(&mut self, turn: &Value, out: &mut Output) -> Result<()> {
+        let Some(turn_id) = turn["id"].as_str() else {
+            return Ok(());
+        };
+        if self.last_completed.as_deref() == Some(turn_id) {
+            return Ok(());
+        }
+        self.starting = false;
+        self.turn_id = Some(turn_id.to_string());
+        if std::mem::take(&mut self.stop_on_start) {
+            self.input(Action::Interrupt, out)?;
+        }
+        Ok(())
+    }
+    fn response(&mut self, frame: &Value, out: &mut Output) -> Result<()> {
+        let key = str_at(frame, "id");
+        if let Some(input) = self.steer.remove(key) {
+            if frame["error"].is_object() {
+                out.emit(Event::SteerRejected(input));
+            } else {
+                out.emit(Event::SteerAccepted(input));
+            }
+            return Ok(());
+        }
+        let result = &frame["result"];
+        if frame["error"].is_object() {
+            let reason = clipped(str_at(&frame["error"], "message"), 2048);
+            match key {
+                "init" | "open" => bail!("Codex 启动或续聊失败。{reason}"),
+                "models" | "skills" | "mcp" => {}
+                "stop" => out.message(Message::new(
+                    "system",
+                    &format!("停止请求未确认，请核查当前回合。{reason}"),
+                )),
+                _ => {
+                    self.starting = false;
+                    self.stop_on_start = false;
+                    self.compacting = false;
+                    out.emit(Event::Failed(reason));
+                }
+            }
+            return Ok(());
+        }
+        match key {
+            "init" => {
+                out.send(json!({"method":"initialized","params":{}}));
+                out.send(self.open());
+            }
+            "open" => {
+                let thread = &result["thread"];
+                self.thread_id = thread["id"]
+                    .as_str()
+                    .context("Codex 未返回线程 ID")?
+                    .to_owned();
+                ensure!(
+                    self.launch.fork
+                        || self
+                            .launch
+                            .native_id
+                            .as_ref()
+                            .is_none_or(|id| id == &self.thread_id),
+                    "恢复线程 ID 不匹配"
+                );
+                ensure!(
+                    thread["status"]["type"] != "active",
+                    "该线程由其他进程运行中，请先结束原会话"
+                );
+                out.emit(Event::Ready(self.thread_id.clone()));
+                out.send(json!({"id":"models","method":"model/list","params":{}}));
+                out.send(json!({"id":"skills","method":"skills/list","params":{"cwds":[self.launch.cwd]}}));
+                out.send(json!({"id":"mcp","method":"mcpServerStatus/list","params":{}}));
+            }
+            "models" | "mcp" | "skills" => {
+                let entries = array(&result["data"]);
+                let names = match key {
+                    "models" => entries
+                        .iter()
+                        .filter_map(|e| e["model"].as_str())
+                        .map(String::from)
+                        .collect(),
+                    "skills" => entries
+                        .iter()
+                        .flat_map(|e| array(&e["skills"]))
+                        .filter_map(|s| s["name"].as_str())
+                        .map(String::from)
+                        .collect(),
+                    _ => entries
+                        .iter()
+                        .filter_map(|e| e["name"].as_str())
+                        .map(String::from)
+                        .collect(),
+                };
+                out.emit(Event::Features(
+                    match key {
+                        "models" => "models",
+                        "skills" => "skills",
+                        _ => "mcp",
+                    },
+                    names,
+                ));
+            }
+            "turn" => self.started(&result["turn"], out)?,
+            "listRevert" => {
+                if let Some(turn) = array(&result["data"]).get(self.revert.saturating_sub(1)) {
+                    out.send(json!({"id":"revert", "method":"thread/revert","params":{"threadId":self.thread_id,"beforeTurnId":turn["id"]}}));
+                } else {
+                    out.emit(Event::Failed("指定的回退轮数超出原生会话历史".into()));
+                }
+            }
+            "revert" => {
+                out.emit(Event::Reverted(self.revert));
+                out.emit(Event::Finished);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn user_input(input: &Input) -> Vec<Value> {
+    let mut parts = vec![];
+    if !input.text.is_empty() {
+        parts.push(json!({"type":"text", "text":input.text,"text_elements":[]}));
+    }
+    for path in &input.attachments {
+        if image_type(path).is_some() {
+            parts.push(json!({"type":"localImage", "path":path}));
+        } else {
+            parts.push(
+                json!({"type":"text","text":format!("\n附件路径：{path}"),"text_elements":[]}),
+            );
+        }
+    }
+    parts
+}
+
+impl Adapter for Codex {
+    fn start(&self, launch: &Launch, out: &mut Output) -> Result<Command> {
+        let mut command = Command::new(&launch.program);
+        command.arg("app-server");
+        out.send(initialize());
+        Ok(command)
+    }
+    fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
+        let mut params = json!({"threadId":self.thread_id});
+        let (id, method) = match action {
+            Action::Answer(answer) => {
+                self.reviews.resolved(&answer.request["id"]);
+                out.send(permissions::response(answer)?);
+                return Ok(());
+            }
+            Action::Send(input) => {
+                self.starting = true;
+                params["input"] = json!(user_input(&input));
+                params["clientUserMessageId"] = json!(input.id);
+                if !self.launch.options.effort.is_empty() {
+                    params["effort"] = json!(self.launch.options.effort);
+                }
+                ("turn".to_owned(), "turn/start")
+            }
+            Action::Steer(input) => {
+                let Some(turn) = &self.turn_id else {
+                    out.emit(Event::SteerRejected(input));
+                    return Ok(());
+                };
+                params["expectedTurnId"] = json!(turn);
+                params["input"] = json!(user_input(&input));
+                params["clientUserMessageId"] = json!(input.id);
+                let key = id();
+                self.steer.insert(key.clone(), input);
+                (key, "turn/steer")
+            }
+            Action::Interrupt => {
+                let Some(turn) = &self.turn_id else {
+                    self.stop_on_start = self.starting || self.compacting;
+                    return Ok(());
+                };
+                params["turnId"] = json!(turn);
+                ("stop".to_owned(), "turn/interrupt")
+            }
+            Action::Compact => {
+                self.compacting = true;
+                ("compact".to_owned(), "thread/compact/start")
+            }
+            Action::Revert(n) => {
+                self.revert = n;
+                params["limit"] = json!(n);
+                params["sortDirection"] = json!("desc");
+                params["itemsView"] = json!("notLoaded");
+                ("listRevert".to_owned(), "thread/turns/list")
+            }
+        };
+        out.send(json!({"id":id,"method":method,"params":params}));
+        Ok(())
+    }
+    fn frame(&mut self, frame: Value, out: &mut Output) -> Result<()> {
+        let Some(method) = frame["method"].as_str() else {
+            return self.response(&frame, out);
+        };
+        let p = &frame["params"];
+        if frame.get("id").is_some() {
+            permissions::request(frame, &mut self.reviews, out);
+            return Ok(());
+        }
+        if let Some(tid) = p["threadId"].as_str()
+            && !self.thread_id.is_empty()
+            && tid != self.thread_id
+        {
+            if method == "thread/status/changed" || method == "thread/closed" {
+                let active = method != "thread/closed"
+                    && !matches!(
+                        str_at(&p["status"], "type"),
+                        "idle" | "notLoaded" | "systemError"
+                    );
+                out.emit(Event::Background(format!("thread-{tid}"), active));
+            }
+            return Ok(());
+        }
+        match method {
+            "turn/started" => self.started(&p["turn"], out)?,
+            "turn/completed" => {
+                if self
+                    .turn_id
+                    .as_deref()
+                    .is_some_and(|id| p["turn"]["id"] != id)
+                    || self
+                        .last_completed
+                        .as_deref()
+                        .is_some_and(|id| p["turn"]["id"] == id)
+                {
+                    return Ok(());
+                }
+                self.last_completed = p["turn"]["id"].as_str().map(str::to_owned);
+                self.reviews.clear();
+                self.turn_id = None;
+                self.starting = false;
+                self.stop_on_start = false;
+                self.compacting = false;
+                if p["turn"]["status"] == "failed" {
+                    out.emit(Event::Failed(
+                        p["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex 回合失败")
+                            .to_owned(),
+                    ));
+                } else {
+                    out.emit(Event::Finished);
+                }
+            }
+            "thread/compacted" if self.compacting && self.turn_id.is_none() => {
+                self.compacting = false;
+                out.emit(Event::Finished);
+            }
+            "thread/tokenUsage/updated" => {
+                let total = &p["tokenUsage"]["total"];
+                out.emit(Event::Usage(json!({"input":total["inputTokens"],"output":total["outputTokens"],"total":total["totalTokens"],"context":p["tokenUsage"]["modelContextWindow"]})));
+            }
+            "serverRequest/resolved" => {
+                self.reviews.resolved(&p["requestId"]);
+                out.emit(Event::Resolved(p["requestId"].clone()));
+            }
+            "item/fileChange/patchUpdated" => {
+                let item = json!({"id":p["itemId"],"type":"fileChange","changes":p["changes"]});
+                self.reviews.record(p, &item, out);
+                if let Some(message) = items::message(&item) {
+                    out.message(message);
+                }
+            }
+            "item/started" | "item/completed" => {
+                let item = &p["item"];
+                let complete = method == "item/completed";
+                if complete {
+                    self.reviews.remove(p);
+                } else {
+                    self.reviews.record(p, item, out);
+                }
+                if item["type"] == "commandExecution" || item["type"] == "collabAgentToolCall" {
+                    out.emit(Event::Background(
+                        str_at(item, "id").to_owned(),
+                        !complete || item["status"] == "inProgress",
+                    ));
+                }
+                // spawnAgent 工具调用已结束时，子任务仍可能在运行。
+                if item["type"] == "collabAgentToolCall" && complete {
+                    for tid in array(&item["receiverThreadIds"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                    {
+                        let state = str_at(&item["agentsStates"][tid], "status");
+                        let alive = !matches!(
+                            state,
+                            "completed" | "interrupted" | "errored" | "shutdown" | "notFound"
+                        );
+                        out.emit(Event::Background(format!("thread-{tid}"), alive));
+                    }
+                }
+                if item["type"] != "userMessage"
+                    && let Some(message) = items::message(item)
+                {
+                    out.message(message);
+                }
+            }
+            "turn/diff/updated" => {
+                let diff = str_at(p, "diff");
+                if !diff.is_empty() {
+                    out.message(
+                        Message::new("tool", diff)
+                            .title("Diff")
+                            .identified(&format!("diff-{}", str_at(p, "turnId"))),
+                    );
+                }
+            }
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta" => {
+                let role = match method {
+                    "item/reasoning/summaryTextDelta" => "reasoning",
+                    "item/agentMessage/delta" | "item/plan/delta" => "assistant",
+                    _ => "tool",
+                };
+                out.emit(Event::Delta {
+                    id: str_at(p, "itemId").to_owned(),
+                    role,
+                    text: str_at(p, "delta").into(),
+                });
+            }
+            "error" => {
+                let text = str_at(&p["error"], "message");
+                if !text.is_empty() {
+                    out.message(Message::new("system", text));
+                }
+            }
+            "thread/closed" if p["threadId"] == self.thread_id => {
+                bail!("原生线程已卸载，请按原会话续聊")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

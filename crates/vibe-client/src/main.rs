@@ -1,0 +1,298 @@
+mod link;
+mod runtime;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use url::Url;
+use vibe_protocol::{
+    Enrollment, Grant, VERSION, check_url, fingerprint, lock_dir, private_dir, save_private,
+    update::{UpdateOptions, Updater},
+};
+
+#[derive(Parser)]
+#[command(version, about = "Vibe Remote · 接入本机的原版开发工具")]
+struct Options {
+    #[arg(long, global = true, env = "VIBE_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    updates: UpdateOptions,
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// 用网页生成的短码配对并运行
+    Connect {
+        url: Url,
+        #[arg(long)]
+        code: String,
+        /// 可信浏览器指纹
+        #[arg(long)]
+        verify: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        access: Access,
+        /// 用新主机登记替换本机绑定
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 自动重连已绑定的服务端
+    Run,
+    /// 在本机核对并恢复某浏览器对本主机的访问
+    Approve { browser: String },
+    /// 替换允许范围和程序列表。下次启动时生效
+    Configure {
+        #[command(flatten)]
+        access: Access,
+    },
+    /// 查看本机绑定和目录范围
+    Status,
+}
+#[derive(Args)]
+struct Access {
+    /// 可重复。默认使用当前目录
+    #[arg(long="root",conflicts_with_all=["home_dir","all_dirs"])]
+    roots: Vec<PathBuf>,
+    /// 授权用户主目录
+    #[arg(long, conflicts_with = "all_dirs")]
+    home_dir: bool,
+    /// 授权当前用户可访问的全部目录
+    #[arg(long)]
+    all_dirs: bool,
+    /// 启用普通 Shell
+    #[arg(long)]
+    shell: bool,
+    /// 额外原生终端程序，如 --program mycli=/usr/local/bin/mycli
+    #[arg(long = "program")]
+    programs: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Config {
+    url: String,
+    id: String,
+    token: String,
+    name: String,
+    secret: String,
+    key: String,
+    owner: Grant,
+    roots: Vec<PathBuf>,
+    shell: bool,
+    programs: BTreeMap<String, String>,
+}
+impl Access {
+    fn resolve(self) -> Result<(Vec<PathBuf>, bool, BTreeMap<String, String>)> {
+        let mut roots = self.roots;
+        if self.home_dir {
+            roots.push(
+                directories::BaseDirs::new()
+                    .context("没有用户主目录")?
+                    .home_dir()
+                    .into(),
+            );
+        }
+        if self.all_dirs {
+            #[cfg(unix)]
+            roots.push(PathBuf::from("/"));
+            #[cfg(windows)]
+            for letter in 'A'..='Z' {
+                let root = PathBuf::from(format!("{letter}:\\"));
+                if root.is_dir() {
+                    roots.push(root);
+                }
+            }
+        }
+        if roots.is_empty() {
+            roots.push(std::env::current_dir()?);
+        }
+        for root in &mut roots {
+            ensure!(root.is_dir(), "不是有效目录 {}", root.display());
+            *root = root.canonicalize()?;
+        }
+        let mut programs = BTreeMap::new();
+        for item in self.programs {
+            let (name, program) = item.split_once('=').context("额外程序应为 名称=路径")?;
+            ensure!(
+                !matches!(name, "" | "codex" | "claude" | "shell")
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    && !program.is_empty(),
+                "请指定有效的程序名称与路径"
+            );
+            programs.insert(name.to_string(), program.to_string());
+        }
+        Ok((roots, self.shell, programs))
+    }
+}
+fn confirm(expected: &str) -> Result<()> {
+    use std::io::{self, Write};
+    print!("请核对网页，在本机输入浏览器指纹 {expected} 确认授权 > ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    ensure!(
+        input.trim().eq_ignore_ascii_case(expected),
+        "浏览器指纹未确认"
+    );
+    Ok(())
+}
+async fn post(origin: &str, action: &str, token: Option<&str>, input: Value) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let mut request = client.post(format!("{origin}/api/{action}")).json(&input);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let res = request.send().await.context("无法连接服务端")?;
+    let status = res.status();
+    let data: Value = res.json().await.context("请检查服务端地址和版本")?;
+    if !status.is_success() {
+        bail!("{}", data["error"].as_str().unwrap_or("请求失败"));
+    }
+    Ok(data)
+}
+async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
+    let grant: Grant = serde_json::from_value(
+        post(
+            &config.url,
+            "recovery",
+            Some(&config.token),
+            json!({"id":browser}),
+        )
+        .await?,
+    )?;
+    confirm(&fingerprint(&format!("{}.{}", grant.key, grant.signer)))?;
+    let local = dir.join(format!("trust-{}.json", vibe_protocol::digest(&browser)));
+    save_private(&local, &serde_json::to_vec(&grant)?)?;
+    post(
+        &config.url,
+        "recover",
+        Some(&config.token),
+        json!({"id":browser,"key":grant.key}),
+    )
+    .await?;
+    println!("本机已授权该浏览器");
+    Ok(())
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_target(false).init();
+    let options = Options::parse();
+    let dir = private_dir(options.data_dir, "client")?;
+    let action = options.command.unwrap_or(Action::Run);
+    let _guard = if matches!(action, Action::Approve { .. } | Action::Status) {
+        None
+    } else {
+        Some(lock_dir(&dir)?)
+    };
+    let result = run(dir.clone(), action, options.updates).await;
+    if result.is_err() && _guard.is_some() {
+        vibe_protocol::update::rollback_on_error(&dir, "vibe-client")?;
+    }
+    result
+}
+
+async fn run(dir: PathBuf, action: Action, options: UpdateOptions) -> Result<()> {
+    let path = dir.join("client.json");
+    let read = || -> Result<Config> {
+        Ok(serde_json::from_slice(
+            &fs::read(&path).context("尚未绑定，请先从网页复制接入命令")?,
+        )?)
+    };
+    let show_only = matches!(action, Action::Status | Action::Configure { .. });
+    let config = match action {
+        Action::Connect {
+            url,
+            code,
+            name,
+            verify,
+            access,
+            replace,
+        } => {
+            ensure!(
+                !path.exists() || replace,
+                "此目录已有绑定。运行 vibe-client run，或加 --replace 重新绑定"
+            );
+            check_url(&url)?;
+            ensure!(url.path() == "/", "请指定服务端站点根地址");
+            let url = url.origin().ascii_serialization();
+            let (roots, shell, programs) = access.resolve()?;
+            let name = name.unwrap_or_else(|| {
+                hostname::get()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let keys = vibe_crypto::identity().map_err(anyhow::Error::msg)?;
+            let (secret, key) = keys.split_once('.').context("身份创建失败")?;
+            let enroll: Enrollment = serde_json::from_value(
+                post(
+                    &url,
+                    "enroll",
+                    None,
+                    json!({"name":name,"version":VERSION,"key":key,"code":code}),
+                )
+                .await?,
+            )?;
+            let owner = enroll.owner;
+            let fp = fingerprint(&format!("{}.{}", owner.key, owner.signer));
+            if let Some(verify) = verify {
+                ensure!(fp == verify, "绑定浏览器指纹有误");
+            } else {
+                confirm(&fp)?;
+            }
+            let cfg = Config {
+                url,
+                id: enroll.id,
+                token: enroll.token,
+                name,
+                secret: secret.into(),
+                key: key.into(),
+                owner,
+                roots,
+                shell,
+                programs,
+            };
+            save_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
+            println!("请在网页核对下方主机指纹完成绑定。");
+            cfg
+        }
+        Action::Configure { access } => {
+            let mut cfg = read()?;
+            (cfg.roots, cfg.shell, cfg.programs) = access.resolve()?;
+            save_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
+            cfg
+        }
+        Action::Approve { browser } => return recover(&dir, &read()?, browser).await,
+        _ => read()?,
+    };
+    println!(
+        "{} · {} · 主机指纹 {}",
+        config.name,
+        config.url,
+        fingerprint(&config.key)
+    );
+    println!(
+        "授权范围 {:?} · 普通 Shell {}",
+        config.roots,
+        if config.shell { "开" } else { "关" }
+    );
+    if show_only {
+        return Ok(());
+    }
+    let updates = Updater::new(&dir, "vibe-client", options)?;
+    let runtime = runtime::Runtime::new(&dir, &config, updates)?;
+    vibe_protocol::update::ready(&dir)?;
+    link::run(&dir, config, runtime).await
+}

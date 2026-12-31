@@ -1,0 +1,53 @@
+# Vibe Remote
+
+在浏览器里操作自己电脑上的 Codex 和 Claude Code。电脑上发起任务后可以关闭网页，用手机查看进度、审批写入，再回到电脑上核对 Git 差异。任务由开发主机持有。
+
+[下载接入端](https://github.com/lengyuesky/vibe-remote/releases/latest) · [服务端镜像](https://github.com/lengyuesky/vibe-remote/pkgs/container/vibe-remote) · [部署说明](docs/deployment.md)
+
+![桌面上并排查看 Codex 对话、平均温度计算的实际改动和 Git 状态](docs/screenshots/workbench.png)
+
+[手机接管 Codex](docs/screenshots/mobile-codex.png) · [Claude Code 等待审批](docs/screenshots/mobile-claude.png) · [0.1.0 验收记录](docs/acceptance.md)
+
+## 两个 Rust 程序
+
+| 程序 | 放在哪里 | 负责什么 |
+| --- | --- | --- |
+| `vibe-server` | 自托管服务器，也可以和接入端放在同一台电脑上 | 内嵌网页、登录、设备授权、消息中继和 Web Push。Linux 也可用 Docker 运行 |
+| `vibe-client` | 每台装有官方 CLI 的开发主机 | 主动向服务端建立连接，调用本机 CLI，持有会话、终端、文件和 Git 操作 |
+
+使用 Codex 或 Claude Code 时，先在开发主机的当前终端确认对应的 `codex` 或 `claude` 能通过本机登录或已配置的模型服务完成对话。模型、认证、Skills、MCP 和 Hooks 由原版 CLI 加载。也可单独用 `--program 名称=绝对路径` 登记其他交互程序，在网页的原生终端中使用。
+
+## 快速开始
+
+**启动服务端**。在有 Docker 的电脑上运行以下命令，镜像支持 Linux AMD64 和 ARM64。
+
+~~~sh
+docker run -d --name vibe-server \
+  -p 127.0.0.1:8787:8787 -v vibe-server-data:/data \
+  ghcr.io/lengyuesky/vibe-remote:latest
+docker logs vibe-server
+~~~
+
+首次运行请在本机打开日志里带 `#setup=` 的一次性链接，设置管理员密码。以后在同一浏览器访问 `http://127.0.0.1:8787` 即可。若需要用手机或其他电脑访问，先配置 HTTPS 站点与 `VIBE_ORIGIN`，并在最终地址完成初始化。[HTTPS 与反向代理](docs/deployment.md#https-和-wss) · [从源码构建两个程序](docs/deployment.md#从源码构建)
+
+**下载接入端**。按开发主机的平台选择压缩包，使用同一版本的 `SHA256SUMS` 核对后解压。Apple Silicon 选 `macos-arm64`，Intel Mac 选 `macos-x64`，Linux 选 `linux-arm64` 或 `linux-x64`，Windows x64 选 ZIP。[GitHub Releases](https://github.com/lengyuesky/vibe-remote/releases/latest)
+
+**配对开发主机**。在终端进入打算授权的项目目录。在网页点「添加主机」，复制接入命令。若接入端尚未加入 PATH，把开头的 `vibe-client` 换成解压后程序的绝对路径，保留生成的 `connect` 参数、配对码和浏览器指纹。默认授权当前目录。多个目录可以在命令末尾追加多个 `--root 绝对路径`。需要普通 Shell 时追加 `--shell`。
+
+核对网页与接入端显示的主机指纹并确认配对。看到「端到端加密」后，点「添加项目 → 新建会话」，选择 Agent、工作目录和权限。首次使用项目时核实实际路径，勾选「我信任此项目，允许在该目录启动」。聊天模式在首次发送时启动 CLI，原生终端模式在点击「启动终端」时启动程序。
+
+接入端前台运行时保持终端打开。后续用 `docker start vibe-server` 和 `vibe-client run` 启动已有实例。登录后自动运行的模板见 [部署说明](docs/deployment.md#登录后运行)。
+
+## 接管与数据边界
+
+- **跨设备**　用已授权的管理员浏览器核对新浏览器的指纹、主机范围和有效期。在手机「动态」里选择待处理任务，点「接管」或「取得控制」。同一时间仅当前控制者能输入、审批或改变终端尺寸。
+- **原生会话**　打开已有历史时按需读取，续聊时依据 CLI 的原生会话 ID 恢复。可识别的 Claude 后台会话支持接入原生终端。独立的本地前台会话请先结束对应写入进程，再从网页续聊。[Agent 接入与恢复](docs/agents.md)
+- **业务数据**　浏览器和接入端通过 Noise 加密聊天、代码、路径、终端和审批。中继处理账号、设备、在线状态、路由和通知类别。网页和 Service Worker 由自托管服务端分发，需要信任该站点。浏览器本地的离线缓存使用 Web Crypto 加密，撤销设备阻断其后续访问，已保存的离线副本由该浏览器持有。
+- **操作范围**　授权根约束网页的文件接口。Agent 继承其本机权限和沙箱设置，普通 Shell 默认关闭，开启后按开发用户的系统权限运行。请在启动前核对真实项目路径与项目配置。
+
+## 使用与维护
+
+- [Web 工作台、分屏、手机安装和通知](docs/workbench.md)
+- [文件传输、编辑冲突、Git 和工作树](docs/workspace.md)
+- [设备管理、HTTPS、Docker、签名升级、备份及卸载](docs/deployment.md)
+- [网页通道接口](docs/bridge.md) · [会话与终端接口](docs/agents.md#rpc-约定)

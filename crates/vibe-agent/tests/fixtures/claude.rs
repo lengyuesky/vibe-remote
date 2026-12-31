@@ -1,0 +1,328 @@
+//! 真实 CLI + 仅监听环回地址的 Messages 协议夹具。子进程完全清空父进程认证环境。
+use super::*;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+async fn respond(mut socket: TcpStream, target: &std::path::Path) -> Result<()> {
+    let mut reader = BufReader::new(&mut socket);
+    let mut path = String::new();
+    reader.read_line(&mut path).await?;
+    if !path.starts_with("POST /v1/messages?") && !path.starts_with("POST /v1/messages ") {
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+    let mut size = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            size = value.trim().parse()?;
+        }
+    }
+    ensure!(size < 2 * 1024 * 1024, "测试请求异常");
+    let mut body = vec![0u8; size];
+    reader.read_exact(&mut body).await?;
+    let payload: Value = serde_json::from_slice(&body)?;
+    let messages = payload["messages"].to_string();
+    let write = messages.contains("VR-WRITE") && !messages.contains("tool_result");
+    let (block, delta) = if write {
+        let input = json!({"file_path":target,"content":"VR-OK"});
+        (
+            json!({"type":"tool_use","id":"toolu_vr_check","name":"Write","input":{}}),
+            json!({"type":"input_json_delta","partial_json":input.to_string()}),
+        )
+    } else {
+        (
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":"VR-DONE"}),
+        )
+    };
+    let events = [
+        json!({"type":"message_start","message":{"id":format!("msg_vr_{}",uuid::Uuid::new_v4()),"model":"claude-sonnet-4-6","role":"assistant","type":"message","content":[],"usage":{"input_tokens":8,"output_tokens":0},"stop_reason":null,"stop_sequence":null}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"content_block_delta","index":0,"delta":delta}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":if write{"tool_use"}else{"end_turn"},"stop_sequence":null},"usage":{"output_tokens":18}}),
+        json!({"type":"message_stop"}),
+    ];
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    for event in events {
+        let name = event["type"].as_str().unwrap();
+        socket
+            .write_all(format!("event: {name}\ndata: {event}\n\n").as_bytes())
+            .await?;
+    }
+    socket.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要本机 Claude Code，使用隔离目录和本地模型协议夹具"]
+async fn real_claude_control() -> Result<()> {
+    run_fixture(&["deny", "allow"]).await
+}
+
+#[tokio::test]
+#[ignore = "使用本机 Claude Code 和隔离夹具，等待一次真实空闲回收，约 80 秒"]
+async fn real_idle_cleanup() -> Result<()> {
+    run_fixture(&["idle"]).await
+}
+
+async fn run_fixture(cases: &[&str]) -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    for &case in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let path = fixture.path().canonicalize()?.join(case);
+        let repo = path.join("repo");
+        std::fs::create_dir_all(&repo)?;
+        let target = repo.join("vibe-choice.txt");
+        let service = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = respond(socket, &target).await;
+            }
+        });
+        let mut run = tokio::process::Command::new(std::env::current_exe()?);
+        run.args([
+            "--ignored",
+            "--exact",
+            "claude_fixture::exercise",
+            "--nocapture",
+        ])
+        .current_dir(&repo)
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CLAUDE_CONFIG_DIR", path.join("config"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("ANTHROPIC_API_KEY", "fixture-only")
+        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("VIBE_FIXTURE", case);
+        let limit = if case == "idle" { 140 } else { 35 };
+        let result = tokio::time::timeout(Duration::from_secs(limit), run.status()).await??;
+        service.abort();
+        ensure!(result.success(), "Claude Code 回归失败，场景 {case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "仅由真实 CLI 环回夹具启动"]
+async fn exercise() -> Result<()> {
+    let Ok(fixture) = std::env::var("VIBE_FIXTURE") else {
+        return Ok(());
+    };
+    let allow = fixture == "allow";
+    let cwd = std::env::current_dir()?;
+    let dir = cwd.parent().unwrap().join("host");
+    let workspace = Workspace::new(&dir, vec![cwd.clone()])?;
+    workspace
+        .handle("project.trust", json!({"path":cwd}))
+        .await?;
+    let manager = Manager::new(
+        &dir,
+        workspace.clone(),
+        false,
+        BTreeMap::new(),
+        broadcast::channel(128).0,
+    )?;
+    let host = Host {
+        _temporary: tempfile::tempdir()?,
+        dir,
+        cwd,
+        workspace,
+        manager,
+    };
+    if fixture == "idle" {
+        return idle_cleanup(&host).await;
+    }
+    let m = &host.manager;
+    let s = m
+        .handle(
+            "pc",
+            "session.create",
+            json!({
+                "agent":"claude", "mode":"chat", "cwd":host.cwd,
+                "options":{"permission":"manual"}
+            }),
+        )
+        .await?;
+    let id = &s["id"];
+    m.handle(
+        "pc",
+        "session.send",
+        json!({"id":id,"epoch":1,"text":"VR-WRITE"}),
+    )
+    .await?;
+    let snapshot = host.wait(id, &["approval", "error", "idle"]).await?;
+    assert_eq!(snapshot["session"]["status"], "approval");
+    let native = &snapshot["session"]["nativeId"];
+    let approval = &snapshot["session"]["approvals"][0];
+    assert_eq!(approval["title"], "Write");
+    let target = host.cwd.join("vibe-choice.txt");
+    let details = approval["detail"].as_str().unwrap();
+    assert!(details.contains(target.to_str().unwrap()) && details.contains("写入内容\nVR-OK"));
+    assert!(!target.exists());
+    m.disconnect("pc").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let observer = host.dir.join("observer");
+    std::fs::create_dir(&observer)?;
+    let external = Manager::new(
+        &observer,
+        host.workspace.clone(),
+        false,
+        BTreeMap::new(),
+        broadcast::channel(32).0,
+    )?;
+    let history = json!({"cwd":host.cwd,"agent":"claude","nativeId":native});
+    let entry = external.handle("observer", "history.open", history).await?;
+    assert!(entry["pid"].is_null());
+    assert_eq!(entry["status"], "interrupted");
+    let attempt = external
+        .handle(
+            "observer",
+            "session.send",
+            json!({"id":entry["id"],"epoch":entry["epoch"],"text":"VR-RESUME"}),
+        )
+        .await;
+    assert!(attempt.is_err_and(|error| error.to_string().contains("原生会话仍在运行")));
+    let granted = m.handle("phone", "session.take", json!({"id":id})).await?;
+    assert_eq!(granted["approvals"][0]["id"], approval["id"]);
+    assert_eq!(granted["pid"], snapshot["session"]["pid"]);
+    let epoch = &granted["epoch"];
+    let decision = json!({"id":id,"epoch":epoch,"approvalId":approval["id"],"allow":allow});
+    assert!(
+        m.handle("pc", "session.answer", decision.clone())
+            .await
+            .is_err()
+    );
+    m.handle("phone", "session.answer", decision.clone())
+        .await?;
+    assert!(m.handle("phone", "session.answer", decision).await.is_err());
+    let done = host.wait(id, &["error", "idle"]).await?;
+    assert_eq!(done["session"]["status"], "idle");
+    assert_eq!(target.exists(), allow);
+    if allow {
+        assert_eq!(std::fs::read_to_string(target)?.trim(), "VR-OK");
+    }
+    let ended = m
+        .handle("phone", "session.end", json!({"id":id,"epoch":epoch}))
+        .await?;
+    let epoch = &ended["epoch"];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let list = m
+        .handle(
+            "phone",
+            "history.list",
+            json!({"cwd":host.cwd,"agent":"claude"}),
+        )
+        .await?;
+    assert_eq!(list[0]["nativeId"], *native);
+    let (count, bytes) = m.stats().await;
+    assert_eq!(count, 1);
+    assert!(bytes > 0);
+    m.handle("phone", "agent.clearCache", json!({})).await?;
+    assert_eq!(m.stats().await, (0, 0));
+    m.handle(
+        "phone",
+        "session.send",
+        json!({"id":id,"epoch":epoch,"text":"VR-RESUME"}),
+    )
+    .await?;
+    let resumed = host.wait(id, &["error", "idle"]).await?;
+    assert_eq!(resumed["session"]["status"], "idle");
+    assert_eq!(resumed["session"]["nativeId"], *native);
+    assert!(
+        resumed["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .is_some_and(|v| v["text"] == "VR-DONE")
+    );
+    host.round_trip(&resumed["session"], "VR-DONE").await?;
+    Ok(())
+}
+
+async fn idle_cleanup(host: &Host) -> Result<()> {
+    let manager = &host.manager;
+    manager
+        .handle("phone", "agent.configure", json!({"idleMinutes":1}))
+        .await?;
+    let mut before = vec![];
+    for text in ["VR-IDLE", "VR-PINNED", "VR-WRITE"] {
+        let create = json!({
+            "agent":"claude", "mode":"chat", "cwd":host.cwd,
+            "options":{"permission":"manual"}
+        });
+        let session = manager.handle("phone", "session.create", create).await?;
+        let id = &session["id"];
+        let send = json!({"id":id,"epoch":session["epoch"],"text":text});
+        manager.handle("phone", "session.send", send).await?;
+        let snapshot = host.wait(id, &["idle", "approval", "error"]).await?;
+        let session = &snapshot["session"];
+        let status = if text == "VR-WRITE" {
+            "approval"
+        } else {
+            "idle"
+        };
+        assert_eq!(session["status"], status);
+        assert!(session["pid"].is_number());
+        if text == "VR-PINNED" {
+            let update = json!({"id":id,"epoch":session["epoch"],"pinned":true});
+            manager.handle("phone", "session.update", update).await?;
+        }
+        before.push(session.clone());
+    }
+    let [idle, pinned, waiting] = before.as_slice() else {
+        unreachable!()
+    };
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(100), async {
+        loop {
+            let current = manager
+                .handle("phone", "session.get", json!({"id":idle["id"]}))
+                .await?;
+            if current["session"]["pid"].is_null() {
+                assert_eq!(current["session"]["status"], "idle");
+                assert_eq!(current["session"]["nativeId"], idle["nativeId"]);
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await??;
+    for original in [pinned, waiting] {
+        let snapshot = manager
+            .handle("phone", "session.get", json!({"id":original["id"]}))
+            .await?;
+        assert_eq!(snapshot["session"]["pid"], original["pid"]);
+        assert_eq!(snapshot["session"]["status"], original["status"]);
+        assert_eq!(snapshot["session"]["approvals"], original["approvals"]);
+    }
+    let resume = json!({"id":idle["id"],"epoch":idle["epoch"],"text":"VR-RESUME"});
+    manager.handle("phone", "session.send", resume).await?;
+    let restored = host.wait(&idle["id"], &["idle", "error"]).await?;
+    assert_eq!(restored["session"]["status"], "idle");
+    assert_eq!(restored["session"]["nativeId"], idle["nativeId"]);
+    assert_ne!(restored["session"]["pid"], idle["pid"]);
+    assert_eq!(
+        restored["messages"].as_array().unwrap().last().unwrap()["text"],
+        "VR-DONE"
+    );
+    eprintln!(
+        "等待 {} 秒后已回收空闲进程，两条受保护会话保留，按原 ID 另起进程续聊通过",
+        start.elapsed().as_secs()
+    );
+    Ok(())
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Vibe Remote web server
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/vibe-server
+EnvironmentFile=-%h/.config/vibe-remote/server.env
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

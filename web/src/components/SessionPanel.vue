@@ -1,0 +1,261 @@
+<script setup lang="ts">
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { Box, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pin, RefreshCw, SquareTerminal, Wrench } from 'lucide-vue-next'
+import { rpc } from '../bridge'
+import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
+import { openSession, show, switchHost } from '../bench'
+import { agentNames, basename, canChange, controls, copyText, date, report } from '../ui'
+import type { Options, Session } from '../groups'
+import Status from './Status.vue'
+import AgentIcon from './AgentIcon.vue'
+import AgentOptions from './AgentOptions.vue'
+import Modal from './Modal.vue'
+import Composer from './Composer.vue'
+import ApprovalCard from './ApprovalCard.vue'
+const Markdown = defineAsyncComponent(() => import('./Markdown.vue'))
+const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
+const props = defineProps<{ hostId: string; id: string; active: boolean; shell?: boolean }>()
+const machine = computed(() => machines[props.hostId])
+const s = computed(() => session(props.hostId, props.id))
+const { messages, terminal, terminalOffset, reset, lastSync, loading, error, sync } = useTrace(props.hostId, props.id)
+const scroller = ref<HTMLElement>()
+const content = ref<HTMLElement>()
+const bottom = ref(true)
+const visible = ref(!document.hidden)
+const more = ref(false)
+const editing = ref(false)
+const options = ref<Options>({})
+const working = ref(false)
+const loaded = computed(() => !!lastSync.value && !loading.value && !error.value)
+const connected = computed(() => online(props.hostId))
+const owns = computed(() => s.value && controls(s.value))
+const writable = computed(() => !!owns.value && connected.value && loaded.value)
+const agent = computed(() => machine.value?.agents.find(a => a.id === s.value?.agent))
+const caps = computed(() => agent.value?.capabilities || [])
+const trusted = computed(() => machine.value?.projects.some(p => p.path === s.value?.cwd && p.trusted && !p.missing))
+const features = computed(() => Object.entries(s.value?.features || {}).filter(([, list]) => list?.length))
+let lastTop = 0
+function jump() {
+  const el = scroller.value
+  if (!el?.clientHeight) return
+  el.scrollTop = el.scrollHeight
+  lastTop = el.scrollTop
+  bottom.value = true
+}
+const observer = new ResizeObserver(() => { if (bottom.value) jump() })
+function scrolled() {
+  const el = scroller.value
+  if (!el?.clientHeight) return
+  // 异步渲染的 Markdown 可能在上次滚动事件送达前撑高正文。仅向上浏览时取消跟随。
+  if (el.scrollHeight - el.clientHeight - el.scrollTop < 60) bottom.value = true
+  else if (el.scrollTop < lastTop) bottom.value = false
+  lastTop = el.scrollTop
+}
+function visibility() { visible.value = !document.hidden }
+function outside() { more.value = false }
+onMounted(() => {
+  document.addEventListener('visibilitychange', visibility)
+  document.addEventListener('click', outside)
+})
+onUnmounted(() => {
+  observer.disconnect()
+  document.removeEventListener('visibilitychange', visibility)
+  document.removeEventListener('click', outside)
+})
+watch([content, scroller], ([node, viewport]) => {
+  observer.disconnect()
+  if (node) observer.observe(node)
+  if (viewport) observer.observe(viewport)
+})
+watch([reset, () => props.active], () => { if (props.active && bottom.value) nextTick(jump) })
+watch([visible, () => props.active, () => s.value?.unread, connected], () => {
+  if (visible.value && props.active && s.value?.unread && connected.value) updateSession(props.hostId, s.value, 'read').catch(report)
+}, { immediate: true })
+watch(() => s.value?.mode, () => sync())
+async function action(method: string, args: Record<string, unknown> = {}) {
+  if (working.value || !s.value) return
+  working.value = true
+  more.value = false
+  try {
+    const result = await updateSession(props.hostId, s.value, method, args)
+    if (method === 'fork') openSession(props.hostId, result)
+    if (method === 'update') editing.value = false
+    if (method === 'take') await sync()
+  } catch (reason) { report(reason) }
+  finally { working.value = false }
+}
+function take() {
+  if (s.value?.controller && !confirm('接管后，另一台设备将切换到观察模式。继续？')) return
+  action('take')
+}
+function edit() {
+  if (!s.value) return
+  options.value = Object.fromEntries(Object.entries(s.value.options).filter(([, value]) => !!value))
+  editing.value = true
+}
+function rename() {
+  const title = prompt('会话名称', s.value?.title)?.trim()
+  if (title) action('update', { title })
+}
+function end() {
+  if (confirm('结束当前进程及其关联工作？')) action('end')
+}
+function remove() {
+  if (confirm('从 Vibe Remote 移除此会话及其本地缓存？原生历史由 CLI 管理。')) action('delete')
+}
+function rollback() {
+  const turns = Number(prompt('回退最近几轮对话？目录中的文件请单独通过 Git 核对。', '1'))
+  if (Number.isSafeInteger(turns) && turns > 0) action('rollback', { turns })
+}
+function switchMode(current: Session) {
+  if (current.mode === 'terminal' && !current.nativeId) {
+    more.value = false
+    switchHost(props.hostId, current.cwd)
+    show('history', current.agent)
+    return
+  }
+  const next = current.mode === 'chat' ? 'terminal' : 'chat'
+  if (current.pid && !confirm('切换模式将释放当前进程。可能仍在运行的后台任务会随之结束，继续？')) return
+  action('mode', { mode: next, rows: 28, cols: 96 })
+}
+async function trust() {
+  if (!s.value || !confirm('允许 ' + s.value.agent + ' 在以下目录运行，使用本机权限并加载项目配置？\n' + host(props.hostId)?.name + '\n' + s.value.cwd)) return
+  try {
+    await rpc(props.hostId, 'project.trust', { path: s.value.cwd })
+    await loadProjects(props.hostId)
+  } catch (reason) { report(reason) }
+}
+</script>
+<template>
+  <div class="session-panel" v-if="s">
+    <div class="session-bar row" :class="{ shell }">
+      <AgentIcon :id="s.agent" />
+      <span class="agent-title ellipsis" :title="s.title">{{ agent?.name || agentNames[s.agent] || s.agent }}</span>
+      <span v-if="!shell" class="location muted small ellipsis" :title="s.cwd">{{ host(hostId)?.name }} / {{ basename(s.cwd) }}</span>
+      <Pin v-if="s.pinned" class="muted pin" />
+      <span class="grow" />
+      <Status v-if="connected" :session="s" text />
+      <button v-if="!owns && connected" class="btn small" :disabled="working" @click="take"><Hand />{{ s.controller ? '接管' : '取得控制' }}</button>
+      <button class="icon" :disabled="loading || !connected" title="重新同步" aria-label="重新同步" @click="sync"><RefreshCw :class="{ spin: loading }" /></button>
+      <div class="more">
+        <button class="icon" title="会话操作" aria-label="会话操作" @click.stop="more = !more"><Ellipsis /></button>
+        <div class="menu" v-if="more">
+          <div class="menu-caption">{{ connected ? (owns ? '当前设备控制中' : '观察模式') : '接入端离线' }}</div>
+          <button @click="copyText(s.cwd)">复制工作目录</button>
+          <button v-if="s.nativeId" @click="copyText(s.nativeId)">复制原生会话 ID</button>
+          <button :disabled="!writable" @click="rename">重命名</button>
+          <button :disabled="!writable" @click="action('update', { pinned: !s.pinned })">{{ s.pinned ? '取消常驻' : '保持常驻' }}</button>
+          <button :disabled="!writable" @click="action('update', { archived: !s.archived })">{{ s.archived ? '恢复到列表' : '归档会话' }}</button>
+          <button v-if="s.mode === 'chat'" :disabled="!writable || !canChange(s)" @click="edit">模型与权限</button>
+          <button v-if="s.mode === 'terminal' && !s.pid && !s.nativeId && caps.includes('history')" :disabled="!connected" @click="switchMode(s)"><MessageSquare />选择原生历史续聊</button>
+          <button v-else-if="caps.includes('chat') && caps.includes('terminal')" :disabled="!writable || !trusted || (s.mode === 'chat' ? !canChange(s) : !!s.pid)" @click="switchMode(s)">
+            <SquareTerminal v-if="s.mode === 'chat'" /><MessageSquare v-else />{{ s.mode === 'chat' ? '切换到原生终端' : s.pid ? '结束进程后可切回聊天' : '切换到聊天' }}
+          </button>
+          <template v-if="s.mode === 'chat'">
+            <button v-if="caps.includes('compact')" :disabled="!writable || !s.pid || !canChange(s)" @click="action('compact')">压缩上下文</button>
+            <button v-if="caps.includes('fork')" :disabled="!writable || !s.nativeId || !canChange(s)" @click="action('fork')"><GitFork />分叉为新会话</button>
+            <button v-if="caps.includes('rollback')" :disabled="!writable || !s.nativeId || !canChange(s)" @click="rollback">回退对话</button>
+          </template>
+          <button :disabled="!writable || !s.pid" class="danger" @click="end">结束进程</button>
+          <button :disabled="!writable || !!s.pid || !!s.queue.length" class="danger" @click="remove">删除网页记录</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="!connected" class="note warning">主机离线 · {{ lastSync ? '最近同步于 ' + date(lastSync) : '尚无本地记录' }}</div>
+    <div v-else-if="error" class="note error">{{ error }}</div>
+    <div v-else-if="!trusted && !machine?.loading" class="note warning row spread">续聊前需要确认工作目录的信任状态<button class="btn small" @click="trust">核对目录</button></div>
+    <template v-if="s.mode === 'chat'">
+      <div ref="scroller" class="messages" @scroll.passive="scrolled">
+        <div ref="content" class="message-list">
+          <div v-if="!messages.length && !s.approvals.length" class="empty">
+            <LoaderCircle v-if="loading" class="spin" />
+            <template v-else-if="connected && !error">
+              <AgentIcon :id="s.agent" />
+              <h2>{{ s.title }}</h2>
+              <p class="mono small path">{{ s.cwd }}</p>
+              <p v-if="!s.nativeId">发送第一条消息后启动 {{ agent?.name || s.agent }}</p>
+            </template>
+          </div>
+          <article v-for="msg of messages" :key="msg.id" :class="msg.role">
+            <details v-if="msg.role === 'reasoning' || msg.role === 'tool'">
+              <summary><Wrench v-if="msg.role === 'tool'" /><FlaskConical v-else />{{ msg.title || (msg.role === 'tool' ? '工具调用' : '思考摘要') }}<ChevronDown /></summary>
+              <pre>{{ msg.text }}</pre>
+            </details>
+            <template v-else>
+              <header v-if="msg.role === 'assistant'" class="row"><AgentIcon :id="s.agent" /><strong>{{ agentNames[s.agent] || s.agent }}</strong></header>
+              <Markdown v-if="msg.role === 'assistant'" :text="msg.text" />
+              <div v-else class="plain">{{ msg.text }}</div>
+              <div class="message-meta row" v-if="msg.role !== 'system'">
+                <time class="small muted">{{ date(msg.createdAt) }}</time>
+                <button class="icon" title="复制消息" aria-label="复制消息" @click="copyText(msg.text)"><Copy /></button>
+                <button v-if="msg.role === 'user' && writable && canChange(s)" class="small muted" @click="action('send', { text: msg.text })">重新发送</button>
+              </div>
+            </template>
+          </article>
+          <div v-if="s.status === 'running' && connected" class="row small muted"><LoaderCircle class="spin" />处理中…</div>
+          <ApprovalCard v-for="req in s.approvals" :key="req.id" :host-id="hostId" :session="s" :request="req" :enabled="writable" />
+        </div>
+      </div>
+      <div v-if="!bottom" class="jump"><button class="btn small" @click="jump"><ChevronDown />{{ s.approvals.length ? '查看待处理请求' : '回到底部' }}</button></div>
+      <details v-if="features.length" class="features">
+        <summary class="row"><Box />工具与扩展<ChevronDown /></summary>
+        <p v-for="[label, list] of features" :key="label"><strong>{{ label }}</strong> {{ list.join(' · ') }}</p>
+      </details>
+      <div v-if="s.usage?.total" class="usage muted small">输入 {{ s.usage.input }} · 输出 {{ s.usage.output }} · {{ s.usage.total }} Token<span v-if="s.usage.context"> / {{ s.usage.context }}</span></div>
+      <Composer :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted" />
+    </template>
+    <TerminalView v-else :host-id="hostId" :session="s" :content="terminal" :offset="terminalOffset" :reset="reset" :active="active" :loaded="loaded" />
+  </div>
+  <div v-else class="empty"><p>{{ error || (machine?.loading ? '正在同步会话…' : '此会话已不可用') }}</p><button class="btn small" :disabled="!connected || loading" @click="sync">重新同步</button></div>
+  <Modal v-if="editing && s" title="模型与权限" @close="editing = false">
+    <div class="stack">
+      <AgentOptions :agent="s.agent" v-model="options" :models="s.features?.models" />
+      <p class="muted small">临时参数仅应用于此会话。切换模型或权限可能需要重新启动原生进程。</p>
+    </div>
+    <template #actions><button class="btn primary" :disabled="working || !writable" @click="action('update', { options })">保存</button></template>
+  </Modal>
+</template>
+<style scoped>
+.session-panel { position: relative; display: flex; flex-direction: column; flex: 1; width: 100%; min-height: 0; min-width: 0; height: 100%; overflow: hidden; background: var(--surface); }
+.session-bar { min-height: 40px; flex: none; padding: 4px 10px 4px 16px; border-bottom: 1px solid var(--border); }
+.session-bar.shell { min-height: 30px; padding: 1px 10px; }
+.agent-title { font-weight: 500; flex: none; max-width: 140px; }
+.location { margin-left: 6px; }
+.pin { width: 12px; }
+.more { position: relative; }
+.more .menu { top: calc(100% + 4px); right: 0; max-height: min(515px, 48dvh); }
+.shell .more .menu { top: auto; bottom: auto; max-height: 125px; }
+.messages { flex: 1; overflow: auto; min-height: 0; overscroll-behavior: contain; }
+.message-list { display: flex; flex-direction: column; gap: 18px; margin: 0 auto; padding: 23px clamp(16px,3vw,30px); max-width: 830px; width: 100%; min-height: 100%; }
+article { min-width: 0; }
+article > header { margin-bottom: 7px; font-size: 13px; }
+.plain { font-size: var(--reading); line-height: 1.72; white-space: pre-wrap; overflow-wrap: anywhere; }
+.user { margin-left: auto; max-width: min(88%, 690px); }
+.user .plain { border-radius: 13px 13px 3px 13px; padding: 10px 15px; background: var(--accent-soft); }
+.message-meta { opacity: .62; min-height: 24px; margin-top: 4px; gap: 6px; }
+.message-meta .icon { width: 23px; height: 23px; }
+.message-meta svg { width: 13px; height: 13px; }
+.message-meta time { font-size: 11px; }
+article:hover .message-meta { opacity: 1; }
+.user .message-meta { justify-content: flex-end; }
+.system .plain { border-left: 2px solid var(--border); color: var(--muted); font-size: 12px; padding-left: 10px; }
+article details { border-radius: 9px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); }
+summary { display: flex; align-items: center; gap: 8px; color: var(--muted); cursor: pointer; font-size: 12px; overflow-wrap: anywhere; }
+summary svg:last-child { margin-left: auto; width: 14px; }
+details[open] summary svg:last-child { transform: rotate(180deg); }
+article pre { margin-top: 9px; line-height: 1.65; max-height: 44dvh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.empty { max-width: 100%; }
+.empty .agent-icon { width: 36px; height: 36px; }
+.empty .agent-icon :deep(svg) { width: 30px; height: 30px; }
+.empty .path, .empty h2 { max-width: 100%; overflow-wrap: anywhere; }
+.features, .usage { color: var(--muted); font-size: 11px; margin: 0 auto; max-width: 830px; width: 100%; padding: 3px clamp(16px,3vw,30px); max-height: 90px; overflow: auto; overflow-wrap: anywhere; }
+.usage { text-align: right; }
+.jump { position: relative; }
+.jump button { position: absolute; top: -40px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); }
+.session-panel > .note { border-radius: 0; padding-block: 6px; }
+@media(max-width:760px) {
+  .session-bar { padding: 3px 7px; gap: 5px; }
+  .agent-title { display: none; }
+  .message-list { gap: 12px; padding: 14px 15px; }
+}
+</style>

@@ -1,0 +1,237 @@
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    env,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{process::Command, time::timeout};
+
+pub fn programs(shell: bool, mut custom: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    custom
+        .entry("codex".into())
+        .or_insert_with(|| "codex".into());
+    custom
+        .entry("claude".into())
+        .or_insert_with(|| "claude".into());
+    if shell {
+        custom.entry("shell".into()).or_insert_with(|| {
+            if cfg!(windows) {
+                "powershell.exe".into()
+            } else {
+                env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+            }
+        });
+    } else {
+        custom.remove("shell");
+    }
+    custom
+}
+
+async fn read(program: &str, arg: &str) -> Option<String> {
+    let mut command = Command::new(program);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let result = timeout(Duration::from_secs(6), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
+}
+
+fn executable(program: &str) -> bool {
+    if Path::new(program).is_absolute() {
+        return Path::new(program).is_file();
+    }
+    let paths = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&paths).any(|dir| {
+        let file = dir.join(program);
+        file.is_file() || cfg!(windows) && file.with_extension("exe").is_file()
+    })
+}
+
+/// 查询已安装程序声明的稳定协议。生成物仅写到自动清理的临时目录。
+async fn codex_caps(program: &str) -> Option<Vec<&'static str>> {
+    let temp = tempfile::Builder::new()
+        .prefix("vibe-protocol-")
+        .tempdir()
+        .ok()?;
+    let mut command = Command::new(program);
+    command
+        .args(["app-server", "generate-json-schema", "--out"])
+        .arg(temp.path())
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = timeout(Duration::from_secs(8), command.status())
+        .await
+        .ok()?
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut methods = HashSet::new();
+        for name in [
+            "ClientRequest.json",
+            "ServerRequest.json",
+            "ServerNotification.json",
+        ] {
+            let data = std::fs::read(temp.path().join(name)).ok()?;
+            let schema: Value = serde_json::from_slice(&data).ok()?;
+            for variant in schema["oneOf"].as_array()? {
+                if let Some(method) = variant["properties"]["method"]["enum"][0].as_str() {
+                    methods.insert(method.to_owned());
+                }
+            }
+        }
+        Some(codex_features(&methods))
+    })
+    .await
+    .ok()?
+}
+
+fn codex_features(methods: &HashSet<String>) -> Vec<&'static str> {
+    let has = |names: &[&str]| names.iter().all(|name| methods.contains(*name));
+    let mut caps = Vec::new();
+    let history = has(&["thread/list", "thread/read", "thread/turns/list"]);
+    if history {
+        caps.push("history");
+    }
+    if !has(&[
+        "initialize",
+        "thread/start",
+        "turn/start",
+        "turn/interrupt",
+        "turn/started",
+        "turn/completed",
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+    ]) {
+        return caps;
+    }
+    caps.extend(["chat", "approval", "images", "queue"]);
+    for (method, cap) in [
+        ("turn/steer", "steer"),
+        ("item/agentMessage/delta", "stream"),
+        ("thread/compact/start", "compact"),
+    ] {
+        if methods.contains(method) {
+            caps.push(cap);
+        }
+    }
+    if history && methods.contains("thread/resume") {
+        caps.push("resume");
+        for (method, cap) in [
+            ("thread/revert", "rollback"),
+            ("thread/fork", "fork"),
+            ("thread/delete", "delete"),
+        ] {
+            if methods.contains(method) {
+                caps.push(cap);
+            }
+        }
+    }
+    caps
+}
+
+async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
+    let name = match id {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        "shell" => "Shell",
+        other => other,
+    };
+    let builtin = matches!(id, "codex" | "claude");
+    let (version, help) = if builtin {
+        tokio::join!(read(program, "--version"), read(program, "--help"))
+    } else {
+        (None, None)
+    };
+    let available = version.is_some() || executable(program);
+    let version = version
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if let Some(prior) = previous
+        && !version.is_empty()
+        && prior["version"] == version
+        && prior["level"] == 2
+    {
+        return prior;
+    }
+    let mut level = 0;
+    let mut caps = Vec::new();
+    if available {
+        level = 1;
+        caps.push("terminal");
+        let help = help.as_deref().unwrap_or_default();
+        match id {
+            "codex" if help.contains("app-server") => {
+                if let Some(verified) = codex_caps(program).await {
+                    if verified.contains(&"chat") {
+                        level = 2;
+                    }
+                    caps.extend(verified);
+                }
+            }
+            "claude"
+                if help.contains("stream-json")
+                    && help.contains("--input-format")
+                    && help.contains("--session-id")
+                    && help.contains("--output-format")
+                    && help.contains("--permission-prompt-tool") =>
+            {
+                level = 2;
+                caps.extend(["chat", "history", "images", "approval", "queue", "compact"]);
+                if help.contains("--resume") && help.contains("agents [options]") {
+                    caps.push("resume");
+                }
+                if help.contains("--include-partial-messages") {
+                    caps.push("stream");
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut info = json!({"id":id,"name":name,"version":version,"available":available,"level":level,"capabilities":caps});
+    if !available {
+        info["error"] = json!("当前主机找不到此程序，请检查安装和 PATH");
+    } else if builtin && level == 1 {
+        info["error"] = json!("未能确认此版本的聊天与审批接口，请使用原生终端或重新检测");
+    } else if builtin && !caps.contains(&"resume") {
+        info["error"] = json!("当前版本无法确认原生会话的写入状态，仅支持新建聊天和终端");
+    }
+    info
+}
+
+pub async fn all(programs: BTreeMap<String, String>, previous: Vec<Value>) -> Vec<Value> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (id, path) in programs {
+        let prior = previous.iter().find(|a| a["id"] == id).cloned();
+        tasks.spawn(async move { detect(&id, &path, prior).await });
+    }
+    let mut agents = vec![];
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(value) = result {
+            agents.push(value);
+        }
+    }
+    agents.sort_by_key(|v| match v["id"].as_str() {
+        Some("codex") => 0,
+        Some("claude") => 1,
+        Some("shell") => 3,
+        _ => 2,
+    });
+    agents
+}

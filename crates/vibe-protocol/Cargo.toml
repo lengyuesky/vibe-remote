@@ -1,0 +1,25 @@
+[package]
+name = "vibe-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+url.workspace = true
+futures-util.workspace = true
+clap.workspace = true
+p256 = {version="0.13",features=["ecdsa"]}
+semver = "1"
+self-replace = "1"
+directories = "6"
+fs2 = "0.4"
+tempfile = "3"
+tracing.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "vibe-agent"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+vibe-workspace.workspace = true
+vibe-terminal.workspace = true
+vibe-agent-api = {path = "../vibe-agent-api"}
+vibe-agent-codex = {path = "../vibe-agent-codex"}
+vibe-agent-claude = {path = "../vibe-agent-claude"}
+tempfile = "3"

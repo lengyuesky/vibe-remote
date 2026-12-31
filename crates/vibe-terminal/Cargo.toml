@@ -1,0 +1,9 @@
+[package]
+name = "vibe-terminal"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+portable-pty = "0.9"

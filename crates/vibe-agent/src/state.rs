@@ -1,0 +1,344 @@
+use super::{Context, Store, runtime::Process};
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+use vibe_agent_api::{Action, Approval, Input, Message, Options, clipped, id, now};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Settings {
+    pub idle_minutes: u64,
+    pub max_parallel: usize,
+    pub codex_history: bool,
+    pub claude_history: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            idle_minutes: 30,
+            max_parallel: 8,
+            codex_history: true,
+            claude_history: true,
+        }
+    }
+}
+impl Settings {
+    pub fn enabled(&self, name: &str) -> bool {
+        match name {
+            "codex" => self.codex_history,
+            "claude" => self.claude_history,
+            _ => false,
+        }
+    }
+    pub fn merge(&mut self, db: &Connection, params: Value) -> Result<Value> {
+        let mut values = serde_json::to_value(&*self)?;
+        for (key, value) in params.as_object().context("配置格式错误")? {
+            values[key] = value.clone();
+        }
+        let updated: Self = serde_json::from_value(values)?;
+        ensure!(
+            (1..=10080).contains(&updated.idle_minutes),
+            "空闲时间应为 1 到 10080 分钟"
+        );
+        ensure!(
+            (1..=128).contains(&updated.max_parallel),
+            "并行数应为 1 到 128"
+        );
+        db.execute(
+            "INSERT OR REPLACE INTO settings(id,data) VALUES (1,?1)",
+            [serde_json::to_string(&updated)?],
+        )?;
+        *self = updated;
+        Ok(json!(self))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Session {
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub agent: String,
+    pub mode: String,
+    pub status: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub epoch: u64,
+    pub updated_at: u64,
+    pub controller: Option<String>,
+    pub options: Options,
+    pub native_id: Option<String>,
+    pub archived: bool,
+    pub pinned: bool,
+    pub unread: bool,
+    pub approvals: Vec<Approval>,
+    pub queue: Vec<Input>,
+    pub features: BTreeMap<String, Vec<String>>,
+    pub usage: Option<Value>,
+    pub pid: Option<u32>,
+    pub seq: u64,
+    #[serde(skip)]
+    pub terminal: String,
+    #[serde(skip)]
+    pub process: Option<Process>,
+    #[serde(skip)]
+    pub run: String,
+    #[serde(skip)]
+    pub background: HashSet<String>,
+}
+
+impl Session {
+    pub fn new(
+        peer: &str,
+        cwd: String,
+        agent: &str,
+        mode: &str,
+        title: &str,
+        options: Options,
+    ) -> Self {
+        Self {
+            id: id(),
+            cwd,
+            title: clipped(title, 220),
+            agent: agent.into(),
+            mode: mode.into(),
+            status: "idle".into(),
+            revision: 0,
+            epoch: 1,
+            updated_at: now(),
+            controller: Some(peer.into()),
+            options,
+            native_id: None,
+            archived: false,
+            pinned: false,
+            unread: false,
+            approvals: vec![],
+            queue: vec![],
+            features: BTreeMap::new(),
+            usage: None,
+            pid: None,
+            seq: 0,
+            terminal: String::new(),
+            process: None,
+            run: String::new(),
+            background: HashSet::new(),
+        }
+    }
+    pub fn authorize(&self, peer: &str, params: &Value) -> Result<()> {
+        ensure!(
+            self.controller.as_deref() == Some(peer)
+                && params["epoch"].as_u64() == Some(self.epoch),
+            "当前为观察者或控制权已变化，请先接管会话"
+        );
+        Ok(())
+    }
+    pub fn control(&mut self, peer: Option<&str>) {
+        if self.controller.as_deref() != peer {
+            self.controller = peer.map(String::from);
+            self.epoch += 1;
+        }
+    }
+    pub fn running(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "approval" | "question")
+    }
+    pub fn occupied(&self) -> bool {
+        self.process.is_some()
+            || self.running()
+            || !self.queue.is_empty()
+            || !self.approvals.is_empty()
+            || !self.background.is_empty()
+    }
+    pub fn releasable(&self, idle_minutes: u64) -> bool {
+        self.status == "idle"
+            && self.mode == "chat"
+            && self.process.is_some()
+            && self.native_id.is_some()
+            && self.background.is_empty()
+            && !self.pinned
+            && self.queue.is_empty()
+            && self.approvals.is_empty()
+            && now().saturating_sub(self.updated_at) >= idle_minutes * 60_000
+    }
+    pub fn release(&mut self) {
+        self.run.clear();
+        self.process = None;
+        self.pid = None;
+        self.approvals.clear();
+        self.background.clear();
+    }
+    pub fn persist(&self, db: &Connection) -> Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO sessions (id, meta) VALUES (?,?)",
+            params![self.id, serde_json::to_string(self)?],
+        )?;
+        Ok(())
+    }
+    pub fn publish(&mut self, ctx: &Context) -> Result<()> {
+        self.revision += 1;
+        self.persist(&ctx.db)?;
+        ctx.emit(json!({"type":"session","session":self}));
+        Ok(())
+    }
+    pub fn notify(&self, ctx: &Context, kind: &str) {
+        ctx.emit(json!({"type":"notify","id":self.id,"kind":kind}));
+    }
+    pub fn set_status(&mut self) {
+        self.status = if self.approvals.iter().any(|a| a.questions.is_empty()) {
+            "approval"
+        } else if !self.approvals.is_empty() {
+            "question"
+        } else {
+            "running"
+        }
+        .into();
+    }
+    pub fn snapshot(&self, ctx: &Context) -> Result<Value> {
+        let mut stmt = ctx.db.prepare_cached(
+            "SELECT data FROM messages WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1024",
+        )?;
+        let mut rows = stmt.query([&self.id])?;
+        let mut messages = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(0)?;
+            bytes += data.len();
+            if bytes > 1536 * 1024 {
+                break;
+            }
+            messages.push(serde_json::from_str::<Value>(&data)?);
+        }
+        messages.reverse();
+        Ok(json!({"session":self,"seq":self.seq,"terminal":self.terminal,"messages":messages}))
+    }
+    pub fn record(&self, db: &Connection, message: &Message) -> Result<()> {
+        db.execute("INSERT INTO messages(session_id, id, data) VALUES (?1,?2,?3) ON CONFLICT(session_id,id) DO UPDATE SET data=excluded.data",params![self.id,message.id,serde_json::to_string(message)?])?;
+        Ok(())
+    }
+    pub fn message(&mut self, ctx: &Context, message: Message) -> Result<()> {
+        self.record(&ctx.db, &message)?;
+        self.seq += 1;
+        ctx.emit(json!({"type":"message","id":self.id,"message":message,"seq":self.seq}));
+        Ok(())
+    }
+    pub fn delta(&mut self, ctx: &Context, id: &str, role: &str, text: &str) -> Result<()> {
+        let saved: Option<String> = ctx
+            .db
+            .query_row(
+                "SELECT data FROM messages WHERE session_id=?1 AND id=?2",
+                params![self.id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut message = match saved {
+            Some(data) => serde_json::from_str::<Message>(&data)?,
+            None => Message::new(role, "").identified(id),
+        };
+        if message.text.len() >= 96 * 1024 {
+            return Ok(());
+        }
+        message.text.push_str(text);
+        message.text = clipped(&message.text, 96 * 1024);
+        self.message(ctx, message)
+    }
+    pub fn terminal_data(&mut self, ctx: &Context, data: &str) {
+        self.terminal.push_str(data);
+        if self.terminal.len() > 512 * 1024 {
+            let start = self
+                .terminal
+                .ceil_char_boundary(self.terminal.len() - 448 * 1024);
+            self.terminal.drain(..start);
+        }
+        self.seq += 1;
+        ctx.emit(json!({"type":"terminal","id":self.id,"data":data,"seq":self.seq}));
+    }
+    pub fn user_message(&mut self, ctx: &Context, input: &Input) -> Result<()> {
+        let mut text = input.text.clone();
+        for path in &input.attachments {
+            text.push_str(&format!("\n@{path}"));
+        }
+        self.message(ctx, Message::new("user", &text).identified(&input.id))
+    }
+    pub fn dispatch(&self, action: Action) -> Result<()> {
+        let Some(Process::Chat(chat)) = &self.process else {
+            anyhow::bail!("当前没有活动聊天进程");
+        };
+        chat.send(action)
+    }
+    pub fn revert(&mut self, ctx: &Context, turns: usize) -> Result<()> {
+        // 回退只影响会话记录。告知网页用快照替换已显示的旧尾部。
+        ctx.db.execute("DELETE FROM messages WHERE session_id=?1 AND rowid >= (SELECT rowid FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user' ORDER BY rowid DESC LIMIT 1 OFFSET ?2)",params![self.id,turns-1])?;
+        self.seq += 1;
+        self.message(
+            ctx,
+            Message::new(
+                "system",
+                &format!("已回退 {turns} 轮对话，工作目录请通过 Git 核对。"),
+            ),
+        )
+    }
+}
+
+pub(crate) fn open(dir: &Path) -> Result<(Connection, Settings, HashMap<String, Session>)> {
+    let db = Connection::open(dir.join("agents.sqlite3"))?;
+    db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,meta TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,id));
+        CREATE TABLE IF NOT EXISTS hidden(agent TEXT NOT NULL, native_id TEXT NOT NULL,PRIMARY KEY(agent,native_id));
+        CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT NOT NULL);")?;
+    let config: Option<String> = db
+        .query_row("SELECT data FROM settings WHERE id=1", [], |row| row.get(0))
+        .optional()?;
+    let settings = config
+        .map(|s| serde_json::from_str::<Settings>(&s))
+        .transpose()?
+        .unwrap_or_default();
+    let mut sessions = HashMap::new();
+    {
+        let mut stmt = db.prepare("SELECT meta FROM sessions")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            let mut session: Session = serde_json::from_str(&row?)?;
+            session.control(None);
+            session.revision += 1;
+            if session.running() || !session.approvals.is_empty() || !session.queue.is_empty() {
+                session.status = "interrupted".into();
+                session.unread = true;
+            }
+            session.release();
+            sessions.insert(session.id.clone(), session);
+        }
+    }
+    for session in sessions.values() {
+        session.persist(&db)?;
+    }
+    Ok((db, settings, sessions))
+}
+
+impl Store {
+    pub fn delete(&mut self, id: &str) -> Result<Value> {
+        let session = self.sessions.get(id).context("会话不存在")?;
+        ensure!(
+            session.process.is_none() && session.queue.is_empty(),
+            "请先结束进程并清理队列"
+        );
+        let tx = self.ctx.db.transaction()?;
+        if let Some(native_id) = &session.native_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO hidden(agent,native_id) VALUES (?1,?2)",
+                params![session.agent, native_id],
+            )?;
+        }
+        tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        tx.commit()?;
+        self.sessions.remove(id);
+        self.ctx.history.clear();
+        self.ctx.emit(json!({"type":"removed","id":id}));
+        Ok(json!({"ok":true}))
+    }
+}

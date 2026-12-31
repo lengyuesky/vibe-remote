@@ -1,0 +1,52 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { Minus, Plus, SquareTerminal } from 'lucide-vue-next'
+import { currentMachine, currentProject, openSession, view } from '../bench'
+import { byRecent, loadProjects, online } from '../catalog'
+import { rpc } from '../bridge'
+import type { Session } from '../groups'
+import { report } from '../ui'
+import SessionPanel from './SessionPanel.vue'
+const busy = ref(false)
+const shells = computed(() => currentMachine.value?.sessions.filter(s => s.agent === 'shell' && !s.archived).sort(byRecent) || [])
+const shell = computed(() => shells.value.find(s => s.id === view.shell) || shells.value[0])
+watch(shell, value => { view.shell = value?.id || '' })
+async function start() {
+  const hostId = view.hostId
+  const cwd = view.cwd
+  if (!currentProject.value || !cwd || busy.value) return
+  busy.value = true
+  try {
+    if (!currentProject.value.trusted) {
+      if (!confirm('信任此目录并使用本机用户权限启动普通终端？\n' + cwd)) return
+      await rpc(hostId, 'project.trust', { path: cwd })
+      await loadProjects(hostId)
+    }
+    const result = await rpc<Session>(hostId, 'session.create', { cwd, agent: 'shell', mode: 'terminal', cols: 96, rows: 24 })
+    openSession(hostId, result)
+  } catch (reason) { report(reason) }
+  finally { busy.value = false }
+}
+</script>
+<template>
+  <div class="shell-bar">
+    <div class="row controls">
+      <strong class="row small"><SquareTerminal />终端</strong>
+      <div class="list row grow">
+        <button v-for="(item,i) of shells" :key="item.id" :title="item.cwd" class="small" :class="{ selected: item.id === shell?.id }" @click="view.shell = item.id">{{ item.title }} {{ i + 1 }}</button>
+      </div>
+      <button class="icon" title="新建普通终端" aria-label="新建普通终端" :disabled="busy || !online(view.hostId) || !currentProject" @click="start"><Plus /></button>
+      <button class="icon" title="折叠终端" @click="view.showShell = false"><Minus /></button>
+    </div>
+    <SessionPanel v-if="shell" :key="view.hostId + shell.id" :host-id="view.hostId" :id="shell.id" active shell />
+    <div v-else class="empty"><button class="btn" :disabled="busy || !online(view.hostId) || !currentProject" @click="start"><Plus />在当前项目启动终端</button></div>
+  </div>
+</template>
+<style scoped>
+.shell-bar { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--border); }
+.controls { padding: 3px 11px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.controls strong { margin-right: 7px; }
+.list { overflow: auto; scrollbar-width: none; }
+.list button { border-radius: 5px; padding: 4px 10px; color: var(--muted); white-space: nowrap; }
+.list .selected { background: var(--active); color: var(--text); }
+</style>

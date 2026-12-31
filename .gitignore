@@ -1,0 +1,14 @@
+/target
+/web/dist/
+/web/node_modules/
+/web/src/wasm/
+*.tsbuildinfo
+.DS_Store
+/.vibe/
+/release/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.sqlite3*

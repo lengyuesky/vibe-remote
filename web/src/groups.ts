@@ -1,0 +1,76 @@
+export type Options = { model?: string; effort?: string; permission?: string; sandbox?: string }
+export interface Agent {
+  id: string
+  name: string
+  version: string
+  level: number
+  available: boolean
+  capabilities: string[]
+  error?: string
+}
+export interface Approval {
+  id: string
+  title: string
+  detail: string
+  questions: { id: string; text: string; options: string[]; multi: boolean }[]
+}
+export interface Session {
+  id: string
+  title: string
+  cwd: string
+  agent: string
+  mode: 'chat' | 'terminal'
+  nativeId: string | null
+  updatedAt: number
+  archived: boolean
+  pinned: boolean
+  unread: boolean
+  controller: string | null
+  epoch: number
+  revision?: number
+  options: Options
+  status: 'idle' | 'running' | 'approval' | 'question' | 'error' | 'interrupted' | 'ended'
+  approvals: Approval[]
+  queue: { id: string; text: string; attachments: string[] }[]
+  usage?: { input: number; output: number; total: number; context?: number }
+  pid?: number
+  features?: { models?: string[]; commands?: string[]; skills?: string[]; mcp?: string[] }
+}
+export interface Message {
+  id: string
+  role: 'user' | 'assistant' | 'reasoning' | 'tool' | 'system'
+  text: string
+  createdAt: number
+  title?: string
+}
+export interface History {
+  nativeId: string
+  agent: string
+  title: string
+  cwd: string
+  updatedAt: number
+  active: boolean
+  sessionId?: string
+  attachable?: boolean
+}
+export interface Settings {
+  idleMinutes: number
+  maxParallel: number
+  codexHistory: boolean
+  claudeHistory: boolean
+}
+export interface HostInfo {
+  platform: string
+  arch: string
+  version: string
+  roots: string[]
+  shell: boolean
+  cpu: number
+  memory: number
+  memoryTotal: number
+  diskFree: number
+  uptime: number
+  indexed?: number
+  cacheBytes?: number
+  diagnostics: string[]
+}

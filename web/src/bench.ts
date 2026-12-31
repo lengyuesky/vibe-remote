@@ -1,0 +1,189 @@
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { cache, cached, rpc, state } from './bridge'
+import type { Project, WorkspaceDoc } from './workspace/types'
+import { hosts, host, loadProjects, machines, online, removed, session, upsert } from './catalog'
+import type { Session } from './groups'
+import { mobile, report } from './ui'
+
+export type Screen = 'activity' | 'devices' | 'projects' | 'view' | 'files'
+export type Dialog = 'pair' | 'devices' | 'settings' | 'create' | 'history' | 'project' | 'search' | 'activity' | ''
+export type Tab = {
+  key: string
+  hostId: string
+  cwd: string
+  title: string
+  id?: string
+  doc?: WorkspaceDoc
+  dirty?: boolean
+}
+export const view = reactive({
+  screen: 'activity' as Screen, dialog: '' as Dialog, hostId: '', cwd: '', historyAgent: '',
+  tabs: [] as Tab[], primary: '', secondary: '', focus: '', split: 'horizontal',
+  maximized: false, shell: '', showShell: false, rightOverlay: false,
+})
+export const focused = computed(() => view.tabs.find(t => t.key === view.focus))
+export const currentHost = computed(() => host(view.hostId))
+export const currentMachine = computed(() => machines[view.hostId])
+export const currentProject = computed(() => currentMachine.value?.projects.find(p => p.path === view.cwd))
+export const mention = ref<{ tab: string; path: string }>()
+export function tabFor(hostId: string, id: string) {
+  return view.tabs.find(t => t.hostId === hostId && t.id === id)
+}
+export function switchHost(id: string, cwd?: string) {
+  view.hostId = id
+  const projects = machines[id]?.projects
+  view.cwd = cwd || projects?.find(p => !p.missing)?.path || ''
+}
+export function show(dialog: Dialog, historyAgent = '') {
+  view.historyAgent = historyAgent
+  if (mobile.value && (dialog === 'devices' || dialog === 'activity')) {
+    view.dialog = ''
+    view.screen = dialog
+  } else view.dialog = dialog
+}
+export function create(hostId = view.hostId, cwd = view.cwd) {
+  switchHost(hostId, cwd)
+  if (!hostId) { show(state.admin ? 'pair' : 'devices'); return }
+  if (!online(hostId)) { show('devices'); return }
+  show(!view.cwd ? 'project' : 'create')
+}
+export function activate(tab: Tab) {
+  if (tab.key !== view.primary && tab.key !== view.secondary) {
+    if (view.secondary && view.focus === view.secondary) view.secondary = tab.key
+    else view.primary = tab.key
+  }
+  view.focus = tab.key
+  switchHost(tab.hostId, tab.cwd)
+  view.dialog = ''
+  view.screen = 'view'
+  view.rightOverlay = false
+}
+function add(tab: Tab) {
+  const existing = view.tabs.find(t => t.key === tab.key)
+  if (!existing) view.tabs.push(tab)
+  else if (tab.doc) existing.doc = tab.doc
+  activate(tab)
+}
+export function openSession(hostId: string, s: Session) {
+  upsert(hostId, s)
+  if (s.agent === 'shell' && !mobile.value) {
+    switchHost(hostId, s.cwd)
+    view.shell = s.id
+    view.showShell = true
+    view.maximized = false
+    view.dialog = ''
+    return
+  }
+  add({ key: hostId + ':' + s.id, hostId, cwd: s.cwd, title: s.title, id: s.id })
+}
+export function openDocument(doc: WorkspaceDoc) {
+  const key = JSON.stringify([view.hostId, doc.project, doc.path, doc.kind, doc.staged])
+  const title = doc.kind === 'file' ? doc.name : doc.name + (doc.staged ? ' · 已暂存' : ' · Diff')
+  add({ key, hostId: view.hostId, cwd: doc.project, title, doc })
+}
+export function split(key?: string) {
+  if (view.secondary && !key) {
+    view.primary = view.focus
+    view.secondary = ''
+    return
+  }
+  const candidate = key ? view.tabs.find(t => t.key === key) : view.tabs.find(t => t.key !== view.focus)
+  if (!candidate || candidate.key === view.focus) return
+  view.primary = view.focus
+  view.secondary = candidate.key
+  view.maximized = false
+  activate(candidate)
+}
+export function close(tab: Tab) {
+  if (tab.dirty && !confirm('“' + tab.title + '”有未保存的修改，确定放弃并关闭吗？')) return
+  const index = view.tabs.indexOf(tab)
+  if (index < 0) return
+  view.tabs.splice(index, 1)
+  if (tab.key === view.secondary) view.secondary = ''
+  else if (tab.key === view.primary) {
+    view.primary = view.secondary || view.tabs[Math.min(index, view.tabs.length - 1)]?.key || ''
+    view.secondary = ''
+  }
+  if (tab.key === view.focus) {
+    view.focus = view.primary
+    if (focused.value) activate(focused.value)
+  }
+  if (view.tabs.length === 0) view.maximized = false
+}
+export function moveTab(sourceKey: string, destinationKey: string) {
+  const src = view.tabs.findIndex(t => t.key === sourceKey)
+  const dst = view.tabs.findIndex(t => t.key === destinationKey)
+  if (src >= 0 && dst >= 0 && src !== dst) view.tabs.splice(dst, 0, ...view.tabs.splice(src, 1))
+}
+export async function projectAdded(project: Project) {
+  const id = view.hostId
+  view.dialog = ''
+  try {
+    await loadProjects(id)
+    if (view.hostId === id) {
+      switchHost(id, project.path)
+      if (mobile.value) view.screen = 'projects'
+    }
+  } catch (err) { report(err) }
+}
+export async function removeProject(path: string, external = false) {
+  const id = view.hostId
+  const tabs = view.tabs.filter(t => t.hostId === id && t.cwd === path)
+  if (!external && !confirm('移除项目登记？本机目录和原生历史将保留。')) return
+  try {
+    if (!external) await rpc(id, 'project.remove', { path })
+    await loadProjects(id)
+    for (const tab of tabs) if (!tab.dirty) close(tab)
+    if (view.hostId === id && view.cwd === path) switchHost(id)
+  } catch (err) { report(err) }
+}
+export function addMention(path: string) {
+  const chat = [focused.value, ...view.tabs].find(t => t && t.id && t.hostId === view.hostId && t.cwd === view.cwd && session(t.hostId, t.id)?.mode === 'chat')
+  if (chat) {
+    activate(chat)
+    mention.value = { tab: chat.key, path }
+  } else {
+    report('请先在该项目中打开聊天会话')
+  }
+}
+export function useLayout() {
+  const restored = ref(false)
+  function snapshot() {
+    return {
+      hostId: view.hostId, cwd: view.cwd, tabs: view.tabs.filter(t => !t.dirty).map(t => ({ ...t, dirty: false })),
+      primary: view.primary, secondary: view.secondary, focus: view.focus, split: view.split,
+      shell: view.shell, showShell: view.showShell,
+    }
+  }
+  const key = mobile.value ? 'layout/mobile' : 'layout/desktop'
+  cached<ReturnType<typeof snapshot>>(key).then(layout => {
+    if (!layout || view.tabs.length || !host(layout.hostId)) return
+    const tabs = layout.tabs.filter(t => host(t.hostId))
+    Object.assign(view, layout, { tabs })
+    if (!tabs.some(t => t.key === view.primary)) view.primary = tabs[0]?.key || ''
+    if (!tabs.some(t => t.key === view.secondary)) view.secondary = ''
+    if (!focused.value) view.focus = view.primary
+  }).catch(report).finally(() => { restored.value = true })
+  watch(() => hosts.value.map(h => h.id), ids => {
+    if (!ids.includes(view.hostId)) switchHost(ids[0] || '')
+    for (const tab of [...view.tabs]) if (!ids.includes(tab.hostId)) { tab.dirty = false; close(tab) }
+  }, { immediate: true })
+  watch(() => currentMachine.value?.projects, projects => {
+    if (!view.cwd && projects?.length) switchHost(view.hostId)
+  }, { immediate: true })
+  watch(removed, info => {
+    if (!info) return
+    const tab = tabFor(info.hostId, info.id)
+    if (tab) close(tab)
+  })
+  let saveTimer: number
+  watch(snapshot, () => {
+    if (!restored.value) return
+    clearTimeout(saveTimer)
+    saveTimer = window.setTimeout(() => cache(key, snapshot()).catch(report), 250)
+  }, { deep: true })
+  onUnmounted(() => {
+    clearTimeout(saveTimer)
+    Object.assign(view, { screen: 'activity', dialog: '', hostId: '', cwd: '', tabs: [], primary: '', secondary: '', focus: '', shell: '', showShell: false, maximized: false })
+  })
+}

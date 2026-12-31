@@ -1,0 +1,135 @@
+# Agent、终端与会话恢复
+
+## 接入和恢复
+
+在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动原版程序，终端在创建时启动。接入端继承本机环境，临时选项只传给本次启动的进程。CLI 正常产生的原生会话记录由 CLI 自己管理。
+
+| 操作 | Codex | Claude Code |
+|---|---|---|
+| 结构化聊天 | 每个活动聊天独立启动一个 `codex app-server`，通过标准输入输出交换 JSONL | `claude -p` 双向 `stream-json`，权限回调走 `--permission-prompt-tool stdio` |
+| 运行中发消息 | 可用时用 `turn/steer` 指定当前回合，原生回合变化则转入队列 | 排入下一轮。停止并发送会先请求中断，等待原生结果 |
+| 原生历史 | 按授权目录过滤 `thread/list`，打开时分页读取最近回合，按线程 ID 恢复 | 只读检索 `CLAUDE_CONFIG_DIR/projects` 或默认用户目录下的 `.claude/projects`，按会话 ID 恢复 |
+| 外部会话 | 核对目录、线程状态、最近回合和可访问的原生守护进程。独立前台进程的空闲状态可能对其它进程不可见，续聊前应先退出原前台会话 | 通过 `claude agents --json` 检查写入归属。可识别的后台实例提供 `claude attach` 终端。活动前台会话可查看历史，发送需先结束原进程 |
+| 切换终端 | 已有原生 ID 时通过 `codex resume` 继续。直接启动的新 TUI 由 CLI 生成 ID，结束终端后从历史中选择该记录 | 已有原生 ID 时用 `--resume`。检测到会话恢复能力后，新建终端使用 `--session-id`，完成一轮并产生持久记录后可切回聊天。仅支持终端的旧版由 CLI 自行分配 ID |
+
+在另一台设备点「接管」可以操作同一进程。聊天切到原生终端需要先结束当前回合、后台任务并清空队列。切回聊天先结束终端，接入端按原生 ID 重新读取最近记录。临时 Shell、子任务及进程内状态随原进程结束。若在 TUI 中主动切换到其他会话，请从历史按目标记录继续。
+
+外部 Claude 后台会话可在原生历史中选择「接入终端」。接入端按完整会话 ID 定位后台记录，再用对应短 ID 启动 `claude attach`。结束这个终端只会断开附着，原后台实例由 Claude Code 管理。需要继续操作时，在原生历史中刷新并再次接入。要改用结构化聊天，应先通过原版 CLI 停止对应的后台实例。
+
+原生能力以当前主机检测结果为准。接入端读取版本、帮助以及本机 Codex 临时导出的协议声明。手动重新检测会重查全部接口。当前结构化适配按等级 2 报告，等级 1 提供终端，等级 0 表示程序不可用。模型、Skills、MCP 和命令清单来自运行时实际返回的字段。原生回退仅影响对话，磁盘变化请在 Git 页核对。
+
+## 状态和容量
+
+- 每次接管或释放控制权都会更新 `epoch`。断开连接时只收回控制权，原生进程与审批按 CLI 的取消和超时规则继续。接入端重启时会清除旧审批、进程和控制权，将仍在执行或有排队消息的记录标为中断。原有队列保留供用户核对。
+- 默认最多同时运行 8 个任务。可按原生 ID 恢复的空闲聊天默认在 30 分钟后回收，每 20 秒检查一次。常驻会话、待处理请求、已报告的后台工作、排队消息和交互终端会阻止自动回收。仍占用资源的会话也会阻止自动重启和删除对应工作树。
+- 历史索引缓存 20 秒，每次列表最多返回 2,000 条。打开原生记录时读取最近约 1 MiB 消息。网页会话快照最多返回最近 1,024 条、合计 1.5 MiB 消息。每个终端保留最多 512 KiB 内存回放，重启后清空。清理缓存会移除索引和已结束终端的回放。
+- 每条输入最多 96 KiB 文本、16 个附件，图片合计最多 16 MiB。图片通过原生图片接口传递，普通附件按本机路径引用。待发送队列上限 32 条。接入端在出队时重新校验项目信任和附件路径。
+- 审批卡使用原生请求标识关联本回合的命令或补丁。目标路径或详情尚未到达时显示提示，收到差异后更新同一张卡片。接入端拒绝无法识别的请求及超过 80 KiB 的审批详情。原生取消、回合结束或已答复的请求失效。
+
+## RPC 约定
+
+参数和返回值采用 JSON。时间戳为 Unix 毫秒，主机由外层路由，路径使用主机绝对路径。会话级写操作需要当前连接持有控制权及对应 epoch。获取控制权、标记已读和只读操作除外。
+
+## 主要类型
+
+~~~ts
+type Options = { model?: string, effort?: string, permission?: string, sandbox?: string }
+type Agent = {
+  id: string, name: string, version: string, level: number, available: boolean,
+  capabilities: string[], error?: string
+}
+type Question = { id: string, text: string, options: string[], multi: boolean }
+type Approval = { id: string, title: string, detail: string, questions: Question[] }
+type Session = {
+  id: string, title: string, cwd: string, agent: string, mode: 'chat'|'terminal',
+  nativeId: string|null, updatedAt: number, archived: boolean, pinned: boolean,
+  unread: boolean, controller: string|null, epoch: number, revision: number, seq: number, options: Options,
+  status: 'idle'|'running'|'approval'|'question'|'error'|'interrupted'|'ended',
+  approvals: Approval[], queue: {id:string,text:string,attachments:string[]}[],
+  usage: {input:number,output:number,total:number,context?:number|null}|null, pid: number|null,
+  features?: {models?:string[],commands?:string[],skills?:string[],mcp?:string[]}
+}
+type Message = {
+  id: string, role: 'user'|'assistant'|'reasoning'|'tool'|'system', text: string,
+  createdAt: number, title?: string
+}
+type History = {
+  nativeId: string, agent: string, title: string, cwd: string,
+  updatedAt: number, active: boolean, sessionId?: string, attachable?: boolean
+}
+type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,claudeHistory:boolean}
+~~~
+
+## 方法
+
+| 方法 | 参数 | 返回 |
+|---|---|---|
+| agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、shell 或主机登记的名称 |
+| agent.settings | {} | Settings |
+| agent.configure | Partial<Settings> | Settings |
+| agent.clearCache | {} | {ok:true} |
+| session.list | {} | Session[]，含归档 |
+| session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number} |
+| session.create | {agent,cwd,mode,title?,options?,cols?,rows?} | Session，默认取得控制权。普通终端 agent=shell，mode=terminal |
+| session.take | {id} | Session，控制权变更时 epoch 增加 |
+| session.read | {id} | Session |
+| session.send | {id,epoch,text,attachments?:string[],mode?:'steer'或'queue'或'interrupt'} | Session，默认 steer，附件传已上传到主机的路径 |
+| session.stop | {id,epoch} | Session，停止当前回合 |
+| session.end | {id,epoch} | Session，结束进程 |
+| session.mode | {id,epoch,mode,cols?,rows?} | Session，空闲聊天可切终端，终端先 end 再切回 chat |
+| session.update | {id,epoch,title?,pinned?,archived?,options?} | Session，空闲时更新 options |
+| session.answer | {id,epoch,approvalId,allow:boolean,answers?:Record<string,string[]>} | Session，answers 为问题 ID 到答案的映射 |
+| session.queue | {id,epoch,queueId,text?:string,remove?:boolean} | Session |
+| session.delete | {id,epoch} | {ok:true}，清理已结束的网页记录，关联的原生历史在本接入端隐藏 |
+| session.compact | {id,epoch} | Session，支持时压缩当前上下文 |
+| session.fork | {id,epoch} | Session，支持时分叉为新会话 |
+| session.rollback | {id,epoch,turns:number} | Session，支持时回退指定会话轮数 |
+| terminal.input | {id,epoch,data:string} | {ok:true}，原始终端字符串 |
+| terminal.resize | {id,epoch,rows:number,cols:number} | {ok:true} |
+| history.list | {cwd?,agent?,refresh?:boolean} | History[] |
+| history.open | {agent,nativeId} | Session，仅加载历史并建立索引，发送后恢复 |
+| history.attach | {agent,nativeId} | Session，仅 attachable 的原生活跃后台会话 |
+| history.delete | {agent,nativeId,confirm:true} | {ok:true}，仅支持明确可删除的非活跃原生历史 |
+
+Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
+
+## 广播事件
+
+~~~ts
+{type:'session',session:Session}
+{type:'removed',id:string}
+{type:'message',id:string,message:Message,seq:number}
+{type:'terminal',id:string,data:string,seq:number}
+{type:'notify',id:string,kind:'approval'|'question'|'complete'|'error'}
+~~~
+
+message 以 message.id 覆盖同一消息。terminal 按顺序写入 xterm.js，data 是原始字符串。每条会话的 message 和 terminal 共享递增序号。接收方发现跳号或重连时以 session.get 快照为准，丢弃不大于快照 seq 的旧事件。session 事件是当前元数据，可用于刷新侧栏和审批卡片。
+
+会话元数据采用独立的 revision。每次发布或重启恢复时递增，旧记录缺失时从 0 开始。网页合并列表、快照、命令结果和事件时优先比较 revision，这样同一毫秒内的旧响应也无法重新打开刚处理的审批。
+
+## 验证记录
+
+2026-12-30 在 macOS 27.3.1 arm64、Vibe Remote 0.1.0 上使用独立临时目录。下列接入端测试通过 Manager 接口模拟不同控制连接。
+
+| 环境 | 观测结果 |
+|---|---|
+| Codex CLI 0.180.0，主机实际模型路由 | 只读沙箱触发写入审批，卡片含目标文件与待写入内容。断开 48 秒后进程与请求 ID 一致。第二个连接接管并拒绝，旧控制者及重复答复被拒，文件未创建。重新发现历史，按原 ID 续聊成功。另一次测试验证聊天切到原生终端产生输出，结束后按同一 ID 取回助手回复 |
+| Claude Code 2.1.358，主机默认模型路由 | 结构化请求及直接执行原版 CLI 的最小请求均返回 HTTP 403。路由报告当前模型未包含在该提供方任一账号或密钥的模型允许列表中。默认模型真实对话和工具写入仍待该主机路由可用后复测 |
+| Claude Code 2.1.358，原版 CLI 和本机环回模型夹具 | 隔离子进程使用临时配置及虚拟认证值，模型响应由本机测试服务生成。原版 CLI 发起 Write 审批并执行真实文件操作。分别断言允许后文件内容准确、拒绝后文件不存在。覆盖断线接管、重复答复、第二个接入端只读打开且发送被拒、原 ID 续聊、聊天与原生终端往返 |
+| Claude 外部后台会话，原版 CLI 和环回夹具 | 在独立目录完成信任后通过 `claude --bg --permission-mode manual` 启动。按该目录查询历史，先只读打开，再通过 PTY 附着并读到首轮回复。第二个连接接管后通过 PTY 发出新消息。断开再附着能看到第二条回复。两次脱离后原后台 PID 和完整会话 ID 一致。原生记录中两条输入、两条回复各出现一次，迟到输入出现零次 |
+| 空闲回收，三个独立 Claude 进程和环回夹具 | 设为空闲 1 分钟，经历约 80 秒的真实定时检查。普通空闲聊天释放进程，常驻聊天与待审批任务保留原 PID，审批 ID 和详情一致。已释放的聊天以新 PID 按原生 ID 续聊并取得预期回复 |
+| 本机 Shell 与协议回归 | PTY 中文输出和调整尺寸、接管后旧输入及旧尺寸失效、进程回收条件、后台子任务状态、迟到的审批详情更新、会话元数据恢复和缓存清理通过 |
+
+各类第三方 MCP、项目 Hooks、全部模型参数组合与原生回退的实际效果仍依赖本机安装环境，以上测试仅覆盖表中场景。
+
+~~~sh
+cargo test --locked -p vibe-agent -p vibe-agent-api -p vibe-agent-codex -p vibe-agent-claude -p vibe-terminal
+cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_claude_control --nocapture
+cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_idle_cleanup --nocapture
+~~~
+
+以下测试会调用主机已配置的模型，使用临时项目触发写文件审批并拒绝，再按原 ID 续聊。可将 VIBE_TEST_AGENT 改为 claude 复核另一条路由。
+
+~~~sh
+VIBE_TEST_AGENT=codex VIBE_TEST_DISCONNECT_SECS=48 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact live_native_chat --nocapture
+~~~

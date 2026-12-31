@@ -1,0 +1,14 @@
+[Unit]
+Description=Vibe Remote host connector
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/vibe-client run
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/vibe-remote/client.env
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

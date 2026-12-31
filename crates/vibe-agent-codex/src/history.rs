@@ -1,0 +1,201 @@
+//! 原生历史仅读列表元数据，用户打开某条记录时才读取正文。
+use super::items;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
+use vibe_agent_api::{History, Message, array, clipped, str_at};
+
+struct Reader {
+    child: Child,
+    output: Lines<BufReader<ChildStdout>>,
+}
+impl Reader {
+    async fn spawn(program: &str, proxy: bool) -> Result<Self> {
+        let mut command = Command::new(program);
+        command.arg("app-server");
+        if proxy {
+            command.arg("proxy");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().context("Codex 无输出管道")?).lines();
+        let mut reader = Self { child, output };
+        reader.invoke(super::initialize()).await?;
+        reader
+            .write(json!({"method":"initialized","params":{}}))
+            .await?;
+        Ok(reader)
+    }
+    async fn write(&mut self, request: Value) -> Result<()> {
+        let mut line = serde_json::to_vec(&request)?;
+        line.push(b'\n');
+        self.child
+            .stdin
+            .as_mut()
+            .context("Codex 已退出")?
+            .write_all(&line)
+            .await?;
+        Ok(())
+    }
+    async fn invoke(&mut self, request: Value) -> Result<Value> {
+        let id = request["id"].clone();
+        self.write(request).await?;
+        timeout(Duration::from_secs(8), async {
+            while let Some(line) = self.output.next_line().await? {
+                let value: Value = serde_json::from_str(&line)?;
+                if value["id"] == id && value["method"].is_null() {
+                    if !value["error"].is_null() {
+                        bail!("Codex 历史读取失败。{}", str_at(&value["error"], "message"));
+                    }
+                    return Ok(value["result"].clone());
+                }
+            }
+            bail!("Codex 读取历史时已退出")
+        })
+        .await
+        .context("Codex 读取历史超时")?
+    }
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.invoke(json!({"id":"lookup","method":method,"params":params}))
+            .await
+    }
+}
+
+fn entry(thread: &Value) -> Option<History> {
+    if thread["ephemeral"] == true || thread["parentThreadId"].is_string() {
+        return None;
+    }
+    let title = thread["name"]
+        .as_str()
+        .unwrap_or_else(|| str_at(thread, "preview"));
+    Some(History {
+        agent: "codex".into(),
+        native_id: thread["id"].as_str()?.into(),
+        title: clipped(title, 180),
+        cwd: thread["cwd"].as_str()?.to_owned(),
+        updated_at: thread["updatedAt"].as_u64()?.saturating_mul(1000),
+        active: thread["status"]["type"] == "active",
+        attachable: false,
+        file: None,
+        session_id: None,
+        attach_id: None,
+    })
+}
+
+pub async fn list(program: &str, cwd: Option<&str>, lookup: Option<&str>) -> Result<Vec<History>> {
+    let mut reader = Reader::spawn(program, false).await?;
+    let mut entries = vec![];
+    let mut params = json!({
+        "limit":100,
+        "sortKey":"updated_at",
+        "modelProviders":[],
+        "sourceKinds":["cli","vscode","exec","appServer"],
+        "cwd":cwd
+    });
+    if let Some(id) = lookup {
+        params["includedThreadIds"] = json!([id]);
+    }
+    loop {
+        let result = reader.call("thread/list", params.clone()).await?;
+        entries.extend(array(&result["data"]).iter().filter_map(entry));
+        let next = &result["nextCursor"];
+        if !next.is_string() || *next == params["cursor"] || entries.len() >= 10000 {
+            break;
+        }
+        params["cursor"] = next.clone();
+    }
+    Ok(entries)
+}
+
+async fn live_on_daemon(program: &str, id: &str) -> bool {
+    // 新起的 stdio 子进程看不到其他进程的活动状态。已有原生守护进程时额外核实。
+    timeout(Duration::from_millis(800), async {
+        let mut reader = Reader::spawn(program, true).await?;
+        let result = reader.call("thread/read", json!({"threadId":id})).await?;
+        Ok::<bool, anyhow::Error>(result["thread"]["status"]["type"] == "active")
+    })
+    .await
+    .is_ok_and(|result| result.unwrap_or(false))
+}
+
+async fn verify(reader: &mut Reader, id: &str, cwd: &str) -> Result<Value> {
+    let thread = reader.call("thread/read", json!({"threadId":id})).await?["thread"].take();
+    ensure!(
+        thread["id"] == id && thread["cwd"] == cwd,
+        "原生会话目录或标识已变化，刷新历史后重试"
+    );
+    Ok(thread)
+}
+
+pub async fn active(program: &str, id: &str, cwd: &str) -> Result<bool> {
+    let mut reader = Reader::spawn(program, false).await?;
+    let thread = verify(&mut reader, id, cwd).await?;
+    if thread["status"]["type"] == "active" {
+        return Ok(true);
+    }
+    let last = reader
+        .call(
+            "thread/turns/list",
+            json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"}),
+        )
+        .await?;
+    Ok(last["data"][0]["status"] == "inProgress" || live_on_daemon(program, id).await)
+}
+
+pub async fn read(program: &str, id: &str, cwd: &str) -> Result<(Vec<Message>, bool)> {
+    let mut reader = Reader::spawn(program, false).await?;
+    let thread = verify(&mut reader, id, cwd).await?;
+    let mut active = thread["status"]["type"] == "active";
+    let mut pages = vec![];
+    let mut params = json!({"threadId":id,"sortDirection":"desc","itemsView":"full","limit":15});
+    let mut total = 0;
+    loop {
+        let result = reader.call("thread/turns/list", params.clone()).await?;
+        let data = array(&result["data"]);
+        if pages.is_empty() && result["data"][0]["status"] == "inProgress" {
+            active = true;
+        }
+        for turn in data {
+            let messages = array(&turn["items"])
+                .iter()
+                .filter_map(|item| {
+                    let mut message = items::message(item)?;
+                    if item["startedAtMs"].is_null()
+                        && let Some(started) = turn["startedAt"].as_u64()
+                    {
+                        message.created_at = started.saturating_mul(1000);
+                    }
+                    Some(message)
+                })
+                .collect::<Vec<_>>();
+            total += messages.iter().map(|m| m.text.len() + 200).sum::<usize>();
+            pages.push(messages);
+        }
+        let next = &result["nextCursor"];
+        if total > 1024 * 1024 || !next.is_string() || params["cursor"] == *next {
+            break;
+        }
+        params["cursor"] = next.clone();
+    }
+    Ok((
+        pages.into_iter().rev().flatten().collect(),
+        active || live_on_daemon(program, id).await,
+    ))
+}
+
+pub async fn delete(program: &str, id: &str, cwd: &str) -> Result<()> {
+    ensure!(!active(program, id, cwd).await?, "原生会话仍在运行");
+    let mut reader = Reader::spawn(program, false).await?;
+    verify(&mut reader, id, cwd).await?;
+    reader.call("thread/delete", json!({"threadId":id})).await?;
+    Ok(())
+}

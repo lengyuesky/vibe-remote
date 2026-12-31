@@ -1,0 +1,322 @@
+use crate::{Config, runtime::Runtime};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use vibe_crypto::Tunnel;
+use vibe_protocol::{Command, Grant, MAX_FRAME, MIN_PROTOCOL, PROTOCOL, Wire, check_url, digest};
+
+type Responses = mpsc::Sender<(String, Value)>;
+struct Client {
+    channel: Tunnel,
+    grant: Grant,
+    queue: mpsc::Sender<Command>,
+}
+
+fn trusted(dir: &Path, cfg: &Config, g: &Grant) -> bool {
+    if !g.valid() {
+        return false;
+    }
+    if g.browser == cfg.owner.browser {
+        return g.key == cfg.owner.key && g.signer == cfg.owner.signer;
+    }
+    if g.signature == "local" {
+        let file = dir.join(format!("trust-{}.json", digest(&g.browser)));
+        return std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Grant>(&b).ok())
+            .is_some_and(|local| {
+                local.key == g.key
+                    && local.browser == g.browser
+                    && local.signer == g.signer
+                    && local.expires == g.expires
+            });
+    }
+    g.verify(&cfg.owner.signer, &cfg.id, &cfg.key).is_ok()
+}
+
+fn start_queue(peer: String, rt: Arc<Runtime>, responses: Responses) -> mpsc::Sender<Command> {
+    let (tx, mut rx) = mpsc::channel::<Command>(128);
+    tokio::spawn(async move {
+        let slots = Arc::new(tokio::sync::Semaphore::new(8));
+        while let Some(cmd) = rx.recv().await {
+            if rx.is_closed() {
+                break;
+            }
+            // Keep terminal keys, approvals and lifecycle actions ordered. Slow workspace
+            // reads and Git requests can progress independently of this connection.
+            if matches!(
+                cmd.method.split('.').next(),
+                Some("fs" | "git" | "project" | "history" | "host")
+            ) {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                if rx.is_closed() {
+                    break;
+                }
+                let (rt, peer, out) = (rt.clone(), peer.clone(), responses.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    execute(&rt, &peer, cmd, &out).await;
+                });
+            } else {
+                execute(&rt, &peer, cmd, &responses).await;
+            }
+        }
+        rt.agents.disconnect(&peer).await;
+    });
+    tx
+}
+async fn execute(rt: &Runtime, peer: &str, cmd: Command, out: &Responses) {
+    let id = cmd.id.clone();
+    let response = rt
+        .handle(peer, cmd)
+        .await
+        .unwrap_or_else(|e| json!({"id":id,"type":"reply","error":e.to_string()}));
+    let _ = out.send((peer.to_string(), response)).await;
+}
+
+struct Router<'a> {
+    dir: &'a Path,
+    cfg: &'a Config,
+    rt: Arc<Runtime>,
+    peers: HashMap<String, Client>,
+    grants: HashMap<String, Grant>,
+    responses: Responses,
+    wire: mpsc::Sender<Wire>,
+}
+impl Router<'_> {
+    async fn send(&self, packet: Wire) -> Result<()> {
+        self.wire.send(packet).await.context("中继连接已关闭")
+    }
+    async fn reply(&mut self, peer: &str, value: &Value) -> Result<()> {
+        let Some(client) = self.peers.get_mut(peer) else {
+            return Ok(());
+        };
+        if !client.grant.valid() {
+            self.peers.remove(peer);
+            return Ok(());
+        }
+        let mut body = serde_json::to_string(value)?;
+        if body.len() > 4 * 1024 * 1024 {
+            body = json!({"type":"reply","id":value["id"],"error":"结果超过通道上限，请缩小范围"})
+                .to_string();
+        }
+        let data = client.channel.seal(&body).map_err(anyhow::Error::msg)?;
+        self.send(Wire::Frame {
+            host: self.cfg.id.clone(),
+            peer: peer.into(),
+            hello: false,
+            data,
+        })
+        .await
+    }
+    async fn receive(&mut self, msg: Wire) -> Result<()> {
+        match msg {
+            Wire::Welcome { protocol, .. } => {
+                ensure!(
+                    (MIN_PROTOCOL..=PROTOCOL).contains(&protocol),
+                    "服务端需要其他协议版本"
+                );
+                self.rt.log("已连接服务端");
+                tracing::info!(protocol, "已连接服务端");
+            }
+            Wire::Sync { grants } => {
+                self.grants = grants
+                    .into_iter()
+                    .filter(|g| trusted(self.dir, self.cfg, g))
+                    .map(|g| (g.browser.clone(), g))
+                    .collect();
+                self.peers
+                    .retain(|_, c| self.grants.get(&c.grant.browser) == Some(&c.grant));
+            }
+            Wire::Leave { peer } => {
+                self.peers.remove(&peer);
+            }
+            Wire::Frame {
+                host,
+                peer,
+                data,
+                hello,
+            } if host == self.cfg.id => {
+                let Some((id, _)) = peer.split_once('.') else {
+                    return Ok(());
+                };
+                let Some(grant) = self.grants.get(id).filter(|g| g.valid()).cloned() else {
+                    return Ok(());
+                };
+                if hello {
+                    if self.peers.contains_key(&peer) {
+                        return Ok(());
+                    }
+                    let context = format!("vibe-v1|{peer}|{host}");
+                    let Ok(mut channel) =
+                        Tunnel::new(&self.cfg.secret, &grant.key, &context, false)
+                    else {
+                        return Ok(());
+                    };
+                    let Ok(answer) = channel.step(&data) else {
+                        return Ok(());
+                    };
+                    let queue = start_queue(peer.clone(), self.rt.clone(), self.responses.clone());
+                    self.peers.insert(
+                        peer.clone(),
+                        Client {
+                            channel,
+                            grant,
+                            queue,
+                        },
+                    );
+                    self.send(Wire::Frame {
+                        host,
+                        peer,
+                        data: answer,
+                        hello: true,
+                    })
+                    .await?;
+                } else if let Some(client) = self.peers.get_mut(&peer) {
+                    let Ok(plain) = client.channel.open(&data) else {
+                        self.peers.remove(&peer);
+                        return Ok(());
+                    };
+                    let Ok(cmd) = serde_json::from_str::<Command>(&plain) else {
+                        return Ok(());
+                    };
+                    let id = cmd.id.clone();
+                    let status = if client.queue.try_send(cmd).is_ok() {
+                        json!({"type":"reply","id":id,"accepted":true})
+                    } else {
+                        json!({"type":"reply","id":id,"error":"该连接仍有大量命令待处理"})
+                    };
+                    self.reply(&peer, &status).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    async fn broadcast(&mut self, event: &Value) -> Result<()> {
+        if event["type"] == "notify"
+            && let Some(kind) = event["kind"].as_str()
+        {
+            self.send(Wire::Notify { kind: kind.into() }).await?;
+        }
+        let peers = self.peers.keys().cloned().collect::<Vec<_>>();
+        for peer in peers {
+            self.reply(&peer, event).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>) -> Result<()> {
+    let mut url = url::Url::parse(&cfg.url)?;
+    check_url(&url)?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|_| anyhow::anyhow!("无效的连接协议"))?;
+    url.set_path("/ws");
+    url.set_query(Some(&format!("min={MIN_PROTOCOL}&max={PROTOCOL}")));
+    let mut request = url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert("x-vibe-version", vibe_protocol::VERSION.parse()?);
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {}", cfg.token).parse()?);
+    let (socket, _) =
+        match tokio::time::timeout(Duration::from_secs(20), connect_async(request)).await? {
+            Err(tokio_tungstenite::tungstenite::Error::Http(reply))
+                if reply.status().as_u16() == 426 =>
+            {
+                let hint = reply
+                    .body()
+                    .as_deref()
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .unwrap_or("请升级服务端或接入端");
+                bail!(
+                    "接入端 {} 协议 {MIN_PROTOCOL}–{PROTOCOL}，{hint}",
+                    vibe_protocol::VERSION
+                )
+            }
+            result => result?,
+        };
+    let (mut sink, mut stream) = socket.split();
+    let (wire, mut output) = mpsc::channel::<Wire>(128);
+    let (responses, mut replies) = mpsc::channel(128);
+    let mut events = rt.events.subscribe();
+    let mut router = Router {
+        dir,
+        cfg,
+        rt,
+        peers: HashMap::new(),
+        grants: HashMap::new(),
+        responses,
+        wire,
+    };
+    let writer = async move {
+        while let Some(item) = output.recv().await {
+            let frame = serde_json::to_string(&item)?;
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                sink.send(Message::Text(frame.into())),
+            )
+            .await??;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let reader = async {
+        let mut beat = tokio::time::interval(Duration::from_secs(12));
+        let mut last = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                item=stream.next()=>{
+                    last=tokio::time::Instant::now();
+                    match item.context("服务端已断开")?? {
+                        Message::Text(text)=>{
+                            ensure!(text.len()<=MAX_FRAME,"中继消息超过限制");
+                            router.receive(serde_json::from_str(&text)?).await?;
+                        },
+                        Message::Close(_)=>bail!("服务端关闭了连接"),
+                        Message::Ping(_)=>router.send(Wire::Ping).await?,
+                        _=>{},
+                    }
+                },
+                Some((peer,response))=replies.recv()=>router.reply(&peer,&response).await?,
+                event=events.recv()=>match event {
+                    Ok(data)=>router.broadcast(&data).await?,
+                    Err(broadcast::error::RecvError::Lagged(_))=>router.broadcast(&json!({"type":"resync"})).await?,
+                    Err(_)=>bail!("事件通道关闭"),
+                },
+                _=beat.tick()=>{
+                    ensure!(last.elapsed()<Duration::from_secs(45),"心跳超时");
+                    router.send(Wire::Ping).await?;
+                }
+            }
+        }
+    };
+    tokio::select! {r=reader=>r,r=writer=>r}
+}
+
+pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>) -> Result<()> {
+    let mut delay = 1;
+    loop {
+        let start = tokio::time::Instant::now();
+        if let Err(err) = connection(dir, &cfg, rt.clone()).await {
+            tracing::warn!("连接中断，{delay} 秒后重连 · {err}");
+            rt.log("中继断线，等待重连");
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = if start.elapsed().as_secs() > 30 {
+            1
+        } else {
+            (delay * 2).min(30)
+        };
+    }
+}
