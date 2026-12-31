@@ -188,6 +188,8 @@ docker compose -p vibe-restore up -d --no-build --pull never
 
 在 `Cargo.toml` 和 `Cargo.lock` 核对版本，推送对应的 `v主版本.次版本.补丁版本` 标签。工作流会校验两个 Rust 程序与标签的版本，构建网页及 WASM，在各原生架构上构建接入端，并测试 Linux 镜像的健康检查和内嵌网页。通过后发布五个接入端压缩包和 `SHA256SUMS`，同时合并 GHCR 双架构清单。镜像支持带 `v` 的版本、纯数字版本和指向最新稳定版的 `latest`。首次发布到新的 GHCR 包时，在包设置中核对公开可见性。[发布工作流](../.github/workflows/release.yml)
 
+已有版本标签时，也可进入仓库 Actions，选择「发布服务端镜像与接入端」，点击 Run workflow，在 main 上输入已有标签（例如 `v0.1.0`）。构建和测试均使用该标签的提交。发布前会再核对标签指向。
+
 ## 签名更新和回退
 
 为每个程序和平台单独配置签名源。`--update-url` 或 `VIBE_UPDATE_URL` 指向该程序和平台的 JSON 清单，`--update-public-key` 或 `VIBE_UPDATE_PUBLIC_KEY` 指定运营者预先分发的 P-256 公钥，使用未压缩 SEC1 格式和无填充 Base64URL 编码。两个参数需要一起设置。接入端的命令行选项写在 `run` 或 `connect` 子命令之前。生成清单的工具见 [sign-release.mjs](../scripts/sign-release.mjs)。
