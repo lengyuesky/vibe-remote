@@ -1,3 +1,4 @@
+mod desktop;
 mod link;
 mod runtime;
 
@@ -9,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    process::ExitCode,
     time::Duration,
 };
 use url::Url;
@@ -56,6 +58,13 @@ enum Action {
     },
     /// 查看本机绑定和目录范围
     Status,
+    #[command(hide = true)]
+    Desktop,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Cli,
+    Desktop,
 }
 #[derive(Args)]
 struct Access {
@@ -186,9 +195,12 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
     Ok(())
 }
 #[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_target(false).init();
+async fn main() -> Result<ExitCode> {
     let options = Options::parse();
+    if matches!(options.command, Some(Action::Desktop)) {
+        return Ok(desktop::start(options.data_dir).await);
+    }
+    tracing_subscriber::fmt().with_target(false).init();
     let dir = private_dir(options.data_dir, "client")?;
     let action = options.command.unwrap_or(Action::Run);
     let _guard = if matches!(action, Action::Approve { .. } | Action::Status) {
@@ -196,20 +208,20 @@ async fn main() -> Result<()> {
     } else {
         Some(lock_dir(&dir)?)
     };
-    let result = run(dir.clone(), action, options.updates).await;
+    let result = run(&dir, action, options.updates, Mode::Cli).await;
     if result.is_err() && _guard.is_some() {
         vibe_protocol::update::rollback_on_error(&dir, "vibe-client")?;
     }
-    result
+    result.map(|()| ExitCode::SUCCESS)
 }
 
-async fn run(dir: PathBuf, action: Action, options: UpdateOptions) -> Result<()> {
+fn read_config(path: &Path) -> Result<Config> {
+    serde_json::from_slice(&fs::read(path).context("尚未绑定，请先从网页复制接入命令")?)
+        .context("无法读取本机绑定，请检查配置文件")
+}
+
+async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode) -> Result<()> {
     let path = dir.join("client.json");
-    let read = || -> Result<Config> {
-        Ok(serde_json::from_slice(
-            &fs::read(&path).context("尚未绑定，请先从网页复制接入命令")?,
-        )?)
-    };
     let show_only = matches!(action, Action::Status | Action::Configure { .. });
     let config = match action {
         Action::Connect {
@@ -236,15 +248,22 @@ async fn run(dir: PathBuf, action: Action, options: UpdateOptions) -> Result<()>
             });
             let keys = vibe_crypto::identity().map_err(anyhow::Error::msg)?;
             let (secret, key) = keys.split_once('.').context("身份创建失败")?;
-            let enroll: Enrollment = serde_json::from_value(
-                post(
-                    &url,
-                    "enroll",
-                    None,
-                    json!({"name":name,"version":VERSION,"key":key,"code":code}),
-                )
-                .await?,
-            )?;
+            let response = post(
+                &url,
+                "enroll",
+                None,
+                json!({"name":name,"version":VERSION,"key":key,"code":code}),
+            )
+            .await;
+            // The server can return arbitrary text. Never forward it to the desktop.
+            let response = match mode {
+                Mode::Cli => response?,
+                Mode::Desktop => {
+                    response.context("配对失败，请检查服务端地址、网络和配对码有效期")?
+                }
+            };
+            let enroll: Enrollment =
+                serde_json::from_value(response).context("无法识别配对结果，请检查服务端版本")?;
             let owner = enroll.owner;
             let fp = fingerprint(&format!("{}.{}", owner.key, owner.signer));
             if let Some(verify) = verify {
@@ -265,34 +284,54 @@ async fn run(dir: PathBuf, action: Action, options: UpdateOptions) -> Result<()>
                 programs,
             };
             save_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
-            println!("请在网页核对下方主机指纹完成绑定。");
+            if mode == Mode::Cli {
+                println!("请在网页核对下方主机指纹完成绑定。");
+            }
             cfg
         }
         Action::Configure { access } => {
-            let mut cfg = read()?;
-            (cfg.roots, cfg.shell, cfg.programs) = access.resolve()?;
+            let mut cfg = read_config(&path)?;
+            let programs;
+            (cfg.roots, cfg.shell, programs) = access.resolve()?;
+            if mode == Mode::Cli {
+                cfg.programs = programs;
+            }
             save_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
             cfg
         }
-        Action::Approve { browser } => return recover(&dir, &read()?, browser).await,
-        _ => read()?,
+        Action::Approve { browser } => return recover(dir, &read_config(&path)?, browser).await,
+        _ => read_config(&path)?,
     };
-    println!(
-        "{} · {} · 主机指纹 {}",
-        config.name,
-        config.url,
-        fingerprint(&config.key)
-    );
-    println!(
-        "授权范围 {:?} · 普通 Shell {}",
-        config.roots,
-        if config.shell { "开" } else { "关" }
-    );
+    if mode == Mode::Desktop {
+        desktop::status(Some(&config), false)?;
+    } else {
+        println!(
+            "{} · {} · 主机指纹 {}",
+            config.name,
+            config.url,
+            fingerprint(&config.key)
+        );
+        println!(
+            "授权范围 {:?} · 普通 Shell {}",
+            config.roots,
+            if config.shell { "开" } else { "关" }
+        );
+    }
     if show_only {
         return Ok(());
     }
-    let updates = Updater::new(&dir, "vibe-client", options)?;
-    let runtime = runtime::Runtime::new(&dir, &config, updates)?;
-    vibe_protocol::update::ready(&dir)?;
-    link::run(&dir, config, runtime).await
+    // 桌面接入端随应用整体升级，不能单独替换签名包里的可执行文件。
+    let updates = match mode {
+        Mode::Cli => Some(Updater::new(dir, "vibe-client", options)?),
+        Mode::Desktop => None,
+    };
+    let runtime = runtime::Runtime::new(dir, &config, updates)?;
+    if mode == Mode::Cli {
+        vibe_protocol::update::ready(dir)?;
+        return link::run(dir, config, runtime, mode).await;
+    }
+    tokio::select! {
+        result = link::run(dir, config, runtime.clone(), mode) => result,
+        result = desktop::watch_activity(&runtime) => result,
+    }
 }

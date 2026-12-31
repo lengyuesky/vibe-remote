@@ -43,7 +43,7 @@ onMounted(() => { if (!pendingHosts.value.length) generate() })
 <template>
   <Modal :title="pendingHosts.length ? '核对主机指纹' : '添加主机'" :busy="busy" @close="show('')">
     <div v-if="pendingHosts.length" class="stack">
-      <p class="note warning"><Fingerprint />请核对接入端终端输出的主机名称和指纹，确认完全一致后授权。</p>
+      <p class="note warning"><Fingerprint />请核对接入端显示的主机名称和指纹，确认完全一致后授权。</p>
       <div class="box stack" v-for="h in pendingHosts" :key="h.id">
         <div class="row"><Laptop /><strong class="ellipsis">{{ h.name }}</strong></div>
         <code class="fingerprint">{{ h.fingerprint }}</code>
@@ -54,7 +54,7 @@ onMounted(() => { if (!pendingHosts.value.length) generate() })
       </div>
     </div>
     <div v-else-if="code && expiresIn" class="stack">
-      <p>在要接入的开发主机上运行下方命令。接入端使用当前系统用户的 Agent 环境。</p>
+      <p>复制下方命令，在开发主机的 Vibe Remote 桌面版中粘贴并选择项目目录。使用命令行版时，进入项目目录执行该命令。</p>
       <div class="command row"><code class="grow">{{ code.command }}</code><button title="复制接入命令" aria-label="复制接入命令" class="icon" @click="copyText(code.command)"><Copy /></button></div>
       <div class="row spread"><span class="muted">一次性配对码</span><strong class="pair mono">{{ code.code }}</strong></div>
       <div class="note"><LoaderCircle class="spin" />等待接入端连接，还剩 {{ expiresIn }} 秒</div>

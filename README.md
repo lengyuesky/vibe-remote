@@ -6,7 +6,7 @@
 
 ![桌面上并排查看 Codex 对话、平均温度计算的实际改动和 Git 状态](docs/screenshots/workbench.png)
 
-[手机接管 Codex](docs/screenshots/mobile-codex.png) · [Claude Code 等待审批](docs/screenshots/mobile-claude.png) · [0.1.0 验收记录](docs/acceptance.md)
+[桌面版首次配对](docs/screenshots/desktop.png) · [手机接管 Codex](docs/screenshots/mobile-codex.png) · [Claude Code 等待审批](docs/screenshots/mobile-claude.png) · [0.1.0 验收记录](docs/acceptance.md)
 
 ## 两个 Rust 程序
 
@@ -14,6 +14,8 @@
 | --- | --- | --- |
 | `vibe-server` | 自托管服务器，也可以和接入端放在同一台电脑上 | 内嵌网页、登录、设备授权、消息中继和 Web Push。Linux 也可用 Docker 运行 |
 | `vibe-client` | 每台装有官方 CLI 的开发主机 | 主动向服务端建立连接，调用本机 CLI，持有会话、终端、文件和 Git 操作 |
+
+桌面版 **Vibe Remote** 内置 `vibe-client`，可在窗口里配对、选择授权目录和管理连接。点击「打开工作台」会在浏览器中打开服务端网页。
 
 使用 Codex 或 Claude Code 时，先在开发主机的当前终端确认对应的 `codex` 或 `claude` 能通过本机登录或已配置的模型服务完成对话。模型、认证、Skills、MCP 和 Hooks 由原版 CLI 加载。也可单独用 `--program 名称=绝对路径` 登记其他交互程序，在网页的原生终端中使用。
 
@@ -41,15 +43,18 @@ Compose 将账号和设备授权保存在 `data` 卷中。后续在原部署目�
 
 ### 连接开发主机
 
-**下载接入端**。按开发主机的平台选择压缩包，使用同一版本的 `SHA256SUMS` 核对后解压。Apple Silicon 选 `macos-arm64`，Intel Mac 选 `macos-x64`，Linux 选 `linux-arm64` 或 `linux-x64`，Windows x64 选 ZIP。[GitHub Releases](https://github.com/lengyuesky/vibe-remote/releases/latest)
+在 [GitHub Releases](https://github.com/lengyuesky/vibe-remote/releases/latest) 按开发主机平台选择压缩包，用同一版本的 `SHA256SUMS` 核对后完整解压。桌面版包名以 `vibe-desktop-` 开头，命令行版以 `vibe-client-` 开头。若所选版本仅提供命令行版，可[从源码构建桌面版](docs/deployment.md#构建桌面版)。
 
-**配对开发主机**。在终端进入打算授权的项目目录。在网页点「添加主机」，复制接入命令。若接入端尚未加入 PATH，把开头的 `vibe-client` 换成解压后程序的绝对路径，保留生成的 `connect` 参数、配对码和浏览器指纹。默认授权当前目录。多个目录可以在命令末尾追加多个 `--root 绝对路径`。需要普通 Shell 时追加 `--shell`。
+首次配对时，在网页点「添加主机」，复制完整的接入命令，按所选版本操作。
+
+- **桌面版**　打开 Vibe Remote，把原命令粘贴到「接入命令」，核对服务端地址、浏览器指纹和主机名称。点「选择项目目录」授权一个或多个目录，再点「配对并连接」。[各平台启动方式与权限设置](docs/deployment.md#桌面版)
+- **命令行版**　在终端进入打算授权的项目目录，执行接入命令。若接入端尚未加入 PATH，把开头的 `vibe-client` 换成解压后程序的绝对路径。默认授权当前目录，可追加多个 `--root 绝对路径` 指定目录。需要普通 Shell 时追加 `--shell`。
 
 核对网页与接入端显示的主机指纹并确认配对。看到「端到端加密」后，点「添加项目 → 新建会话」，选择 Agent、工作目录和权限。首次使用项目时核实实际路径，勾选「我信任此项目，允许在该目录启动」。聊天模式在首次发送时启动 CLI，原生终端模式在点击「启动终端」时启动程序。
 
 从 `v0.1.1` 开始，接入端在聊天模式下沿用原版 CLI 的 `User-Agent`，Codex 对应交互终端，Claude Code 对应 `claude -p`。从 `v0.1.0` 升级时，请同步更新开发主机上的 `vibe-client`。[请求头实测](docs/acceptance.md#模型请求标识)
 
-接入端前台运行时保持终端打开。服务端停止后，在部署目录执行 `docker compose start vibe-server`。已配对的接入端用 `vibe-client run` 重新连接。[登录后自动运行](docs/deployment.md#登录后运行)
+**已配对的主机**可复用同一用户、同一数据目录中的绑定。桌面版点「开始连接」，命令行版执行 `vibe-client run` 并保持终端打开。两者同一时间只能有一个使用该绑定连接。若服务端已停止，在部署目录执行 `docker compose start vibe-server`。[登录后自动运行命令行版](docs/deployment.md#登录后运行)
 
 ## 接管与数据边界
 

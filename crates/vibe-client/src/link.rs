@@ -1,4 +1,4 @@
-use crate::{Config, runtime::Runtime};
+use crate::{Config, Mode, desktop, runtime::Runtime};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -85,6 +85,7 @@ async fn execute(rt: &Runtime, peer: &str, cmd: Command, out: &Responses) {
 struct Router<'a> {
     dir: &'a Path,
     cfg: &'a Config,
+    mode: Mode,
     rt: Arc<Runtime>,
     peers: HashMap<String, Client>,
     grants: HashMap<String, Grant>,
@@ -126,6 +127,9 @@ impl Router<'_> {
                 );
                 self.rt.log("已连接服务端");
                 tracing::info!(protocol, "已连接服务端");
+                if self.mode == Mode::Desktop {
+                    desktop::emit(json!({"event":"online"}))?;
+                }
             }
             Wire::Sync { grants } => {
                 self.grants = grants
@@ -215,7 +219,7 @@ impl Router<'_> {
     }
 }
 
-async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>) -> Result<()> {
+async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode) -> Result<()> {
     let mut url = url::Url::parse(&cfg.url)?;
     check_url(&url)?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -232,6 +236,13 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>) -> Result<()> {
         .insert("authorization", format!("Bearer {}", cfg.token).parse()?);
     let (socket, _) =
         match tokio::time::timeout(Duration::from_secs(20), connect_async(request)).await? {
+            Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if mode == Mode::Desktop => {
+                bail!(match reply.status().as_u16() {
+                    401 | 403 => "服务端拒绝连接，请核对主机绑定",
+                    426 => "协议版本不兼容，请升级服务端或桌面应用",
+                    _ => "无法连接服务端，请检查站点地址和代理设置",
+                });
+            }
             Err(tokio_tungstenite::tungstenite::Error::Http(reply))
                 if reply.status().as_u16() == 426 =>
             {
@@ -254,6 +265,7 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>) -> Result<()> {
     let mut router = Router {
         dir,
         cfg,
+        mode,
         rt,
         peers: HashMap::new(),
         grants: HashMap::new(),
@@ -304,13 +316,21 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>) -> Result<()> {
     tokio::select! {r=reader=>r,r=writer=>r}
 }
 
-pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>) -> Result<()> {
+pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>, mode: Mode) -> Result<()> {
     let mut delay = 1;
     loop {
         let start = tokio::time::Instant::now();
-        if let Err(err) = connection(dir, &cfg, rt.clone()).await {
+        if let Err(err) = connection(dir, &cfg, rt.clone(), mode).await {
             tracing::warn!("连接中断，{delay} 秒后重连 · {err}");
             rt.log("中继断线，等待重连");
+            if mode == Mode::Desktop {
+                // HTTP 握手错误等可能带有服务端返回的任意内容。
+                let message = err
+                    .downcast_ref::<&'static str>()
+                    .copied()
+                    .unwrap_or("无法连接服务端");
+                desktop::emit(json!({"event":"retry","delay":delay,"message":message}))?;
+            }
         }
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay = if start.elapsed().as_secs() > 30 {

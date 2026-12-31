@@ -22,14 +22,14 @@ pub struct Runtime {
     since: Instant,
     owner: String,
     shell: bool,
-    updates: Updater,
+    updates: Option<Updater>,
     history: Mutex<VecDeque<String>>,
     /// A worktree cannot be removed between validating and launching a session.
     lifecycle: RwLock<()>,
 }
 
 impl Runtime {
-    pub fn new(dir: &Path, config: &Config, updates: Updater) -> Result<Arc<Self>> {
+    pub fn new(dir: &Path, config: &Config, updates: Option<Updater>) -> Result<Arc<Self>> {
         let workspace = Workspace::new(dir, config.roots.clone())?;
         let (events, _) = broadcast::channel(1024);
         let agents = Manager::new(
@@ -132,7 +132,10 @@ impl Runtime {
         } else {
             (None, Some(self.lifecycle.read().await))
         };
-        ensure!(!self.updates.restarting(), "主机正在重启，请稍后再试");
+        ensure!(
+            !self.updates.as_ref().is_some_and(Updater::restarting),
+            "主机正在重启，请稍后再试"
+        );
         let durable = !matches!(
             method,
             "host.ping"
@@ -214,10 +217,15 @@ impl Runtime {
             "host.update" => {
                 ensure!(owner, "请使用管理员浏览器更新主机");
                 let op = params["op"].as_str().context("请指定操作")?;
+                let Some(updates) = &self.updates else {
+                    let note = "请在本机更新 Vibe Remote 桌面应用";
+                    ensure!(op == "check", note);
+                    return Ok(json!({"current":VERSION,"available":false,"note":note}));
+                };
                 if op == "install" {
                     ensure!(!self.agents.busy().await, "请先结束仍在运行的任务和终端");
                 }
-                self.updates.request(op, &params).await
+                updates.request(op, &params).await
             }
             "git.worktree.remove" => {
                 let target = self
@@ -271,11 +279,8 @@ mod tests {
     use super::*;
     use vibe_protocol::Grant;
 
-    #[tokio::test]
-    async fn lost_receipt_does_not_repeat_a_write_after_reconnect_or_restart() -> Result<()> {
-        let data = tempfile::tempdir()?;
-        let root = tempfile::tempdir()?;
-        let config = Config {
+    fn test_config(root: &Path) -> Config {
+        Config {
             url: String::new(),
             id: "host".into(),
             name: "test".into(),
@@ -289,13 +294,38 @@ mod tests {
                 signature: String::new(),
                 expires: 0,
             },
-            roots: vec![root.path().to_owned()],
+            roots: vec![root.to_owned()],
             shell: false,
             programs: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_updates_require_replacing_the_app() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::new(data.path(), &test_config(root.path()), None)?;
+        let update = |op: &str| Command {
+            id: op.to_owned(),
+            method: "host.update".into(),
+            params: json!({"op":op}),
         };
+        let check = runtime.handle("desktop.first", update("check")).await?;
+        assert_eq!(check["value"]["current"], VERSION);
+        assert_eq!(check["value"]["available"], false);
+        let install = runtime.handle("desktop.first", update("install")).await?;
+        assert_eq!(install["error"], "请在本机更新 Vibe Remote 桌面应用");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_receipt_does_not_repeat_a_write_after_reconnect_or_restart() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let config = test_config(root.path());
         let open = || {
             let updates = Updater::new(data.path(), "vibe-client", Default::default())?;
-            Runtime::new(data.path(), &config, updates)
+            Runtime::new(data.path(), &config, Some(updates))
         };
         let mkdir = |id: &str, name: &str| Command {
             id: id.into(),
