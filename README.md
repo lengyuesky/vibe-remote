@@ -43,7 +43,7 @@ Compose 将账号和设备授权保存在 `data` 卷中。后续在原部署目�
 
 核对网页与接入端显示的主机指纹并确认配对。看到「端到端加密」后，点「添加项目 → 新建会话」，选择 Agent、工作目录和权限。首次使用项目时核实实际路径，勾选「我信任此项目，允许在该目录启动」。聊天模式在首次发送时启动 CLI，原生终端模式在点击「启动终端」时启动程序。
 
-当前源码构建的接入端在聊天模式下沿用原版 CLI 的 `User-Agent`，Codex 对应交互终端，Claude Code 对应 `claude -p`。已发布的 `v0.1.0` 接入端在 Codex 聊天中仍会带上 `vibe_remote`。[请求头实测](docs/acceptance.md#模型请求标识)
+从 `v0.1.1` 开始，接入端在聊天模式下沿用原版 CLI 的 `User-Agent`，Codex 对应交互终端，Claude Code 对应 `claude -p`。从 `v0.1.0` 升级时，请同步更新开发主机上的 `vibe-client`。[请求头实测](docs/acceptance.md#模型请求标识)
 
 接入端前台运行时保持终端打开。服务端停止后，在部署目录执行 `docker compose start vibe-server`。已配对的接入端用 `vibe-client run` 重新连接。[登录后自动运行](docs/deployment.md#登录后运行)
 

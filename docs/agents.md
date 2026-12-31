@@ -4,7 +4,7 @@
 
 在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动原版程序，终端在创建时启动。接入端继承本机环境，临时选项只传给本次启动的进程。CLI 正常产生的原生会话记录由 CLI 自己管理。
 
-自 `v0.1.0` 发布后的源码修复起，接入端在项目目录中执行已登记的 `codex --version`，用原生交互终端的名称 `codex-tui` 和实际 CLI 版本初始化 `codex app-server`。版本识别失败时会提示错误。Claude Code 聊天沿用 `claude -p`。两者都由原版 CLI 生成模型请求的 `User-Agent`。续聊旧记录时，Codex 还可能在独立的 `originator` 字段中保留创建会话时的来源。[请求头实测](acceptance.md#模型请求标识)
+从 `v0.1.1` 开始，接入端在项目目录中执行已登记的 `codex --version`，用原生交互终端的名称 `codex-tui` 和实际 CLI 版本初始化 `codex app-server`。版本识别失败时会提示错误。Claude Code 聊天沿用 `claude -p`。两者都由原版 CLI 生成模型请求的 `User-Agent`。续聊旧记录时，Codex 还可能在独立的 `originator` 字段中保留创建会话时的来源。[请求头实测](acceptance.md#模型请求标识)
 
 | 操作 | Codex | Claude Code |
 |---|---|---|
