@@ -6,13 +6,37 @@ mod review;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 use tokio::process::Command;
 use vibe_agent_api::*;
 
-pub fn initialize() -> Value {
+const TUI_NAME: &str = "codex-tui";
+
+fn cli_version(banner: &str) -> Result<&str> {
+    banner
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            match fields.next()? {
+                "codex-cli" | "codex" => fields.next(),
+                value if fields.next().is_none() => Some(value),
+                _ => None,
+            }
+        })
+        .map(|part| part.strip_prefix('v').unwrap_or(part))
+        .find(|part| semver::Version::parse(part).is_ok())
+        .context("无法识别 Codex CLI 版本，请检查 codex --version 并重新检测")
+}
+
+async fn version(program: &str, cwd: Option<&Path>) -> Result<String> {
+    let banner = probe_cli(program, "--version", cwd).await?;
+    Ok(cli_version(&banner)?.to_owned())
+}
+
+// app-server 用 name 和 version 生成模型请求的 User-Agent，包括末尾的客户端版本。
+fn initialize(name: &str, version: &str) -> Value {
     json!({"method":"initialize", "id":"init", "params":{
-        "clientInfo":{"name":"vibe_remote", "title":"Vibe Remote", "version":env!("CARGO_PKG_VERSION")}
+        "clientInfo":{"name":name, "version":version}
     }})
 }
 
@@ -206,11 +230,17 @@ fn user_input(input: &Input) -> Vec<Value> {
 }
 
 impl Adapter for Codex {
-    fn start(&self, launch: &Launch, out: &mut Output) -> Result<Command> {
+    fn start(&self, launch: &Launch) -> Result<Command> {
         let mut command = Command::new(&launch.program);
         command.arg("app-server");
-        out.send(initialize());
         Ok(command)
+    }
+    fn initialize(&self) -> Initialize<'_> {
+        Box::pin(async {
+            // 项目可以通过版本管理器选择 CLI，须在同一工作目录下读取实际版本。
+            let version = version(&self.launch.program, Some(&self.launch.cwd)).await?;
+            Ok(initialize(TUI_NAME, &version))
+        })
     }
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
         let mut params = json!({"threadId":self.thread_id});
@@ -408,6 +438,31 @@ impl Adapter for Codex {
             }
             _ => {}
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_uses_the_native_tui_and_cli_build() -> Result<()> {
+        for (banner, expected) in [
+            ("codex-cli 0.180.0\n", "0.180.0"),
+            (
+                "node 22.0.0\ncodex-cli 0.181.0-alpha.2+build.3",
+                "0.181.0-alpha.2+build.3",
+            ),
+            ("v1.2.3", "1.2.3"),
+        ] {
+            let request = initialize(TUI_NAME, cli_version(banner)?);
+            assert_eq!(
+                request["params"]["clientInfo"],
+                json!({"name":"codex-tui", "version":expected})
+            );
+        }
+        assert!(cli_version("codex-cli unknown").is_err());
         Ok(())
     }
 }

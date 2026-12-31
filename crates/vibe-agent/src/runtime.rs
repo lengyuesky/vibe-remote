@@ -118,6 +118,7 @@ impl Driver {
         }
     }
     async fn pump(&mut self) -> Result<()> {
+        self.output.send(self.adapter.initialize().await?);
         let mut ready = false;
         let mut pending = std::collections::VecDeque::new();
         let mut approvals = std::collections::HashSet::new();
@@ -233,8 +234,7 @@ impl Session {
             "claude" => Box::new(Claude::new(&launch)),
             _ => bail!("未安装此适配器"),
         };
-        let mut output = Output::default();
-        let mut command = adapter.start(&launch, &mut output)?;
+        let mut command = adapter.start(&launch)?;
         let mut child = command
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())
@@ -256,7 +256,7 @@ impl Session {
                 lines,
                 control,
                 adapter,
-                output,
+                output: Output::default(),
                 first,
             }
             .run(),

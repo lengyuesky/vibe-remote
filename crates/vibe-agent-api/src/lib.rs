@@ -1,13 +1,14 @@
 //! 结构化 Agent 的公共类型和逐帧接口。原生请求仅保留在接入端进程内。
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::process::Command;
+use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 
 pub fn now() -> u64 {
@@ -105,6 +106,24 @@ pub struct Launch {
     pub native_id: Option<String>,
     pub fork: bool,
     pub stream: bool,
+}
+
+/// 版本和帮助探测与原生会话共用已登记的程序，子进程超时后自动回收。
+pub async fn probe_cli(program: &str, arg: &str, cwd: Option<&Path>) -> Result<String> {
+    let mut command = Command::new(program);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let result = timeout(Duration::from_secs(6), command.output())
+        .await
+        .with_context(|| format!("原生 CLI 执行 {arg} 超时"))??;
+    ensure!(result.status.success(), "原生 CLI 执行 {arg} 失败");
+    Ok(String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,8 +269,12 @@ impl Output {
     }
 }
 
+/// 初始化可能需要查询本机 CLI，在会话驱动任务中等待，避免占用管理器的锁。
+pub type Initialize<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+
 pub trait Adapter: Send {
-    fn start(&self, launch: &Launch, out: &mut Output) -> Result<Command>;
+    fn start(&self, launch: &Launch) -> Result<Command>;
+    fn initialize(&self) -> Initialize<'_>;
     fn frame(&mut self, value: Value, out: &mut Output) -> Result<()>;
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()>;
 }

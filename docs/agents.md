@@ -4,6 +4,8 @@
 
 在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动原版程序，终端在创建时启动。接入端继承本机环境，临时选项只传给本次启动的进程。CLI 正常产生的原生会话记录由 CLI 自己管理。
 
+自 `v0.1.0` 发布后的源码修复起，接入端在项目目录中执行已登记的 `codex --version`，用原生交互终端的名称 `codex-tui` 和实际 CLI 版本初始化 `codex app-server`。版本识别失败时会提示错误。Claude Code 聊天沿用 `claude -p`。两者都由原版 CLI 生成模型请求的 `User-Agent`。续聊旧记录时，Codex 还可能在独立的 `originator` 字段中保留创建会话时的来源。[请求头实测](acceptance.md#模型请求标识)
+
 | 操作 | Codex | Claude Code |
 |---|---|---|
 | 结构化聊天 | 每个活动聊天独立启动一个 `codex app-server`，通过标准输入输出交换 JSONL | `claude -p` 双向 `stream-json`，权限回调走 `--permission-prompt-tool stdio` |
@@ -124,6 +126,7 @@ message 以 message.id 覆盖同一消息。terminal 按顺序写入 xterm.js，
 
 ~~~sh
 cargo test --locked -p vibe-agent -p vibe-agent-api -p vibe-agent-codex -p vibe-agent-claude -p vibe-terminal
+cargo test --locked -p vibe-agent --test sessions -- --ignored --exact codex_fixture::native_user_agent --nocapture
 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_claude_control --nocapture
 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_idle_cleanup --nocapture
 ~~~

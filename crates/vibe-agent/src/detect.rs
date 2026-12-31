@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::timeout};
+use vibe_agent_api::probe_cli;
 
 pub fn programs(shell: bool, mut custom: BTreeMap<String, String>) -> BTreeMap<String, String> {
     custom
@@ -27,23 +28,6 @@ pub fn programs(shell: bool, mut custom: BTreeMap<String, String>) -> BTreeMap<S
         custom.remove("shell");
     }
     custom
-}
-
-async fn read(program: &str, arg: &str) -> Option<String> {
-    let mut command = Command::new(program);
-    command
-        .arg(arg)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let result = timeout(Duration::from_secs(6), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    result
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
 fn executable(program: &str) -> bool {
@@ -152,7 +136,11 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
     };
     let builtin = matches!(id, "codex" | "claude");
     let (version, help) = if builtin {
-        tokio::join!(read(program, "--version"), read(program, "--help"))
+        let (version, help) = tokio::join!(
+            probe_cli(program, "--version", None),
+            probe_cli(program, "--help", None)
+        );
+        (version.ok(), help.ok())
     } else {
         (None, None)
     };

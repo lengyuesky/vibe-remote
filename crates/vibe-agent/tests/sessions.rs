@@ -7,6 +7,9 @@ use vibe_workspace::Workspace;
 
 #[path = "fixtures/claude.rs"]
 mod claude_fixture;
+#[cfg(unix)]
+#[path = "fixtures/codex.rs"]
+mod codex_fixture;
 
 struct Host {
     _temporary: tempfile::TempDir,

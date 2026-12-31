@@ -171,7 +171,7 @@ impl Claude {
 }
 
 impl Adapter for Claude {
-    fn start(&self, launch: &Launch, out: &mut Output) -> Result<Command> {
+    fn start(&self, launch: &Launch) -> Result<Command> {
         let mut command = Command::new(&launch.program);
         command.args([
             "-p",
@@ -202,8 +202,14 @@ impl Adapter for Claude {
                 command.arg(flag).arg(value);
             }
         }
-        out.send(json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}));
         Ok(command)
+    }
+    fn initialize(&self) -> Initialize<'_> {
+        Box::pin(async {
+            Ok(
+                json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}),
+            )
+        })
     }
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
         match action {

@@ -1,11 +1,17 @@
 //! 真实 CLI + 仅监听环回地址的 Messages 协议夹具。子进程完全清空父进程认证环境。
 use super::*;
+use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    process::Command,
 };
 
-async fn respond(mut socket: TcpStream, target: &std::path::Path) -> Result<()> {
+async fn respond(
+    mut socket: TcpStream,
+    target: &std::path::Path,
+    agents: &mut Vec<String>,
+) -> Result<()> {
     let mut reader = BufReader::new(&mut socket);
     let mut path = String::new();
     reader.read_line(&mut path).await?;
@@ -16,15 +22,23 @@ async fn respond(mut socket: TcpStream, target: &std::path::Path) -> Result<()> 
         return Ok(());
     }
     let mut size = 0;
+    let mut user_agent = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await? == 0 || line.trim().is_empty() {
             break;
         }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
             size = value.trim().parse()?;
+        } else if name.eq_ignore_ascii_case("user-agent") {
+            ensure!(user_agent.is_none(), "收到重复的 User-Agent");
+            user_agent = Some(value.trim().to_owned());
         }
     }
+    agents.push(user_agent.context("Messages 请求缺少 User-Agent")?);
     ensure!(size < 2 * 1024 * 1024, "测试请求异常");
     let mut body = vec![0u8; size];
     reader.read_exact(&mut body).await?;
@@ -80,39 +94,72 @@ async fn real_idle_cleanup() -> Result<()> {
 
 async fn run_fixture(cases: &[&str]) -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    for &case in cases {
+    let mut expected = String::new();
+    for case in std::iter::once("native").chain(cases.iter().copied()) {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let path = fixture.path().canonicalize()?.join(case);
         let repo = path.join("repo");
         std::fs::create_dir_all(&repo)?;
         let target = repo.join("vibe-choice.txt");
-        let service = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let _ = respond(socket, &target).await;
+        let mut agents = Vec::new();
+        let service = async {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                respond(socket, &target, &mut agents).await?;
             }
-        });
-        let mut run = tokio::process::Command::new(std::env::current_exe()?);
-        run.args([
-            "--ignored",
-            "--exact",
-            "claude_fixture::exercise",
-            "--nocapture",
-        ])
-        .current_dir(&repo)
-        .kill_on_drop(true)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("CLAUDE_CONFIG_DIR", path.join("config"))
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("DISABLE_AUTOUPDATER", "1")
-        .env("ANTHROPIC_API_KEY", "fixture-only")
-        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-        .env("VIBE_FIXTURE", case);
+        };
+        let mut run = if case == "native" {
+            let mut cli = Command::new("claude");
+            cli.env_clear()
+                .args(["-p", "VR-NATIVE"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            cli
+        } else {
+            let mut test = Command::new(std::env::current_exe()?);
+            test.env_clear()
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "claude_fixture::exercise",
+                    "--nocapture",
+                ])
+                .env("VIBE_FIXTURE", case);
+            test
+        };
+        run.current_dir(&repo)
+            .kill_on_drop(true)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CLAUDE_CONFIG_DIR", path.join("config"))
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("ANTHROPIC_API_KEY", "fixture-only")
+            .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"));
         let limit = if case == "idle" { 140 } else { 35 };
-        let result = tokio::time::timeout(Duration::from_secs(limit), run.status()).await??;
-        service.abort();
+        let result = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(limit), run.status()) => result??,
+            result = service => return result,
+        };
         ensure!(result.success(), "Claude Code 回归失败，场景 {case}");
+        ensure!(!agents.is_empty(), "未收到 Messages 请求，场景 {case}");
+        if case == "native" {
+            expected = agents[0].clone();
+            ensure!(
+                !expected.is_empty() && !expected.to_ascii_lowercase().contains("vibe"),
+                "原生 User-Agent 异常"
+            );
+        }
+        for agent in &agents {
+            assert_eq!(
+                agent, &expected,
+                "User-Agent 与原生 CLI 不一致，场景 {case}"
+            );
+        }
+        eprintln!(
+            "{case} 的 {} 次 Messages 请求，User-Agent 为 {expected}",
+            agents.len()
+        );
     }
     Ok(())
 }

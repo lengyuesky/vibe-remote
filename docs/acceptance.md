@@ -15,13 +15,27 @@
 
 [桌面分屏实测](screenshots/workbench.png) · [手机批准 Codex 补丁](screenshots/mobile-codex.png) · [Claude 待审批页面](screenshots/mobile-claude.png) · [原生实测复现命令](agents.md#验证记录)
 
-### 零侵入检查
+### 本机配置与会话兼容性
 
 - 在同一临时项目里直接向 `codex app-server` 请求模型、Skills 和 MCP 清单，对比接入端实际记录。18 个模型、20 个 Skills 和 3 个 MCP 条目的名称逐项相同。清单对照只涵盖发现能力。
 - 在隔离的 Claude 配置中设置只记录调用次数的 `UserPromptSubmit` 钩子。直接调用原版 CLI 触发一次，经网页完整对话两轮又触发两次。模型响应来自本地测试服务。
 - 运行前后对照 15 个常见 CLI 配置、指令、插件登记和 Shell 启动文件路径，9 项存在。文件存在性、大小、修改时间和 inode 均相同。退出临时实例后直接运行两个原版 CLI 的版本命令均成功。各 CLI 按自身机制保存的会话历史仍由原版工具管理。
-- 移除两组临时 Vibe Remote 实例的数据后，直接使用原版 CLI 继续先前的测试会话。Codex 用 `thread/read` 和 `thread/turns/list` 核对原项目、原 ID 及两轮已完成回复。直接 `thread/resume` 后，真实模型第三轮返回 `AFTER_REMOVE_OK`。本机 `codex login status` 显示未登录，当前配置的模型路由实际请求成功。Claude 通过 `--resume` 在隔离配置中继续，环回服务收到先前的 Write 结果和两轮记录，回复的会话 ID 一致。两个项目的测试文件内容都保持正确。
+- 移除两组临时 Vibe Remote 实例的数据后，独立测试程序通过原版 `codex app-server` 继续先前的测试会话。程序用 `thread/read` 和 `thread/turns/list` 核对原项目、原 ID 及两轮已完成回复。调用 `thread/resume` 后，真实模型第三轮返回 `AFTER_REMOVE_OK`。该次续聊的客户端标识为 `vibe_after_remove`。本机 `codex login status` 显示未登录，当前配置的模型路由实际请求成功。Claude 通过 `--resume` 在隔离配置中继续，环回服务收到先前的 Write 结果和两轮记录，回复的会话 ID 一致。两个项目的测试文件内容都保持正确。
 - 接管以接入端持有的进程为主。独立前台进程的写入归属受原生接口可见性限制，续聊前须先退出仍在使用同一记录的本地进程。不同供应商的历史兼容性、第三方扩展的具体行为依赖本机版本与配置。
+
+### 模型请求标识
+
+**v0.1.0 发布版**在初始化 `codex app-server` 时使用 `vibe_remote` 和接入端版本。Codex 0.180.0 因此在结构化聊天的 `User-Agent` 中生成了前缀 `vibe_remote/0.180.0` 和后缀 `(vibe_remote; 0.1.0)`。
+
+**v0.1.0 发布后的源码回归**使用独立临时配置和本机环回模型服务。分别直接运行原版 CLI 和通过接入端发起聊天，在相同环境下逐字比较完整的 `User-Agent`。下表列出两种启动方式共同的实测值。
+
+| 场景 | 完整 `User-Agent` | `originator` |
+| --- | --- | --- |
+| Codex 0.180.0 新建聊天、结束进程后按原 ID 续聊 | `codex-tui/0.180.0 (Mac OS 27.3.1; arm64) xterm-256color (codex-tui; 0.180.0)` | `codex-tui` |
+| Codex 0.179.0 同上 | `codex-tui/0.179.0 (Mac OS 27.3.1; arm64) xterm-256color (codex-tui; 0.179.0)` | `codex-tui` |
+| Claude Code 2.1.358 以 `claude -p` 为基准，覆盖允许和拒绝写入、空闲回收后续聊 | `claude-cli/2.1.358 (external, sdk-cli)` | 未发送 |
+
+对同一条旧版聊天记录，直接运行 `codex resume` 和用修复后的接入端续聊得到相同的原生 `User-Agent`。两次请求的 `originator` 都沿用了创建时的 `vibe_remote`。仅列出和打开历史时，环回服务收到的模型请求数为 0。另用临时 Codex 守护进程核对了活动状态查询，查询前后的守护进程 `User-Agent` 一致。[回归命令](agents.md#验证记录) · [Codex 终端标识](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/lib.rs#L710-L711) · [Codex 初始化处理](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/request_processors/initialize_processor.rs#L118-L198)
 
 ## 第二阶段　并行工作与恢复
 
@@ -63,7 +77,7 @@
 
 ### 工程检查
 
-Rust 常规测试 18 项通过，另有 4 个按需入口，包含供外层测试启动的 Claude 子进程。真实 CLI 及空闲回收的执行结果见上表。以下检查通过，重新构建需先准备 [构建工具链](deployment.md#从源码构建)。
+v0.1.0 发布时 Rust 常规测试 18 项通过，另有 4 个按需入口。请求标识修复后，常规测试 19 项通过，按需入口增至 5 个，其中 Codex 请求头、Claude 审批和空闲回收三项环回回归均通过。以下为发布时的工程检查，重新构建需先准备 [构建工具链](deployment.md#从源码构建)。
 
 ~~~sh
 cargo fmt --all -- --check

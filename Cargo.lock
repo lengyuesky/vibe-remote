@@ -3007,8 +3007,11 @@ name = "vibe-agent-codex"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
+ "semver",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "vibe-agent-api",
 ]
