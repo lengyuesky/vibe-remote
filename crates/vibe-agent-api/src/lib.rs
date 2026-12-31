@@ -41,7 +41,48 @@ pub fn clipped(text: &str, limit: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub models: Vec<ModelInfo>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ModelInfo {
+    pub model: String,
+    // None 表示 CLI 没有提供强度信息，空列表表示不接受强度参数。
+    pub efforts: Option<Vec<String>>,
+    #[serde(rename = "defaultEffort", skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+fn valid_model(model: &str) -> bool {
+    model.len() <= 250 && !model.starts_with('-') && !model.contains(char::is_control)
+}
+
+impl ModelCatalog {
+    pub fn add(&mut self, model: &str, efforts: Option<Vec<String>>) {
+        let model = model.trim();
+        if model.is_empty() || !valid_model(model) {
+            return;
+        }
+        if let Some(entry) = self.models.iter_mut().find(|entry| entry.model == model) {
+            if entry.efforts.is_none() {
+                entry.efforts = efforts;
+            }
+        } else if self.models.len() < 256 {
+            self.models.push(ModelInfo {
+                model: model.to_owned(),
+                efforts,
+                default_effort: None,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Options {
     pub model: String,
@@ -51,12 +92,33 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn supports_effort(agent: &str, effort: &str) -> bool {
+        match agent {
+            "codex" => matches!(
+                effort,
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
+            ),
+            "claude" => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
+            _ => false,
+        }
+    }
+
     pub fn validate(&self, agent: &str) -> Result<()> {
         ensure!(
-            self.model.len() <= 250
-                && !self.model.starts_with('-')
-                && !self.model.contains(char::is_control),
+            valid_model(&self.model) && self.model.trim() == self.model,
             "模型名称无效"
+        );
+        ensure!(
+            self.effort.is_empty() || Self::supports_effort(agent, &self.effort),
+            "不支持的思考强度"
         );
         match agent {
             "codex" => {
@@ -68,13 +130,6 @@ impl Options {
                     matches!(self.sandbox.as_str(), "" | "read-only" | "workspace-write"),
                     "不支持的 Codex 沙箱"
                 );
-                ensure!(
-                    matches!(
-                        self.effort.as_str(),
-                        "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-                    ),
-                    "不支持的 Codex 推理强度"
-                );
             }
             "claude" => {
                 ensure!(
@@ -83,13 +138,6 @@ impl Options {
                         "" | "manual" | "plan" | "acceptEdits"
                     ),
                     "不支持的 Claude Code 权限模式"
-                );
-                ensure!(
-                    matches!(
-                        self.effort.as_str(),
-                        "" | "low" | "medium" | "high" | "xhigh" | "max"
-                    ),
-                    "不支持的 Claude Code 推理强度"
                 );
             }
             _ => {}
@@ -152,7 +200,7 @@ pub struct Answer {
 
 #[derive(Debug)]
 pub enum Action {
-    Send(Input),
+    Send(Input, Options),
     Steer(Input),
     Answer(Answer),
     Interrupt,

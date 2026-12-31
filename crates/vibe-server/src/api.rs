@@ -18,6 +18,9 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use vibe_protocol::{B64, Enrollment, VERSION, digest, id, now, token, verify};
 
+#[cfg(test)]
+mod two_factor_tests;
+
 pub fn session(headers: &HeaderMap) -> String {
     headers
         .get("cookie")
@@ -115,6 +118,24 @@ async fn dispatch(
         let cookie = authenticate(app, action == "setup", input).await?;
         return Ok((json!({"ok":true}), Some(cookie)));
     }
+    if matches!(action, "2fa-start" | "2fa-enable" | "2fa-disable") {
+        let current = {
+            let mut s = app.lock();
+            s.user(&hash)?.require_admin()?;
+            s.attempt("2fa", 10)?;
+            s.setting("password")?.context("请先完成初始化")?
+        };
+        // Confirmation is bound to the login that just verified the password.
+        if action != "2fa-enable" {
+            password_hash(&input, Some(current)).await?;
+        }
+        let mut s = app.lock();
+        ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
+        s.user(&hash)?.require_admin()?;
+        let code = input["code"].as_str().unwrap_or_default().trim();
+        let result = s.configure_two_factor(action, &hash, &app.origin, code)?;
+        return Ok((result, None));
+    }
     if action == "update" {
         app.lock().user(&hash)?.require_admin()?;
         let op = field(&input, "op")?;
@@ -140,6 +161,7 @@ async fn dispatch(
                 let setup = s.setting("password")?.is_none();
                 json!({"phase":if setup{"setup"}else{"login"},"version":VERSION})
             };
+            state["twoFactor"] = json!(s.setting("two_factor")?.is_some());
             state["protocol"] = json!({
                 "min":vibe_protocol::MIN_PROTOCOL,
                 "max":vibe_protocol::PROTOCOL,
@@ -153,7 +175,8 @@ async fn dispatch(
             json!({"nonce":nonce})
         }
         "logout" => {
-            s.db.execute("DELETE FROM logins WHERE hash=?", [hash])?;
+            s.db.execute("DELETE FROM logins WHERE hash=?", [&hash])?;
+            s.two_factor.cancel(&hash);
             s.close_invalid();
             return Ok((json!({}), Some(String::new())));
         }
@@ -192,16 +215,37 @@ async fn dispatch(
     Ok((value, None))
 }
 
+async fn password_hash(v: &Value, existing: Option<String>) -> Result<String> {
+    let password = field(v, "password")?.to_string();
+    ensure!(
+        password.chars().count() >= 10 && password.len() <= 1024,
+        "密码至少需要 10 个字符"
+    );
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let argon = Argon2::default();
+        if let Some(encoded) = existing {
+            argon
+                .verify_password(
+                    password.as_bytes(),
+                    &PasswordHash::new(&encoded).map_err(|_| anyhow::anyhow!("账户状态异常"))?,
+                )
+                .map_err(|_| anyhow::anyhow!("登录密码错误"))?;
+            Ok(encoded)
+        } else {
+            argon
+                .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+                .map(|h| h.to_string())
+                .map_err(|_| anyhow::anyhow!("设置失败"))
+        }
+    })
+    .await?
+}
+
 async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
     let key = key(&v)?;
     let name = name(&v)?;
     let signer = field(&v, "signer")?;
     let nonce = field(&v, "nonce")?;
-    let password = field(&v, "password")?.to_string();
-    ensure!(
-        password.chars().count() >= 10 && password.len() <= 1024,
-        "密码至少需要 10 个字符"
-    );
     let existing = {
         let mut s = app.lock();
         s.attempt("login", 15)?;
@@ -223,30 +267,11 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
         s.setting("password")?
     };
     ensure!(setup == existing.is_none(), "站点状态已更新，请刷新");
-    let hash = tokio::task::spawn_blocking(move || -> Result<String> {
-        let argon = Argon2::default();
-        if let Some(encoded) = existing {
-            if argon
-                .verify_password(
-                    password.as_bytes(),
-                    &PasswordHash::new(&encoded).map_err(|_| anyhow::anyhow!("账户状态异常"))?,
-                )
-                .is_err()
-            {
-                bail!("登录密码错误");
-            }
-            Ok(encoded)
-        } else {
-            argon
-                .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-                .map(|h| h.to_string())
-                .map_err(|_| anyhow::anyhow!("设置失败"))
-        }
-    })
-    .await??;
+    let hash = password_hash(&v, existing).await?;
     let mut s = app.lock();
     ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
-    let tx = s.db.transaction()?;
+    let Store { db, two_factor, .. } = &mut *s;
+    let tx = db.transaction()?;
     if setup {
         ensure!(
             tx.execute(
@@ -256,6 +281,9 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
             "初始化链接已经使用"
         );
         tx.execute("INSERT INTO settings VALUES('password',?)", [hash])?;
+    } else {
+        // Check the current policy and consume the code atomically with the new login.
+        two_factor.verify(&tx, v["code"].as_str().unwrap_or_default().trim())?;
     }
     let known: Option<String> = tx
         .query_row(

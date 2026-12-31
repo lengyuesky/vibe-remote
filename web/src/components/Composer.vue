@@ -11,7 +11,9 @@ import { uploadAttachment } from '../workspace/files'
 
 type Suggestion = { value: string; title: string; path?: string }
 type Draft = { text: string; attachments: string[] }
-const props = defineProps<{ hostId: string; session: Session; active: boolean; enabled: boolean }>()
+const props = defineProps<{ hostId: string; session: Session; active: boolean; enabled: boolean; canEdit: boolean }>()
+const emit = defineEmits<{ edit: [] }>()
+const modelLabel = computed(() => [props.session.options.model || '本机默认', props.session.options.effort].filter(Boolean).join(' · '))
 const unique = props.hostId + ':' + props.session.id
 const cacheKey = 'draft/' + props.hostId + '/' + props.session.id
 const field = ref<HTMLTextAreaElement>()
@@ -187,7 +189,12 @@ function editQueued(id: string, prior: string) {
       <div class="row toolbar">
         <button class="icon" title="上传附件" aria-label="上传附件" :disabled="!enabled || uploading" @click="file?.click()"><LoaderCircle v-if="uploading" class="spin" /><Paperclip v-else /></button>
         <button class="icon" title="引用项目文件" aria-label="引用项目文件" :disabled="!enabled" @click="at"><AtSign /></button>
-        <span class="small muted grow ellipsis">{{ active ? '' : session.options.model || '本机默认' }}</span>
+        <div class="grow">
+          <button class="row small muted model" :title="modelLabel + ' · 切换模型与思考强度'" aria-label="切换模型与思考强度"
+            :disabled="!canEdit || sending" @click="emit('edit')">
+            <span class="ellipsis">{{ modelLabel }}</span><ChevronDown />
+          </button>
+        </div>
         <div class="modes" v-if="active">
           <button class="row small muted" @click="selecting = !selecting" :disabled="!enabled">{{ modes[mode] }}<ChevronDown /></button>
           <div v-if="selecting" class="menu"><button v-for="(label,value) of modes" :key="value" @click="mode = value; selecting = false">{{ label }}</button></div>
@@ -204,7 +211,9 @@ function editQueued(id: string, prior: string) {
 .compose:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 textarea { display: block; border: 0; background: none; resize: none; outline: none; width: 100%; min-height: 50px; padding: 0 3px; line-height: 1.6; font-size: var(--reading); }
 .toolbar { margin-top: 7px; gap: 3px; }
-.toolbar > span { padding-left: 6px; }
+.model { max-width: 100%; gap: 3px; padding: 6px; }
+.model:enabled:hover { color: var(--text); background: var(--hover); }
+.model svg { width: 13px; height: 13px; }
 .toolbar .send { background: var(--primary); color: var(--on-primary); width: 31px; height: 31px; border-radius: 9px; }
 .send svg { width: 19px; height: 19px; stroke-width: 2.2; }
 .stop svg { width: 12px; height: 12px; fill: currentColor; }

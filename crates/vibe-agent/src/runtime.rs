@@ -224,7 +224,7 @@ impl Session {
         let launch = Launch {
             program,
             cwd,
-            options: self.options.clone(),
+            options: self.turn_options(),
             fork: fork.is_some(),
             native_id: fork.or_else(|| self.native_id.clone()),
             stream: ctx.streams.contains(&self.agent),
@@ -283,7 +283,7 @@ impl Session {
             .get(&self.agent)
             .context("该 Agent 或 Shell 未在本机启用")?;
         let mut args = vec![];
-        let options = &self.options;
+        let options = self.turn_options();
         let mut native_id = self.native_id.clone();
         match self.agent.as_str() {
             "codex" => {
@@ -358,7 +358,7 @@ impl Session {
             // 等待期间工作区、授权和临时附件都可能已变化。先验证再移出队列。
             ctx.workspace.trusted_dir(&self.cwd)?;
             validate_attachments(ctx, &mut input)?;
-            self.dispatch(Action::Send(input.clone()))?;
+            self.dispatch(Action::Send(input.clone(), self.turn_options()))?;
             self.queue.remove(0);
             self.user_message(ctx, &input)?;
             self.status = "running".into();

@@ -4,12 +4,14 @@ import { AlertCircle, ArrowRight, Copy, Eye, EyeOff, Fingerprint, LoaderCircle, 
 import { login, logout, refresh, setup, state } from './bridge'
 import { copyText, errorText } from './ui'
 import AuthArt from './components/AuthArt.vue'
+import VerificationCode from './components/VerificationCode.vue'
 
 const location = window.location
 const platform = /iPhone|iPad|Android|Windows|Macintosh|Linux/.exec(navigator.userAgent)?.[0] || 'Web'
 const browser = /Firefox|Edg|Chrome|Safari/.exec(navigator.userAgent)?.[0] || '浏览器'
 const name = ref(platform + ' · ' + (browser === 'Edg' ? 'Edge' : browser))
 const password = ref('')
+const code = ref('')
 const token = ref('')
 const visible = ref(false)
 const busy = ref(false)
@@ -22,13 +24,13 @@ async function run(fn: () => Promise<void>) {
   error.value = ''
   try { await fn(); password.value = ''; token.value = '' }
   catch (err) { error.value = errorText(err) }
-  finally { busy.value = false }
+  finally { code.value = ''; busy.value = false }
 }
 function submit() {
   if (busy.value || !name.value.trim()) return
   run(() => creating.value
     ? setup(password.value, name.value.trim(), state.setupToken || token.value.trim())
-    : login(password.value, name.value.trim()))
+    : login(password.value, name.value.trim(), state.twoFactor ? code.value.trim() : undefined))
 }
 </script>
 
@@ -59,6 +61,7 @@ function submit() {
               <button class="icon" type="button" :aria-label="visible ? '隐藏密码' : '显示密码'" @click="visible = !visible"><EyeOff v-if="visible" /><Eye v-else /></button>
             </span>
           </label>
+          <VerificationCode v-if="!creating && state.twoFactor" v-model="code" :disabled="busy" allow-recovery />
           <button class="btn primary submit" :disabled="busy || !name.trim()" type="submit">
             <LoaderCircle v-if="busy" class="spin" /> {{ creating ? '创建并进入工作台' : '登录' }} <ArrowRight v-if="!busy" />
           </button>
@@ -89,7 +92,7 @@ function submit() {
 h1 { font-size: 27px; letter-spacing: -.4px; }
 p { font-size: 14px; color: var(--muted); margin-top: 9px; line-height: 1.8; }
 form { gap: 18px; }
-.control { min-height: 44px; border-radius: 9px; padding: 9px 13px; font-size: 14px; }
+form :deep(.control) { min-height: 44px; border-radius: 9px; padding: 9px 13px; font-size: 14px; }
 .password { position: relative; }
 .password input { padding-right: 46px; }
 .password button { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); }
@@ -104,7 +107,7 @@ form { gap: 18px; }
   .signature { display: none; }
   .panel { padding: 33px 24px max(18px, env(safe-area-inset-bottom)); flex: 1; }
   .login { margin-top: 0; }
-  .control { font-size: 16px; }
+  form :deep(.control) { font-size: 16px; }
   h1 { font-size: 23px; }
 }
 </style>

@@ -164,7 +164,7 @@ launchctl print "gui/$(id -u)/local.vibe-remote.client"
 | Linux | `$XDG_DATA_HOME/vibe-remote/`，默认 `~/.local/share/vibe-remote/` |
 | Windows | `%LOCALAPPDATA%\vibe-remote\` |
 
-- `server/` 包括 `server.sqlite3`、Web Push 密钥和更新状态。
+- `server/` 包括 `server.sqlite3`、Web Push 密钥和更新状态。开启[双重验证](workbench.md#双重验证)后，务必一并备份并恢复 `two-factor.key`。数据库中保存加密的验证器密钥和恢复码摘要。丢失密钥文件后动态验证码不可用，仍可使用未用过的恢复码。恢复旧备份后，恢复码使用状态也会回到备份时点。
 - `client/` 包括 `client.json`、授权、主机与会话数据库、`workspace.sqlite3` 和附件缓存。
 - 浏览器身份、站点缓存和通知订阅由各浏览器配置文件管理。项目、工作树以及官方 CLI 的原生历史按其原有方式独立备份。
 

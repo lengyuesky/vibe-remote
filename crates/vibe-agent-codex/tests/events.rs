@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::json;
-use vibe_agent_api::{Action, Adapter, Event, Input, Launch, Output};
+use vibe_agent_api::{Action, Adapter, Event, Input, Launch, Options, Output};
 use vibe_agent_codex::Codex;
 
 fn adapter() -> Codex {
@@ -80,15 +80,52 @@ fn command_context_and_background_child_lifetime() -> Result<()> {
 }
 
 #[test]
+fn each_turn_uses_current_options_on_the_same_thread() -> Result<()> {
+    let mut codex = adapter();
+    codex.frame(
+        json!({"id":"open","result":{"thread":{"id":"thread"}}}),
+        &mut Output::default(),
+    )?;
+    for (id, model, effort) in [("one", "local", "low"), ("two", "other", "high")] {
+        let mut out = Output::default();
+        let input = Input {
+            id: id.into(),
+            text: "hello".into(),
+            attachments: vec![],
+        };
+        let options = Options {
+            model: model.into(),
+            effort: effort.into(),
+            ..Default::default()
+        };
+        codex.input(Action::Send(input, options), &mut out)?;
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0]["method"], "turn/start");
+        let params = &out.frames[0]["params"];
+        assert_eq!(params["threadId"], "thread");
+        assert_eq!(params["model"], model);
+        assert_eq!(params["effort"], effort);
+        codex.frame(
+            json!({"method":"turn/completed","params":{"turn":{"id":id,"status":"completed"}}}),
+            &mut out,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn quick_stop_only_targets_the_starting_turn() -> Result<()> {
     let mut codex = adapter();
     let mut out = Output::default();
     codex.input(
-        Action::Send(Input {
-            id: "q".into(),
-            text: "hello".into(),
-            attachments: vec![],
-        }),
+        Action::Send(
+            Input {
+                id: "q".into(),
+                text: "hello".into(),
+                attachments: vec![],
+            },
+            Default::default(),
+        ),
         &mut out,
     )?;
     codex.input(Action::Interrupt, &mut out)?;

@@ -9,11 +9,14 @@ interface Update { current:string; available:boolean; version?:string; source?:s
 const state = reactive({
  phase: 'loading'|'setup'|'login'|'pending'|'ready', setupToken:'', error:'',
  id:'', peer:'', fingerprint:'', version:'', hosts:Host[], browsers:Browser[], connected:false, admin:false, offlineAt:0,
- pushSupported:false, pushKinds:string[], serverUpdate:null as Update|null,
+ twoFactor:undefined as boolean|undefined, pushSupported:false, pushKinds:string[], serverUpdate:null as Update|null,
 })
 async function init():Promise<void>
 async function setup(password:string, name:string, token?:string):Promise<void>
-async function login(password:string, name:string):Promise<void>
+async function login(password:string, name:string, code?:string):Promise<void>
+async function startTwoFactor(password:string):Promise<{secret:string,uri:string,expires:number}>
+async function enableTwoFactor(code:string):Promise<string[]>
+async function disableTwoFactor(password:string, code:string):Promise<void>
 async function logout():Promise<void>
 async function refresh():Promise<void>
 async function pair():Promise<{code:string; command:string; expires:number}> // 新主机出现后 UI 请对照 fingerprint 并点 confirmHost

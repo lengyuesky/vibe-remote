@@ -44,6 +44,18 @@ async fn respond(
     reader.read_exact(&mut body).await?;
     let payload: Value = serde_json::from_slice(&body)?;
     let messages = payload["messages"].to_string();
+    if messages.contains("VR-RESET") {
+        assert!(messages.contains("VR-SWITCH"), "恢复默认时丢失上一轮上下文");
+        assert_eq!(payload["model"], "claude-sonnet-4-6");
+        assert_eq!(payload["output_config"]["effort"], "medium");
+    } else if messages.contains("VR-SWITCH") {
+        assert!(messages.contains("VR-FIRST"), "切换模型后丢失上一轮上下文");
+        assert_eq!(payload["model"], "claude-opus-4-6");
+        assert_eq!(payload["output_config"]["effort"], "high");
+    } else if messages.contains("VR-FIRST") {
+        assert_eq!(payload["model"], "claude-sonnet-4-6");
+        assert_eq!(payload["output_config"]["effort"], "low");
+    }
     let write = messages.contains("VR-WRITE") && !messages.contains("tool_result");
     let (block, delta) = if write {
         let input = json!({"file_path":target,"content":"VR-OK"});
@@ -84,6 +96,12 @@ async fn respond(
 #[ignore = "需要本机 Claude Code，使用隔离目录和本地模型协议夹具"]
 async fn real_claude_control() -> Result<()> {
     run_fixture(&["deny", "allow"]).await
+}
+
+#[tokio::test]
+#[ignore = "需要本机 Claude Code，隔离配置下查模型并切换模型和思考强度"]
+async fn real_claude_options() -> Result<()> {
+    run_fixture(&["options"]).await
 }
 
 #[tokio::test]
@@ -194,6 +212,9 @@ async fn exercise() -> Result<()> {
     if fixture == "idle" {
         return idle_cleanup(&host).await;
     }
+    if fixture == "options" {
+        return change_options(&host).await;
+    }
     let m = &host.manager;
     let s = m
         .handle(
@@ -298,6 +319,109 @@ async fn exercise() -> Result<()> {
             .is_some_and(|v| v["text"] == "VR-DONE")
     );
     host.round_trip(&resumed["session"], "VR-DONE").await?;
+    Ok(())
+}
+
+async fn change_options(host: &Host) -> Result<()> {
+    let config = host.cwd.join(".claude");
+    std::fs::create_dir_all(&config)?;
+    let settings = json!({
+        "model":"claude-sonnet-4-6",
+        "env":{"CLAUDE_CODE_EFFORT_LEVEL":"medium"},
+        "availableModels":["claude-sonnet-4-6","claude-opus-4-6","fixture-custom"],
+        "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo start > hook.txt"}]}]}
+    });
+    let file = config.join("settings.json");
+    std::fs::write(&file, settings.to_string())?;
+    let m = &host.manager;
+    let global = m
+        .handle("pc", "agent.models", json!({"agent":"claude"}))
+        .await?;
+    assert!(!global.to_string().contains("fixture-custom"));
+    let catalog = m
+        .handle(
+            "pc",
+            "agent.models",
+            json!({"agent":"claude", "cwd":host.cwd}),
+        )
+        .await?;
+    assert_eq!(catalog["defaultModel"], "claude-sonnet-4-6");
+    assert!(catalog["models"].as_array().unwrap().iter().any(|item| {
+        item["model"] == "claude-opus-4-6"
+            && item["efforts"]
+                .as_array()
+                .is_some_and(|e| e.contains(&json!("high")))
+    }));
+    assert!(catalog.to_string().contains("fixture-custom"));
+    assert!(!catalog.to_string().contains("hook.txt"));
+    assert!(!host.cwd.join("hook.txt").exists());
+    let history = m
+        .handle(
+            "pc",
+            "history.list",
+            json!({"agent":"claude", "cwd":host.cwd}),
+        )
+        .await?;
+    assert_eq!(history, json!([]));
+    let created = m
+        .handle(
+            "pc",
+            "session.create",
+            json!({
+                "agent":"claude", "mode":"chat", "cwd":host.cwd,
+                "options":{"model":"claude-sonnet-4-6","effort":"low"}
+            }),
+        )
+        .await?;
+    let id = &created["id"];
+    m.handle(
+        "pc",
+        "session.send",
+        json!({"id":id, "epoch":1, "text":"VR-FIRST"}),
+    )
+    .await?;
+    let before = host.wait(id, &["idle", "error"]).await?;
+    assert_eq!(before["session"]["status"], "idle");
+    let native = &before["session"]["nativeId"];
+    assert!(native.is_string());
+    let updated = m
+        .handle(
+            "pc",
+            "session.update",
+            json!({
+                "id":id, "epoch":1, "options":{"model":"claude-opus-4-6","effort":"high"}
+            }),
+        )
+        .await?;
+    assert_eq!(updated["nativeId"], *native);
+    m.handle(
+        "pc",
+        "session.send",
+        json!({"id":id, "epoch":1, "text":"VR-SWITCH"}),
+    )
+    .await?;
+    let after = host.wait(id, &["idle", "error"]).await?;
+    assert_eq!(after["session"]["status"], "idle");
+    assert_eq!(after["session"]["nativeId"], *native);
+    let reset = m
+        .handle(
+            "pc",
+            "session.update",
+            json!({"id":id, "epoch":1, "options":{}}),
+        )
+        .await?;
+    assert_eq!(reset["options"]["model"], "");
+    assert_eq!(reset["options"]["effort"], "");
+    m.handle(
+        "pc",
+        "session.send",
+        json!({"id":id, "epoch":1, "text":"VR-RESET"}),
+    )
+    .await?;
+    let restored = host.wait(id, &["idle", "error"]).await?;
+    assert_eq!(restored["session"]["status"], "idle");
+    assert_eq!(restored["session"]["nativeId"], *native);
+    assert_eq!(std::fs::read_to_string(file)?, settings.to_string());
     Ok(())
 }
 

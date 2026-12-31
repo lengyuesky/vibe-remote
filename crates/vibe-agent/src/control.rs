@@ -4,7 +4,7 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
-use vibe_agent_api::{Action, Answer, Input, Message, clipped, id, str_at};
+use vibe_agent_api::{Action, Answer, Input, Message, ModelCatalog, Options, clipped, id, str_at};
 
 impl Session {
     pub fn terminal(&mut self, method: &str, params: &Value) -> Result<()> {
@@ -20,7 +20,14 @@ impl Session {
             _ => bail!("未知的终端操作"),
         }
     }
-    pub fn command(&mut self, ctx: &Context, method: &str, p: &Value, room: bool) -> Result<()> {
+    pub fn command(
+        &mut self,
+        ctx: &Context,
+        method: &str,
+        p: &Value,
+        room: bool,
+        catalog: Option<ModelCatalog>,
+    ) -> Result<()> {
         match method {
             "session.send" => self.send(ctx, p, room)?,
             "session.stop" => {
@@ -86,12 +93,27 @@ impl Session {
             }
             "session.update" => {
                 if p["options"].is_object() {
-                    ensure!(
-                        !self.running() && self.background.is_empty(),
-                        "请先结束当前任务和后台任务"
-                    );
-                    self.options = options(p, &self.agent)?;
-                    self.release();
+                    ensure!(self.mode == "chat", "请在聊天模式修改模型与权限");
+                    let next = options(p, &self.agent)?;
+                    let prior = &self.options;
+                    let restart = self.agent != "codex"
+                        || next.sandbox != prior.sandbox
+                        || next.permission != prior.permission;
+                    if restart && next != *prior {
+                        ensure!(
+                            !self.running() && self.background.is_empty() && self.queue.is_empty(),
+                            "此更改需要重新加载原生会话，请先结束当前任务、后台任务和消息队列"
+                        );
+                        ensure!(
+                            self.native_id.is_none() || ctx.supports(&self.agent, "resume"),
+                            "本机 CLI 无法恢复原生会话，已保留当前进程与设置"
+                        );
+                    }
+                    self.resolve_defaults(&next, catalog.as_ref())?;
+                    if restart && next != self.options {
+                        self.release();
+                    }
+                    self.options = next;
                 }
                 if let Some(title) = p["title"].as_str().filter(|s| !s.trim().is_empty()) {
                     self.title = clipped(title.trim(), 220);
@@ -133,6 +155,75 @@ impl Session {
             _ => bail!("未知的会话操作"),
         }
         Ok(())
+    }
+    pub fn needs_defaults(&self, next: &Options) -> bool {
+        if self.native_id.is_none() && self.process.is_none() {
+            return false;
+        }
+        let reset_model = next.model.is_empty() && !self.options.model.is_empty();
+        match self.agent.as_str() {
+            "claude" => reset_model,
+            "codex" => {
+                reset_model
+                    || (next.effort.is_empty()
+                        && (!self.options.effort.is_empty()
+                            || (next.model != self.options.model && self.default_effort.is_some())))
+            }
+            _ => false,
+        }
+    }
+    fn resolve_defaults(&mut self, next: &Options, catalog: Option<&ModelCatalog>) -> Result<()> {
+        // 恢复会话时两种 CLI 都可能沿用上一次指定的模型。Claude 会自行重新计算强度。
+        if self.needs_defaults(next) {
+            let catalog = catalog.context("会话设置已变化，请刷新后重试")?;
+            let model = if next.model.is_empty() {
+                catalog
+                    .default_model
+                    .as_deref()
+                    .context("未能读取本机默认模型，请手动选择模型")?
+            } else {
+                &next.model
+            };
+            let info = catalog.models.iter().find(|m| m.model == model);
+            let levels = info.and_then(|i| i.efforts.as_ref());
+            let effort = if self.agent == "codex"
+                && next.effort.is_empty()
+                && !levels.is_some_and(Vec::is_empty)
+            {
+                let value = info.and_then(|i| i.default_effort.as_ref()).or_else(|| {
+                    catalog.default_effort.as_ref().filter(|e| {
+                        (info.is_none() || catalog.default_model.as_deref() == Some(model))
+                            && levels.is_none_or(|l| l.contains(e))
+                    })
+                });
+                ensure!(
+                    value.is_some() || self.options.effort.is_empty(),
+                    "未能读取本机默认思考强度，请手动选择强度"
+                );
+                value.cloned()
+            } else {
+                None
+            };
+            self.default_model = next.model.is_empty().then(|| model.to_owned());
+            self.default_effort = effort;
+        }
+        if !next.model.is_empty() {
+            self.default_model = None;
+        }
+        if !next.effort.is_empty() {
+            self.default_effort = None;
+        }
+        Ok(())
+    }
+    pub fn turn_options(&self) -> Options {
+        let mut options = self.options.clone();
+        if let Some(model) = &self.default_model {
+            options.model.clone_from(model);
+        }
+        if let Some(effort) = &self.default_effort {
+            options.effort.clone_from(effort);
+        }
+        options
     }
     fn answer(&mut self, ctx: &Context, p: &Value) -> Result<()> {
         let key = required(p, "approvalId")?;
@@ -231,10 +322,11 @@ impl Session {
         if self.status == "interrupted" && !self.queue.is_empty() {
             bail!("请先核对并清理中断前的发送队列");
         }
+        let action = Action::Send(input.clone(), self.turn_options());
         if self.process.is_none() {
-            self.start_chat(ctx, Some(Action::Send(input.clone())), None)?;
+            self.start_chat(ctx, Some(action), None)?;
         } else {
-            self.dispatch(Action::Send(input.clone()))?;
+            self.dispatch(action)?;
         }
         if self.title == "新会话" && !input.text.is_empty() {
             self.title = clipped(input.text.lines().next().unwrap_or_default(), 120);

@@ -2,6 +2,7 @@ mod api;
 mod push;
 mod relay;
 mod store;
+mod two_factor;
 
 use anyhow::{Result, ensure};
 use axum::{
@@ -145,7 +146,10 @@ async fn run(opt: Options, dir: PathBuf) -> Result<()> {
     vibe_protocol::check_url(&site)?;
     ensure!(site.path() == "/", "请使用独立域名或端口");
     let origin = site.origin().ascii_serialization();
-    let store = Store::new(&dir, &origin)?;
+    let (store, setup) = Store::new(&dir)?;
+    if let Some(secret) = setup {
+        println!("首次设置（仅限本人使用） {origin}/#setup={secret}");
+    }
     let updates = Updater::new(&dir, "vibe-server", opt.updates)?;
     let state = App {
         store: Arc::new(Mutex::new(store)),

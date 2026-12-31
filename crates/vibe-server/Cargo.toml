@@ -21,6 +21,13 @@ sha2.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 argon2 = "0.5"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+constant_time_eq = "0.4"
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
+zeroize = "1"
 mime_guess = "2"
 rust-embed = {version="8",features=["debug-embed"]}
 p256 = {version="0.13",features=["ecdsa"]}
+
+[dev-dependencies]
+tempfile = "3"

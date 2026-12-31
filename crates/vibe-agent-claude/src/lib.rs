@@ -1,7 +1,9 @@
 //! Claude Code 的原生双向 stream-json 协议与权限回调。
 pub mod history;
+mod models;
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use models::models;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::process::Command;
@@ -196,11 +198,21 @@ impl Adapter for Claude {
         for (flag, value) in [
             ("--model", &launch.options.model),
             ("--permission-mode", &launch.options.permission),
-            ("--effort", &launch.options.effort),
         ] {
             if !value.is_empty() {
                 command.arg(flag).arg(value);
             }
+        }
+        let effort = &launch.options.effort;
+        if !effort.is_empty() {
+            // 项目 settings.json 的 env 可覆盖 --effort 和父进程环境变量。
+            // 仅在此次启动覆盖同名设置，恢复默认时让 CLI 按当前模型自行选择。
+            let settings = json!({"env":{"CLAUDE_CODE_EFFORT_LEVEL":effort}});
+            command
+                .arg("--effort")
+                .arg(effort)
+                .arg("--settings")
+                .arg(settings.to_string());
         }
         Ok(command)
     }
@@ -213,7 +225,7 @@ impl Adapter for Claude {
     }
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
         match action {
-            Action::Send(input)|Action::Steer(input)=> self.send(input,out)?,
+            Action::Send(input, _)|Action::Steer(input)=> self.send(input,out)?,
             Action::Answer(reply)=>out.send(Self::answer(reply)),
             Action::Interrupt=>out.send(json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}})),
             Action::Compact=>self.send(Input{id:id(),text:"/compact".into(),attachments:vec![]},out)?,
@@ -235,7 +247,11 @@ impl Adapter for Claude {
                         "Claude Code 初始化被拒绝，请核对原生版本和登录"
                     );
                     let meta = &response["response"];
-                    out.emit(Event::Features("models", names(&meta["models"], "value")));
+                    let models = models::catalog(&meta["models"], &Value::Null);
+                    out.emit(Event::Features(
+                        "models",
+                        models.models.into_iter().map(|m| m.model).collect(),
+                    ));
                     out.emit(Event::Features(
                         "commands",
                         names(&meta["commands"], "name"),
@@ -368,6 +384,51 @@ fn messages(frame: &Value) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_applies_effort_to_this_launch_only() {
+        let mut launch = Launch {
+            program: "claude".into(),
+            cwd: ".".into(),
+            options: Options {
+                model: "opus".into(),
+                effort: "low".into(),
+                ..Default::default()
+            },
+            native_id: Some(id()),
+            fork: false,
+            stream: false,
+        };
+        let args = |launch: &Launch| {
+            Claude::new(launch)
+                .start(launch)
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let explicit = args(&launch);
+        assert!(
+            explicit
+                .windows(2)
+                .any(|a| a == ["--resume", launch.native_id.as_ref().unwrap()])
+        );
+        assert!(explicit.windows(2).any(|a| a == ["--effort", "low"]));
+        let settings = explicit.windows(2).find(|a| a[0] == "--settings").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&settings[1]).unwrap(),
+            json!({"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}})
+        );
+        launch.options.effort.clear();
+        let automatic = args(&launch);
+        assert!(automatic.windows(2).any(|a| a == ["--model", "opus"]));
+        assert!(
+            automatic
+                .iter()
+                .all(|arg| arg != "--effort" && arg != "--settings")
+        );
+    }
+
     #[test]
     fn ask_user_output_keeps_id_and_original_input() {
         let request = json!({"request_id":"abc","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"平台","multiSelect":true}]}}});

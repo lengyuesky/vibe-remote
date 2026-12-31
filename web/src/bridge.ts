@@ -18,6 +18,7 @@ type Phase = 'loading' | 'setup' | 'login' | 'pending' | 'ready'
 export const state = reactive({
   phase: 'loading' as Phase, setupToken: '', error: '', id: '', peer: '', fingerprint: '', version: '',
   hosts: [] as Host[], browsers: [] as Browser[], connected: false, admin: false, offlineAt: 0,
+  twoFactor: undefined as boolean | undefined,
   pushSupported: false, pushKinds: [] as string[], serverUpdate: null as Update | null,
 })
 
@@ -259,6 +260,7 @@ export async function refresh() {
   state.version = data.version
   state.id = data.id || ''
   state.admin = !!data.admin
+  state.twoFactor = data.twoFactor
   state.browsers = data.browsers || []
   state.pushKinds = data.pushKinds || []
   if (data.phase !== 'ready') {
@@ -334,15 +336,34 @@ export async function init() {
     Object.assign(state, previous, { phase: 'ready', connected: false })
   }
 }
-async function authenticate(action: string, password: string, name: string, token?: string) {
+async function authenticate(action: 'login' | 'setup', password: string, name: string, extra: { token?: string; code?: string }) {
   const { nonce } = await api('challenge')
-  await api(action, { ...await credentials(nonce), password, name, token })
+  await api(action, { ...await credentials(nonce), password, name, ...extra })
   state.setupToken = ''
   await refresh()
 }
-export function login(password: string, name: string) { return authenticate('login', password, name) }
+export async function login(password: string, name: string, code?: string) {
+  try { await authenticate('login', password, name, { code }) }
+  catch (error) {
+    // 登录页没有 WebSocket，其他浏览器可能刚刚开启了双重验证。
+    refresh().catch(schedule)
+    throw error
+  }
+}
 export function setup(password: string, name: string, token = state.setupToken) {
-  return authenticate('setup', password, name, token)
+  return authenticate('setup', password, name, { token })
+}
+export function startTwoFactor(password: string): Promise<{ secret: string; uri: string; expires: number }> {
+  return api('2fa-start', { password })
+}
+export async function enableTwoFactor(code: string): Promise<string[]> {
+  const { recoveryCodes } = await api('2fa-enable', { code })
+  state.twoFactor = true
+  return recoveryCodes
+}
+export async function disableTwoFactor(password: string, code: string) {
+  await api('2fa-disable', { password, code })
+  state.twoFactor = false
 }
 export async function logout() {
   await api('logout')

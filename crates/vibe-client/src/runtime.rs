@@ -146,6 +146,7 @@ impl Runtime {
                 | "git.worktree.list"
                 | "project.list"
                 | "agent.list"
+                | "agent.models"
                 | "agent.settings"
                 | "session.get"
                 | "session.list"

@@ -20,14 +20,16 @@ const canChat = computed(() => !!agent.value?.capabilities.includes('chat'))
 const mode = ref<'chat'|'terminal'>('chat')
 const title = ref('')
 const options = ref<Options>({})
+const expanded = ref(false)
 const trusted = ref(false)
 const busy = ref(false)
 const error = ref('')
 const others = computed(() => machine.value?.sessions.filter(s => s.cwd === path.value && (s.status === 'running' || s.approvals.length > 0)) || [])
 watch(hostId, () => { path.value = machine.value?.projects.find(p => !p.missing)?.path || '' })
-watch([path, hostId], () => { trusted.value = false; error.value = '' })
+watch([path, hostId], () => { trusted.value = false; error.value = ''; options.value = {} })
 watch(available, list => { if (!agent.value) agentId.value = list.find(a => a.capabilities.includes('chat'))?.id || list[0]?.id || '' }, { immediate: true })
-watch(agent, () => { mode.value = canChat.value ? 'chat' : 'terminal'; options.value = {} }, { immediate: true })
+watch([agentId, canChat], () => { mode.value = canChat.value ? 'chat' : 'terminal'; options.value = {} }, { immediate: true })
+watch(mode, () => { expanded.value = false })
 function addProject() { switchHost(hostId.value); show('project') }
 async function submit() {
   if (!agent.value || !project.value || busy.value) return
@@ -72,7 +74,10 @@ async function submit() {
           <button type="button" class="row" :class="{ active: mode === 'terminal' }" :disabled="!agent.capabilities.includes('terminal')" @click="mode = 'terminal'"><SquareTerminal />{{ agent.id === 'shell' ? '普通终端' : '原生终端' }}</button>
         </div>
         <label class="field">会话名称<input v-model="title" class="control" maxlength="120" placeholder="可选" /></label>
-        <details v-if="mode === 'chat' && agent"><summary>模型与权限 · {{ options.permission || '沿用本机设置' }}</summary><AgentOptions :agent="agentId" v-model="options" /></details>
+        <details v-if="mode === 'chat' && agent" @toggle="expanded = ($event.target as HTMLDetailsElement).open">
+          <summary>模型与权限 · {{ [options.model, options.effort, options.permission, options.sandbox].filter(Boolean).join(' · ') || '沿用本机设置' }}</summary>
+          <AgentOptions v-if="expanded" :key="agentId" :host-id="hostId" :agent="agentId" :cwd="project?.trusted ? path : undefined" v-model="options" />
+        </details>
         <div class="note warning" v-if="project && !project.trusted">
           <ShieldCheck />
           <div>
@@ -96,7 +101,7 @@ fieldset { border: 0; padding: 0; margin: 0; }
 .agent { border: 1px solid var(--border); padding: 11px; text-align: left; font-weight: 500; background: var(--surface); }
 .agent.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .agent:enabled:hover { border-color: var(--accent); }
-summary { cursor: pointer; font-weight: 500; }
+summary { cursor: pointer; font-weight: 500; overflow-wrap: anywhere; }
 details[open] summary { margin-bottom: 10px; }
 .check { margin-top: 7px; font-size: 13px; }
 </style>

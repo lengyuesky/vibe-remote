@@ -30,6 +30,15 @@ const loaded = computed(() => !!lastSync.value && !loading.value && !error.value
 const connected = computed(() => online(props.hostId))
 const owns = computed(() => s.value && controls(s.value))
 const writable = computed(() => !!owns.value && connected.value && loaded.value)
+const canEdit = computed(() => writable.value && s.value?.mode === 'chat' && (s.value.agent === 'codex' || canChange(s.value)))
+const needsRestart = computed(() => {
+  const current = s.value
+  if (!current?.pid) return false
+  const prev = current.options
+  const next = options.value
+  return current.agent !== 'codex' || (prev.permission || '') !== (next.permission || '') ||
+    (prev.sandbox || '') !== (next.sandbox || '')
+})
 const agent = computed(() => machine.value?.agents.find(a => a.id === s.value?.agent))
 const caps = computed(() => agent.value?.capabilities || [])
 const trusted = computed(() => machine.value?.projects.some(p => p.path === s.value?.cwd && p.trusted && !p.missing))
@@ -89,7 +98,8 @@ function take() {
   action('take')
 }
 function edit() {
-  if (!s.value) return
+  if (!s.value || !canEdit.value || working.value) return
+  more.value = false
   options.value = Object.fromEntries(Object.entries(s.value.options).filter(([, value]) => !!value))
   editing.value = true
 }
@@ -146,7 +156,7 @@ async function trust() {
           <button :disabled="!writable" @click="rename">重命名</button>
           <button :disabled="!writable" @click="action('update', { pinned: !s.pinned })">{{ s.pinned ? '取消常驻' : '保持常驻' }}</button>
           <button :disabled="!writable" @click="action('update', { archived: !s.archived })">{{ s.archived ? '恢复到列表' : '归档会话' }}</button>
-          <button v-if="s.mode === 'chat'" :disabled="!writable || !canChange(s)" @click="edit">模型与权限</button>
+          <button v-if="s.mode === 'chat'" :disabled="!canEdit || working" @click="edit">模型与权限</button>
           <button v-if="s.mode === 'terminal' && !s.pid && !s.nativeId && caps.includes('history')" :disabled="!connected" @click="switchMode(s)"><MessageSquare />选择原生历史续聊</button>
           <button v-else-if="caps.includes('chat') && caps.includes('terminal')" :disabled="!writable || !trusted || (s.mode === 'chat' ? !canChange(s) : !!s.pid)" @click="switchMode(s)">
             <SquareTerminal v-if="s.mode === 'chat'" /><MessageSquare v-else />{{ s.mode === 'chat' ? '切换到原生终端' : s.pid ? '结束进程后可切回聊天' : '切换到聊天' }}
@@ -202,17 +212,22 @@ async function trust() {
         <p v-for="[label, list] of features" :key="label"><strong>{{ label }}</strong> {{ list.join(' · ') }}</p>
       </details>
       <div v-if="s.usage?.total" class="usage muted small">输入 {{ s.usage.input }} · 输出 {{ s.usage.output }} · {{ s.usage.total }} Token<span v-if="s.usage.context"> / {{ s.usage.context }}</span></div>
-      <Composer :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted" />
+      <Composer :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted" :can-edit="canEdit && !working" @edit="edit" />
     </template>
     <TerminalView v-else :host-id="hostId" :session="s" :content="terminal" :offset="terminalOffset" :reset="reset" :active="active" :loaded="loaded" />
   </div>
   <div v-else class="empty"><p>{{ error || (machine?.loading ? '正在同步会话…' : '此会话已不可用') }}</p><button class="btn small" :disabled="!connected || loading" @click="sync">重新同步</button></div>
-  <Modal v-if="editing && s" title="模型与权限" @close="editing = false">
+  <Modal v-if="editing && s" title="模型与权限" :busy="working" @close="editing = false">
     <div class="stack">
-      <AgentOptions :agent="s.agent" v-model="options" :models="s.features?.models" />
-      <p class="muted small">临时参数仅应用于此会话。切换模型或权限可能需要重新启动原生进程。</p>
+      <AgentOptions :host-id="hostId" :agent="s.agent" :cwd="trusted ? s.cwd : undefined" v-model="options" :models="s.features?.models" :running="!canChange(s)" />
+      <p v-if="needsRestart && (!canChange(s) || s.queue.length)" class="small warning">此更改需要重新加载原生会话，请等当前任务和队列结束后再保存。</p>
+      <p v-else-if="needsRestart" class="small muted">更改后将释放当前进程，下一轮从原会话继续。仅影响此会话。</p>
+      <p v-else class="small muted">仅影响此会话，从下一轮开始生效。</p>
     </div>
-    <template #actions><button class="btn primary" :disabled="working || !writable" @click="action('update', { options })">保存</button></template>
+    <template #actions>
+      <button class="btn" :disabled="working" @click="editing = false">取消</button>
+      <button class="btn primary" :disabled="working || !canEdit || (needsRestart && (!canChange(s) || !!s.queue.length))" @click="action('update', { options })">保存</button>
+    </template>
   </Modal>
 </template>
 <style scoped>

@@ -1,4 +1,4 @@
-use crate::relay::Peer;
+use crate::{relay::Peer, two_factor::TwoFactor};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ pub struct Store {
     pub db: Connection,
     pub peers: HashMap<String, Peer>,
     pub challenges: HashMap<String, i64>,
+    pub two_factor: TwoFactor,
     attempts: HashMap<&'static str, VecDeque<i64>>,
 }
 
@@ -29,7 +30,7 @@ impl User {
 }
 
 impl Store {
-    pub fn new(dir: &Path, origin: &str) -> Result<Self> {
+    pub fn new(dir: &Path) -> Result<(Self, Option<String>)> {
         let db = db(&dir.join("server.sqlite3"))?;
         db.execute_batch("
           CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -47,14 +48,17 @@ impl Store {
             db,
             peers: HashMap::new(),
             challenges: HashMap::new(),
+            two_factor: TwoFactor::new(dir),
             attempts: HashMap::new(),
         };
-        if store.setting("password")?.is_none() {
+        let setup = if store.setting("password")?.is_none() {
             let secret = token();
             store.set("setup", &digest(&secret))?;
-            println!("首次设置（仅限本人使用） {origin}/#setup={secret}");
-        }
-        Ok(store)
+            Some(secret)
+        } else {
+            None
+        };
+        Ok((store, setup))
     }
     pub fn setting(&self, name: &str) -> Result<Option<String>> {
         Ok(self
@@ -195,6 +199,7 @@ impl Store {
     pub fn expire(&mut self) {
         let ts = now();
         self.challenges.retain(|_, until| *until > ts);
+        self.two_factor.expire(ts);
         let _ = self
             .db
             .execute("DELETE FROM pairings WHERE expires<=?", [ts]);

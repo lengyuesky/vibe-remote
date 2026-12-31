@@ -2,7 +2,7 @@
 
 ## 接入和恢复
 
-在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动原版程序，终端在创建时启动。接入端继承本机环境，临时选项只传给本次启动的进程。CLI 正常产生的原生会话记录由 CLI 自己管理。
+在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动会话进程，终端在创建时启动。接入端继承本机环境，临时选项保存在当前会话中，在进程启动或每轮发送时传给 CLI。CLI 正常产生的原生会话记录由 CLI 自己管理。
 
 从 `v0.1.1` 开始，接入端在项目目录中执行已登记的 `codex --version`，用原生交互终端的名称 `codex-tui` 和实际 CLI 版本初始化 `codex app-server`。版本识别失败时会提示错误。Claude Code 聊天沿用 `claude -p`。两者都由原版 CLI 生成模型请求的 `User-Agent`。续聊旧记录时，Codex 还可能在独立的 `originator` 字段中保留创建会话时的来源。[请求头实测](acceptance.md#模型请求标识)
 
@@ -10,6 +10,7 @@
 |---|---|---|
 | 结构化聊天 | 每个活动聊天独立启动一个 `codex app-server`，通过标准输入输出交换 JSONL | `claude -p` 双向 `stream-json`，权限回调走 `--permission-prompt-tool stdio` |
 | 运行中发消息 | 可用时用 `turn/steer` 指定当前回合，原生回合变化则转入队列 | 排入下一轮。停止并发送会先请求中断，等待原生结果 |
+| 调整模型与思考强度 | 在下一轮 `turn/start` 传入新选项，当前回合继续执行 | 空闲时释放进程，下次发送时通过 `--resume` 沿用原生会话 |
 | 原生历史 | 按授权目录过滤 `thread/list`，打开时分页读取最近回合，按线程 ID 恢复 | 只读检索 `CLAUDE_CONFIG_DIR/projects` 或默认用户目录下的 `.claude/projects`，按会话 ID 恢复 |
 | 外部会话 | 核对目录、线程状态、最近回合和可访问的原生守护进程。独立前台进程的空闲状态可能对其它进程不可见，续聊前应先退出原前台会话 | 通过 `claude agents --json` 检查写入归属。可识别的后台实例提供 `claude attach` 终端。活动前台会话可查看历史，发送需先结束原进程 |
 | 切换终端 | 已有原生 ID 时通过 `codex resume` 继续。直接启动的新 TUI 由 CLI 生成 ID，结束终端后从历史中选择该记录 | 已有原生 ID 时用 `--resume`。检测到会话恢复能力后，新建终端使用 `--session-id`，完成一轮并产生持久记录后可切回聊天。仅支持终端的旧版由 CLI 自行分配 ID |
@@ -36,6 +37,10 @@
 
 ~~~ts
 type Options = { model?: string, effort?: string, permission?: string, sandbox?: string }
+type ModelCatalog = {
+  models: {model:string, efforts:string[]|null, defaultEffort?:string}[],
+  defaultModel: string|null, defaultEffort: string|null
+}
 type Agent = {
   id: string, name: string, version: string, level: number, available: boolean,
   capabilities: string[], error?: string
@@ -67,6 +72,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | 方法 | 参数 | 返回 |
 |---|---|---|
 | agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、shell 或主机登记的名称 |
+| agent.models | {agent,cwd?} | ModelCatalog，支持 codex 和 claude。传入的 cwd 必须是已信任目录 |
 | agent.settings | {} | Settings |
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
@@ -79,7 +85,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | session.stop | {id,epoch} | Session，停止当前回合 |
 | session.end | {id,epoch} | Session，结束进程 |
 | session.mode | {id,epoch,mode,cols?,rows?} | Session，空闲聊天可切终端，终端先 end 再切回 chat |
-| session.update | {id,epoch,title?,pinned?,archived?,options?} | Session，空闲时更新 options |
+| session.update | {id,epoch,title?,pinned?,archived?,options?} | Session，传入 options 会替换整组选项。Codex 可在运行中单独调整模型与思考强度 |
 | session.answer | {id,epoch,approvalId,allow:boolean,answers?:Record<string,string[]>} | Session，answers 为问题 ID 到答案的映射 |
 | session.queue | {id,epoch,queueId,text?:string,remove?:boolean} | Session |
 | session.delete | {id,epoch} | {ok:true}，清理已结束的网页记录，关联的原生历史在本接入端隐藏 |
@@ -94,6 +100,10 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | history.delete | {agent,nativeId,confirm:true} | {ok:true}，仅支持明确可删除的非活跃原生历史 |
 
 Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
+
+`agent.models` 由主机按需查询，不传目录时只查询用户级配置。Codex 合并 `config/read` 中的当前模型、同一服务商的配置档案与 `model/list` 返回的可见模型。Claude Code 用独立的非持久进程读取 `initialize` 和 `get_settings` 返回的模型。仅返回模型名、强度选项和默认值。`efforts` 为 null 表示 CLI 未报告支持范围，空数组表示该模型不支持调节强度。
+
+已有原生记录可能沿用上一轮参数。清空显式选项时，接入端按需读取本机默认值用于续聊。如果无法确定需要恢复的值，保留原设置并提示手动选择。更改权限、沙箱或 Claude Code 选项前，需要等当前任务、后台任务和队列全部结束。
 
 ## 广播事件
 
@@ -126,6 +136,7 @@ message 以 message.id 覆盖同一消息。terminal 按顺序写入 xterm.js，
 
 ~~~sh
 cargo test --locked -p vibe-agent -p vibe-agent-api -p vibe-agent-codex -p vibe-agent-claude -p vibe-terminal
+cargo test --locked -p vibe-agent --test sessions -- --ignored real_codex_options real_claude_options
 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact codex_fixture::native_user_agent --nocapture
 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_claude_control --nocapture
 cargo test --locked -p vibe-agent --test sessions -- --ignored --exact claude_fixture::real_idle_cleanup --nocapture

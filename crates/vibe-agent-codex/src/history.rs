@@ -34,15 +34,22 @@ fn response(text: &str, id: &Value) -> Result<Option<Value>> {
     Ok(Some(value["result"].take()))
 }
 
-struct Reader {
+pub(super) struct Reader {
     child: Child,
     output: Lines<BufReader<ChildStdout>>,
     version: String,
 }
 impl Reader {
     async fn spawn(program: &str) -> Result<Self> {
-        let version = super::version(program, None).await?;
-        let mut child = app_server(program).spawn()?;
+        Self::spawn_in(program, None).await
+    }
+    pub(super) async fn spawn_in(program: &str, cwd: Option<&std::path::Path>) -> Result<Self> {
+        let version = super::version(program, cwd).await?;
+        let mut command = app_server(program);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command.spawn()?;
         let output = BufReader::new(child.stdout.take().context("Codex 无输出管道")?).lines();
         let mut reader = Self {
             child,
@@ -82,7 +89,7 @@ impl Reader {
         .await
         .context("Codex 读取历史超时")?
     }
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.invoke(json!({"id":"lookup","method":method,"params":params}))
             .await
     }

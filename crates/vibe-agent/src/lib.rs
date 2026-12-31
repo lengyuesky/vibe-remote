@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, broadcast};
-use vibe_agent_api::{History, Options, now, str_at};
+use vibe_agent_api::{History, ModelCatalog, Options, now, str_at};
 use vibe_workspace::Workspace;
 
 type Shared = Arc<Mutex<Store>>;
@@ -30,6 +30,7 @@ type Index = HashMap<(String, String), CachedHistory>;
 pub struct Manager {
     state: Shared,
     probe: Mutex<()>,
+    model_probe: Mutex<()>,
     history_changes: Mutex<()>,
 }
 struct Store {
@@ -127,6 +128,7 @@ impl Manager {
         Ok(Self {
             state,
             probe: Mutex::new(()),
+            model_probe: Mutex::new(()),
             history_changes: Mutex::new(()),
         })
     }
@@ -206,6 +208,58 @@ impl Manager {
             .collect();
         ctx.checked = now();
     }
+    async fn models(&self, params: &Value) -> Result<ModelCatalog> {
+        tokio::time::timeout(Duration::from_secs(20), self.probe_models(params))
+            .await
+            .context("读取本机模型超时，请重试")?
+    }
+    async fn probe_models(&self, params: &Value) -> Result<ModelCatalog> {
+        let agent = required(params, "agent")?;
+        let _probe = self.model_probe.lock().await;
+        let (program, cwd) = {
+            let store = self.state.lock().await;
+            let ctx = &store.ctx;
+            ensure!(ctx.supports(agent, "chat"), "此程序不支持聊天模型列表");
+            let cwd = if params["cwd"].is_null() {
+                None
+            } else {
+                Some(ctx.workspace.trusted_dir(required(params, "cwd")?)?)
+            };
+            (ctx.programs[agent].clone(), cwd)
+        };
+        // 未信任项目只能查询用户级配置，不能在项目目录启动 CLI。
+        match agent {
+            "codex" => {
+                let temp;
+                let dir = match cwd.as_deref() {
+                    Some(dir) => dir,
+                    None => {
+                        temp = tempfile::tempdir()?;
+                        temp.path()
+                    }
+                };
+                vibe_agent_codex::models(&program, dir).await
+            }
+            "claude" => vibe_agent_claude::models(&program, cwd.as_deref()).await,
+            _ => bail!("此程序不支持聊天模型列表"),
+        }
+        .map_err(|_| anyhow::anyhow!("未能读取本机模型，请检查 CLI 版本或手动填写模型名"))
+    }
+    async fn update_defaults(&self, peer: &str, params: &Value) -> Result<Option<ModelCatalog>> {
+        let query = {
+            let store = self.state.lock().await;
+            let session = store
+                .sessions
+                .get(required(params, "id")?)
+                .context("会话不存在")?;
+            session.authorize(peer, params)?;
+            if !session.needs_defaults(&options(params, &session.agent)?) {
+                return Ok(None);
+            }
+            json!({"agent":session.agent,"cwd":session.cwd})
+        };
+        Ok(Some(self.models(&query).await?))
+    }
     pub async fn handle(&self, peer: &str, method: &str, params: Value) -> Result<Value> {
         if method.starts_with("history.") {
             let _guard = if method != "history.list" {
@@ -218,6 +272,7 @@ impl Manager {
         if matches!(
             method,
             "agent.list"
+                | "agent.models"
                 | "session.create"
                 | "session.send"
                 | "session.mode"
@@ -226,6 +281,9 @@ impl Manager {
                 | "session.rollback"
         ) {
             self.detect(params["refresh"] == true).await;
+        }
+        if method == "agent.models" {
+            return Ok(json!(self.models(&params).await?));
         }
         if method == "session.mode" && params["mode"] == "chat" {
             return self.return_to_chat(peer, &params).await;
@@ -240,6 +298,13 @@ impl Manager {
         ) {
             self.preflight(peer, &params).await?;
         }
+        let catalog = if method == "session.update" && params["options"].is_object() {
+            // 重启后可能先接管旧会话，恢复默认值和原生续聊都依赖本机能力。
+            self.detect(false).await;
+            self.update_defaults(peer, &params).await?
+        } else {
+            None
+        };
         let mut store = self.state.lock().await;
         let Store { sessions, ctx } = &mut *store;
         match method {
@@ -262,7 +327,7 @@ impl Manager {
                 Ok(json!(list))
             }
             "session.create" => store.create(peer, &params),
-            _ => store.control(peer, method, &params),
+            _ => store.control(peer, method, &params, catalog),
         }
     }
 }
@@ -323,7 +388,13 @@ impl Store {
         }
         self.insert(session)
     }
-    fn control(&mut self, peer: &str, method: &str, params: &Value) -> Result<Value> {
+    fn control(
+        &mut self,
+        peer: &str,
+        method: &str,
+        params: &Value,
+        catalog: Option<ModelCatalog>,
+    ) -> Result<Value> {
         let id = required(params, "id")?;
         let room = self.room();
         let session = self.sessions.get_mut(id).context("会话不存在或已移除")?;
@@ -354,6 +425,8 @@ impl Store {
                         &format!("{} · 分支", session.title),
                         session.options.clone(),
                     );
+                    fork.default_model = session.default_model.clone();
+                    fork.default_effort = session.default_effort.clone();
                     fork.start_chat(ctx, None, Some(source))?;
                     let tx = ctx.db.unchecked_transaction()?;
                     tx.execute("INSERT INTO messages(session_id,id,data) SELECT ?1,id,data FROM messages WHERE session_id=?2 ORDER BY rowid",[&fork.id,id])?;
@@ -369,7 +442,7 @@ impl Store {
                 if !method.starts_with("session.") {
                     bail!("未知会话请求");
                 }
-                session.command(ctx, method, params, room)?;
+                session.command(ctx, method, params, room, catalog)?;
                 session.updated_at = now();
             }
         }

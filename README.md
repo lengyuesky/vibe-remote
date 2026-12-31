@@ -17,6 +17,8 @@
 
 使用 Codex 或 Claude Code 时，先在开发主机的当前终端确认对应的 `codex` 或 `claude` 能通过本机登录或已配置的模型服务完成对话。模型、认证、Skills、MCP 和 Hooks 由原版 CLI 加载。也可单独用 `--program 名称=绝对路径` 登记其他交互程序，在网页的原生终端中使用。
 
+新建聊天或点击输入框旁的模型名，可以从开发主机的模型列表选择模型和思考强度。更改只影响当前会话，从下一轮生效。[切换模型与思考强度](docs/workbench.md#切换模型与思考强度)
+
 ## 快速开始
 
 ### 用 Docker Compose 启动服务端
@@ -32,6 +34,8 @@ docker compose logs -f vibe-server
 默认地址为 `http://127.0.0.1:8787`，仅限本机访问。要用手机或其他电脑访问，请先配置 HTTPS 反向代理，并在最终站点完成初始化。[反向代理示例](docs/deployment.md#https-和-wss)
 
 打开日志中最新一条带 `#setup=` 的一次性链接，设置管理员密码。按 `Ctrl+C` 退出日志，服务端会继续在后台运行。
+
+管理员可在「偏好设置」里[开启双重验证](docs/workbench.md#双重验证)，用验证器应用保护后续登录。默认关闭。
 
 Compose 将账号和设备授权保存在 `data` 卷中。后续在原部署目录管理服务，以便复用该卷。[修改端口、固定版本与更新](docs/deployment.md#docker-compose) · [从源码构建](docs/deployment.md#从源码构建)
 

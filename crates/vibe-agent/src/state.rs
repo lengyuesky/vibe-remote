@@ -73,6 +73,11 @@ pub(crate) struct Session {
     pub updated_at: u64,
     pub controller: Option<String>,
     pub options: Options,
+    // 原生会话需要显式恢复的默认值，与用户选项分开保存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     pub native_id: Option<String>,
     pub archived: bool,
     pub pinned: bool,
@@ -114,6 +119,8 @@ impl Session {
             updated_at: now(),
             controller: Some(peer.into()),
             options,
+            default_model: None,
+            default_effort: None,
             native_id: None,
             archived: false,
             pinned: false,

@@ -1,8 +1,11 @@
 //! Codex 稳定 JSONL 子集。单个 app-server 承载一个活动会话，进程间互不影响。
 pub mod history;
 mod items;
+mod models;
 mod permissions;
 mod review;
+
+pub use models::models;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -168,11 +171,11 @@ impl Codex {
             "models" | "mcp" | "skills" => {
                 let entries = array(&result["data"]);
                 let names = match key {
-                    "models" => entries
-                        .iter()
-                        .filter_map(|e| e["model"].as_str())
-                        .map(String::from)
-                        .collect(),
+                    "models" => {
+                        let mut catalog = ModelCatalog::default();
+                        models::add_page(&mut catalog, &result["data"]);
+                        catalog.models.into_iter().map(|m| m.model).collect()
+                    }
                     "skills" => entries
                         .iter()
                         .flat_map(|e| array(&e["skills"]))
@@ -250,12 +253,15 @@ impl Adapter for Codex {
                 out.send(permissions::response(answer)?);
                 return Ok(());
             }
-            Action::Send(input) => {
+            Action::Send(input, options) => {
                 self.starting = true;
                 params["input"] = json!(user_input(&input));
                 params["clientUserMessageId"] = json!(input.id);
-                if !self.launch.options.effort.is_empty() {
-                    params["effort"] = json!(self.launch.options.effort);
+                if !options.model.is_empty() {
+                    params["model"] = json!(options.model);
+                }
+                if !options.effort.is_empty() {
+                    params["effort"] = json!(options.effort);
                 }
                 ("turn".to_owned(), "turn/start")
             }

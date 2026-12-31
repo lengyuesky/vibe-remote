@@ -5,6 +5,7 @@ import { logout, push, state } from '../bridge'
 import { show, view } from '../bench'
 import { mobile, prefs, alertUser, report } from '../ui'
 import Modal from './Modal.vue'
+import TwoFactor from './TwoFactor.vue'
 import UpdatePanel from './UpdatePanel.vue'
 const pushKinds = ref([...state.pushKinds])
 const pending = ref(false)
@@ -40,6 +41,10 @@ function signOut() {
       </div>
       <label class="field">终端字体<input class="control" v-model="prefs.terminalFamily" placeholder="系统等宽字体" /></label>
       <label class="check" v-if="!mobile"><input type="checkbox" v-model="prefs.sendWithEnter" />Enter 发送消息，Shift + Enter 换行</label>
+      <template v-if="state.admin && state.twoFactor !== undefined">
+        <hr class="line" />
+        <TwoFactor />
+      </template>
       <hr class="line" />
       <strong class="row"><Bell />通知</strong>
       <p class="small muted">通知只显示通用提醒。点击通知后，工作台会同步最新动态。</p>
