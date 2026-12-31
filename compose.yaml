@@ -3,8 +3,6 @@ services:
   vibe-server:
     # 需要固定版本时可设置 VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.0
     image: ${VIBE_IMAGE:-ghcr.io/lengyuesky/vibe-remote:latest}
-    # 从源码构建时，先设置 VIBE_IMAGE=vibe-server:local 并生成 web/dist。
-    build: .
     ports:
       # VIBE_PORT 指定宿主机端口，仅绑定 127.0.0.1。容器内固定监听 8787。
       - "127.0.0.1:${VIBE_PORT:-8787}:8787"

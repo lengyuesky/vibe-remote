@@ -115,7 +115,7 @@ impl Updater {
         }
         let mut report = json!({"current":VERSION,"available":false,"docker":s.docker});
         if s.docker {
-            report["command"] = json!("docker compose up -d --build");
+            report["command"] = json!("docker compose up -d --pull always");
         }
         let (Some(url), Some(key)) = (&s.options.update_url, &s.options.update_public_key) else {
             ensure!(op != "install", "尚未配置签名发布源");

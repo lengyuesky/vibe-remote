@@ -25,7 +25,7 @@
 
 ~~~sh
 curl -fsSLO https://raw.githubusercontent.com/lengyuesky/vibe-remote/main/compose.yaml
-docker compose up -d --no-build --pull always
+docker compose up -d
 docker compose logs -f vibe-server
 ~~~
 
