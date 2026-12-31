@@ -183,7 +183,9 @@ jobs:
           docker run --name smoke -d -p 127.0.0.1:8787:8787 "$IMAGE@$digest"
           trap 'docker rm -f smoke' EXIT
           base=http://127.0.0.1:8787
-          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$base/healthz" | grep -qx ok
+          # 容器端口已映射、应用尚未监听时，Docker 也可能重置连接。
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -o health.txt "$base/healthz"
+          grep -qx ok health.txt
           for file in web/dist/index.html web/dist/sw.js web/dist/assets/*.wasm; do
             curl -fsS "$base/${file#web/dist/}" | cmp - "$file"
           done
