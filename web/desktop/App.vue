@@ -34,6 +34,9 @@ const locked = computed(() => pending.value || !!state.value?.working)
 const canEdit = computed(() => phase.value === 'idle' && !locked.value)
 const headings = { overview: '连接概览', permissions: '访问权限', history: '活动记录', pair: '重新配对' }
 const message = computed(() => localError.value || state.value?.error)
+watch(message, text => {
+  if (text && pairing.value) content.value?.scrollTo(0, 0)
+}, { flush: 'post' })
 const elapsed = computed(() => {
   const seconds = Math.max(0, Math.floor((now.value - (state.value?.since || now.value)) / 1000))
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
@@ -218,7 +221,7 @@ function time(value: number) {
           <form v-else-if="pairing" @submit.prevent="connect">
             <div class="intro">
               <div><h2>{{ config ? '连接新的工作台' : '接入这台电脑' }}</h2>
-                <p>在网页点击「添加主机」，复制完整的接入命令。<br>配对码在 5 分钟内有效。</p>
+                <p>在网页点击「添加主机」，复制完整的接入命令。<br>配对码在 5 分钟内有效，只能使用一次。</p>
               </div>
               <LinkArt/>
             </div>

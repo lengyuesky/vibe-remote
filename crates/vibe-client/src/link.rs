@@ -1,13 +1,15 @@
 use crate::{Config, Mode, desktop, runtime::Runtime};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel as ProxyTunnel};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::{
-    connect_async,
+    client_async_tls, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use tower_service::Service;
 use vibe_crypto::Tunnel;
 use vibe_protocol::{Command, Grant, MAX_FRAME, MIN_PROTOCOL, PROTOCOL, Wire, check_url, digest};
 
@@ -85,7 +87,7 @@ async fn execute(rt: &Runtime, peer: &str, cmd: Command, out: &Responses) {
 struct Router<'a> {
     dir: &'a Path,
     cfg: &'a Config,
-    mode: Mode,
+    mode: Mode<'a>,
     rt: Arc<Runtime>,
     peers: HashMap<String, Client>,
     grants: HashMap<String, Grant>,
@@ -127,7 +129,7 @@ impl Router<'_> {
                 );
                 self.rt.log("已连接服务端");
                 tracing::info!(protocol, "已连接服务端");
-                if self.mode == Mode::Desktop {
+                if self.mode != Mode::Cli {
                     desktop::emit(json!({"event":"online"}))?;
                 }
             }
@@ -219,7 +221,7 @@ impl Router<'_> {
     }
 }
 
-async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode) -> Result<()> {
+async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
     let mut url = url::Url::parse(&cfg.url)?;
     check_url(&url)?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -234,30 +236,51 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode) -> R
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {}", cfg.token).parse()?);
-    let (socket, _) =
-        match tokio::time::timeout(Duration::from_secs(20), connect_async(request)).await? {
-            Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if mode == Mode::Desktop => {
-                bail!(match reply.status().as_u16() {
-                    401 | 403 => "服务端拒绝连接，请核对主机绑定",
-                    426 => "协议版本不兼容，请升级服务端或桌面应用",
-                    _ => "无法连接服务端，请检查站点地址和代理设置",
-                });
-            }
-            Err(tokio_tungstenite::tungstenite::Error::Http(reply))
-                if reply.status().as_u16() == 426 =>
-            {
-                let hint = reply
-                    .body()
-                    .as_deref()
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                    .unwrap_or("请升级服务端或接入端");
-                bail!(
-                    "接入端 {} 协议 {MIN_PROTOCOL}–{PROTOCOL}，{hint}",
-                    vibe_protocol::VERSION
-                )
-            }
-            result => result?,
-        };
+    let connect = async {
+        if let Mode::Desktop(Some(proxy)) = mode {
+            ensure!(scheme == "wss", "本地工作台不使用代理");
+            // CONNECT 只携带目标主机和端口。绑定凭据在与目标站点完成 TLS 后发送。
+            let mut tunnel = ProxyTunnel::new(proxy.clone(), HttpConnector::new());
+            let stream = tunnel
+                .call(request.uri().clone())
+                .await
+                .context("系统代理无法建立到服务端的连接，请检查代理设置")?;
+            return Ok::<_, anyhow::Error>(client_async_tls(request, stream.into_inner()).await);
+        }
+        Ok(connect_async(request).await)
+    };
+    let (socket, _) = match tokio::time::timeout(Duration::from_secs(20), connect)
+        .await
+        .context("连接服务端超时，请检查网络和代理设置")??
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if mode != Mode::Cli => {
+            bail!(match reply.status().as_u16() {
+                401 | 403 => "服务端拒绝连接，请核对主机绑定",
+                426 => "协议版本不兼容，请升级服务端或桌面应用",
+                _ => "无法连接服务端，请检查站点地址和代理设置",
+            });
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Io(err)) if mode != Mode::Cli => {
+            bail!(desktop::connection_error(
+                &err,
+                matches!(mode, Mode::Desktop(Some(_)))
+            ));
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(reply))
+            if reply.status().as_u16() == 426 =>
+        {
+            let hint = reply
+                .body()
+                .as_deref()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .unwrap_or("请升级服务端或接入端");
+            bail!(
+                "接入端 {} 协议 {MIN_PROTOCOL}–{PROTOCOL}，{hint}",
+                vibe_protocol::VERSION
+            )
+        }
+        result => result?,
+    };
     let (mut sink, mut stream) = socket.split();
     let (wire, mut output) = mpsc::channel::<Wire>(128);
     let (responses, mut replies) = mpsc::channel(128);
@@ -316,14 +339,14 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode) -> R
     tokio::select! {r=reader=>r,r=writer=>r}
 }
 
-pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>, mode: Mode) -> Result<()> {
+pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
     let mut delay = 1;
     loop {
         let start = tokio::time::Instant::now();
         if let Err(err) = connection(dir, &cfg, rt.clone(), mode).await {
             tracing::warn!("连接中断，{delay} 秒后重连 · {err}");
             rt.log("中继断线，等待重连");
-            if mode == Mode::Desktop {
+            if mode != Mode::Cli {
                 // HTTP 握手错误等可能带有服务端返回的任意内容。
                 let message = err
                     .downcast_ref::<&'static str>()

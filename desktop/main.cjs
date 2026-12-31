@@ -8,7 +8,8 @@ const mac = process.platform === 'darwin'
 const testMode = !app.isPackaged && process.env.VIBE_DESKTOP_TEST
 const executable = process.platform === 'win32' ? 'vibe-client.exe' : 'vibe-client'
 const client = new Client(app.isPackaged ? join(process.resourcesPath, executable)
-  : process.env.VIBE_CLIENT_BIN || resolve(__dirname, '../target/debug', executable))
+  : process.env.VIBE_CLIENT_BIN || resolve(__dirname, '../target/debug', executable),
+  origin => win.webContents.session.resolveProxy(origin))
 const index = join(__dirname, 'dist', 'index.html')
 const icon = join(__dirname, 'dist', 'icon-192.png')
 const phases = {

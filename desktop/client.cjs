@@ -35,10 +35,23 @@ function environment() {
   return { env, tools }
 }
 
+// Resolve in the main process only. A pairing command cannot select a proxy.
+async function route(origin, resolveProxy) {
+  if (!resolveProxy || !validOrigin(origin) || !origin.startsWith('https://')) return
+  const { hostname } = new URL(origin)
+  if (['localhost', '127.0.0.1', '[::1]'].includes(hostname)) return
+  const first = (await resolveProxy(origin)).split(';', 1)[0].trim()
+  if (first === 'DIRECT') return
+  const proxy = /^PROXY (\[[a-f\d:]+\]|[a-z\d.-]+):(\d{1,5})$/i.exec(first)
+  if (!proxy || +proxy[2] < 1 || +proxy[2] > 65535) throw new Error('unsupported proxy')
+  return proxy[1] + ':' + proxy[2]
+}
+
 class Client extends EventEmitter {
-  constructor(binary) {
+  constructor(binary, resolveProxy) {
     super()
     this.binary = binary
+    this.resolveProxy = resolveProxy
     this.state = {
       phase: 'loading', config: null, version: '', hostname: hostname(), tools: [],
       history: [], error: '', since: 0, retryAt: 0, working: false, tray: false, activeTasks: false,
@@ -126,9 +139,18 @@ class Client extends EventEmitter {
       })
     })
     this.done = done
-    const line = JSON.stringify(request) + '\n'
-    if (persistent) child.stdin.write(line)
-    else child.stdin.end(line)
+    if (persistent) {
+      const origin = action === 'connect' ? request.url : this.state.config?.url
+      // Reserve the child before awaiting the system resolver so stop and quit still work.
+      route(origin, this.resolveProxy).then(proxy => {
+        if (this.child !== child || !child.stdin.writable || this.state.phase === 'stopping') return
+        child.stdin.write(JSON.stringify({ ...request, proxy }) + '\n')
+      }).catch(() => {
+        if (this.child !== child || this.state.phase === 'stopping') return
+        error = '无法使用系统代理，请检查代理设置。目前支持直连和 HTTP 代理。'
+        child.stdin.end()
+      })
+    } else child.stdin.end(JSON.stringify(request) + '\n')
     return persistent ? Promise.resolve(true) : done
   }
 

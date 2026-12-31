@@ -10,11 +10,92 @@ use std::{
     process::ExitCode,
 };
 use tokio::sync::{broadcast::error::RecvError, oneshot};
+use tokio_tungstenite::tungstenite::http::{Uri, uri::Authority};
 use url::Url;
 use vibe_protocol::{VERSION, check_url, fingerprint, lock_dir, private_dir};
 
 const BUSY: &str = "已有接入端正在运行，请先停止它再刷新状态";
 const INVALID: &str = "无法识别桌面请求，请检查程序版本";
+
+pub fn connection_error(err: &(dyn std::error::Error + 'static), proxied: bool) -> &'static str {
+    use io::ErrorKind::*;
+    let mut cause = Some(err);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<io::Error>() {
+            match io.kind() {
+                HostUnreachable | NetworkUnreachable if proxied => {
+                    return "无法到达系统代理，请检查代理地址和网络路由";
+                }
+                HostUnreachable | NetworkUnreachable => {
+                    return "网络无可用路由，无法直达服务端，请检查网络或系统代理";
+                }
+                ConnectionRefused if proxied => {
+                    return "系统代理拒绝连接，请确认代理已启动并检查端口";
+                }
+                ConnectionRefused => return "服务端拒绝连接，请检查服务是否运行以及地址和端口",
+                InvalidData => return "无法建立安全连接，请检查 HTTPS 证书、域名和系统时间",
+                TimedOut => return "连接服务端超时，请检查网络和系统代理",
+                _ => {}
+            }
+        }
+        cause = error.source();
+    }
+    if proxied {
+        "无法通过系统代理连接服务端，请检查代理设置和 HTTPS 证书"
+    } else {
+        "无法直连服务端，请检查域名解析、网络和 HTTPS 证书"
+    }
+}
+
+// 服务端和反向代理可能返回任意文本。只将已知原因映射为本地提示。
+pub async fn pairing_response(
+    response: reqwest::Result<reqwest::Response>,
+    proxied: bool,
+) -> Result<Value> {
+    let response = response.map_err(|err| {
+        let message = if err.is_timeout() {
+            "连接服务端超时，请检查网络和系统代理"
+        } else if err.is_connect() {
+            connection_error(&err, proxied)
+        } else {
+            "发送配对请求失败，请检查网络连接"
+        };
+        anyhow::Error::msg(message)
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .json()
+            .await
+            .context("配对接口未返回有效的 JSON，请检查工作台地址和反向代理");
+    }
+    const CODE: &str =
+        "配对码无效、已使用或已过期，请在网页「添加主机」中重新复制命令，5 分钟内使用";
+    const LIMIT: &str = "配对请求过于频繁，请等待 1 分钟再试";
+    let message = match status.as_u16() {
+        300..=399 => "配对请求被重定向，请使用工作台的最终地址并检查反向代理",
+        400 => {
+            let data = response.json::<Value>().await.unwrap_or_default();
+            match data["error"].as_str() {
+                Some("配对码无效或已过期") => CODE,
+                Some("请求过于频繁，请稍后重试") => LIMIT,
+                Some("正在重启服务端，请稍后再试") => "服务端正在重启，请稍后重试",
+                Some("找不到浏览器") => "原浏览器已失效，请在工作台重新生成配对码",
+                Some("设备名称无效") => "主机名称无效，请修改后重试",
+                _ => "服务端拒绝了配对请求（HTTP 400），请核对服务端版本和配对信息",
+            }
+        }
+        401 => "配对接口要求登录（HTTP 401），请检查站点访问限制",
+        403 => "配对接口拒绝访问（HTTP 403），请检查反向代理规则",
+        404 => "找不到配对接口 /api/enroll（HTTP 404），请检查工作台地址",
+        405 => "配对接口不接受 POST（HTTP 405），请检查反向代理路径",
+        407 => "系统代理要求身份验证，请检查代理设置",
+        429 => LIMIT,
+        500..=599 => "配对服务暂不可用，请检查服务端和反向代理状态",
+        _ => "服务端未接受配对请求，请检查工作台地址和版本",
+    };
+    bail!(message)
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
@@ -22,6 +103,7 @@ enum Request {
     Status {},
     Connect {
         url: String,
+        proxy: Option<String>,
         code: String,
         verify: String,
         name: Option<String>,
@@ -34,7 +116,9 @@ enum Request {
         roots: Vec<PathBuf>,
         shell: bool,
     },
-    Run {},
+    Run {
+        proxy: Option<String>,
+    },
     Stop {},
 }
 
@@ -61,6 +145,32 @@ fn hex_groups(text: &str, count: usize, width: usize) -> bool {
 }
 
 impl Request {
+    fn proxy(&self) -> Result<Option<Uri>> {
+        let (Self::Connect {
+            proxy: Some(proxy), ..
+        }
+        | Self::Run { proxy: Some(proxy) }) = self
+        else {
+            return Ok(None);
+        };
+        const INVALID_PROXY: &str = "系统代理地址无效，请检查代理设置";
+        let authority: Authority = proxy.parse().context(INVALID_PROXY)?;
+        ensure!(
+            !proxy.contains('@')
+                && !authority.host().is_empty()
+                && authority.port_u16().is_some_and(|p| p > 0),
+            INVALID_PROXY
+        );
+        Ok(Some(
+            Uri::builder()
+                .scheme("http")
+                .authority(authority)
+                .path_and_query("/")
+                .build()
+                .context(INVALID_PROXY)?,
+        ))
+    }
+
     fn action(self) -> Result<Action> {
         Ok(match self {
             Self::Connect {
@@ -71,6 +181,7 @@ impl Request {
                 roots,
                 shell,
                 replace,
+                proxy: _,
             } => {
                 ensure!(
                     hex_groups(&code, 2, 5) && hex_groups(&verify, 4, 4),
@@ -95,7 +206,7 @@ impl Request {
             Self::Configure { roots, shell } => Action::Configure {
                 access: access(roots, shell)?,
             },
-            Self::Run {} => Action::Run,
+            Self::Run { .. } => Action::Run,
             _ => bail!(INVALID),
         })
     }
@@ -178,9 +289,15 @@ async fn execute(dir: &Path, request: Request) -> Result<()> {
         return status(config.as_ref(), guard.is_none());
     }
     let _guard = guard.context(BUSY)?;
+    let proxy = request.proxy()?;
     let action = request.action()?;
     let persistent = matches!(action, Action::Run | Action::Connect { .. });
-    let task = run(dir, action, Default::default(), Mode::Desktop);
+    let task = run(
+        dir,
+        action,
+        Default::default(),
+        Mode::Desktop(proxy.as_ref()),
+    );
     if !persistent {
         return task.await;
     }
@@ -219,4 +336,14 @@ pub async fn start(dir: Option<PathBuf>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[test]
+fn unreachable_network_reports_the_selected_route_without_raw_details() {
+    let error = io::Error::new(io::ErrorKind::HostUnreachable, "internal-host");
+    let direct = connection_error(&error, false);
+    let proxied = connection_error(&error, true);
+    assert!(direct.contains("无可用路由"));
+    assert!(proxied.contains("无法到达系统代理"));
+    assert!(!direct.contains("internal-host") && !proxied.contains("internal-host"));
 }

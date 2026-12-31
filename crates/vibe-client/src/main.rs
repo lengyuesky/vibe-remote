@@ -13,6 +13,7 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
+use tokio_tungstenite::tungstenite::http::Uri;
 use url::Url;
 use vibe_protocol::{
     Enrollment, Grant, VERSION, check_url, fingerprint, lock_dir, private_dir, save_private,
@@ -62,9 +63,9 @@ enum Action {
     Desktop,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+enum Mode<'a> {
     Cli,
-    Desktop,
+    Desktop(Option<&'a Uri>),
 }
 #[derive(Args)]
 struct Access {
@@ -154,16 +155,37 @@ fn confirm(expected: &str) -> Result<()> {
     );
     Ok(())
 }
-async fn post(origin: &str, action: &str, token: Option<&str>, input: Value) -> Result<Value> {
-    let client = reqwest::Client::builder()
+async fn post(
+    origin: &str,
+    action: &str,
+    token: Option<&str>,
+    input: Value,
+    mode: Mode<'_>,
+) -> Result<Value> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()?;
+        .timeout(Duration::from_secs(20));
+    if let Mode::Desktop(proxy) = mode {
+        builder = builder.no_proxy();
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(
+                reqwest::Proxy::https(proxy.to_string())
+                    .context("系统代理地址无效，请检查代理设置")?,
+            );
+        }
+    }
+    let client = builder
+        .build()
+        .context("无法初始化网络连接，请检查系统证书和代理设置")?;
     let mut request = client.post(format!("{origin}/api/{action}")).json(&input);
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    let res = request.send().await.context("无法连接服务端")?;
+    let response = request.send().await;
+    if let Mode::Desktop(proxy) = mode {
+        return desktop::pairing_response(response, proxy.is_some()).await;
+    }
+    let res = response.context("无法连接服务端")?;
     let status = res.status();
     let data: Value = res.json().await.context("请检查服务端地址和版本")?;
     if !status.is_success() {
@@ -178,6 +200,7 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
             "recovery",
             Some(&config.token),
             json!({"id":browser}),
+            Mode::Cli,
         )
         .await?,
     )?;
@@ -189,6 +212,7 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
         "recover",
         Some(&config.token),
         json!({"id":browser,"key":grant.key}),
+        Mode::Cli,
     )
     .await?;
     println!("本机已授权该浏览器");
@@ -220,7 +244,7 @@ fn read_config(path: &Path) -> Result<Config> {
         .context("无法读取本机绑定，请检查配置文件")
 }
 
-async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode) -> Result<()> {
+async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>) -> Result<()> {
     let path = dir.join("client.json");
     let show_only = matches!(action, Action::Status | Action::Configure { .. });
     let config = match action {
@@ -253,15 +277,9 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode) -> 
                 "enroll",
                 None,
                 json!({"name":name,"version":VERSION,"key":key,"code":code}),
+                mode,
             )
-            .await;
-            // The server can return arbitrary text. Never forward it to the desktop.
-            let response = match mode {
-                Mode::Cli => response?,
-                Mode::Desktop => {
-                    response.context("配对失败，请检查服务端地址、网络和配对码有效期")?
-                }
-            };
+            .await?;
             let enroll: Enrollment =
                 serde_json::from_value(response).context("无法识别配对结果，请检查服务端版本")?;
             let owner = enroll.owner;
@@ -302,7 +320,7 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode) -> 
         Action::Approve { browser } => return recover(dir, &read_config(&path)?, browser).await,
         _ => read_config(&path)?,
     };
-    if mode == Mode::Desktop {
+    if mode != Mode::Cli {
         desktop::status(Some(&config), false)?;
     } else {
         println!(
@@ -323,7 +341,7 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode) -> 
     // 桌面接入端随应用整体升级，不能单独替换签名包里的可执行文件。
     let updates = match mode {
         Mode::Cli => Some(Updater::new(dir, "vibe-client", options)?),
-        Mode::Desktop => None,
+        Mode::Desktop(_) => None,
     };
     let runtime = runtime::Runtime::new(dir, &config, updates)?;
     if mode == Mode::Cli {

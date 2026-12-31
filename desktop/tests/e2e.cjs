@@ -352,6 +352,20 @@ async function test(dir) {
     await page.locator('.preview code').waitFor()
     assert(await ui('pair-submit').isDisabled())
     await addRoot(roots[0])
+    step = '无效配对码显示具体原因，保留已选目录并允许重新提交'
+    const invalidCommand = command.replace(/(--code )([0-9a-f])/i, (_, prefix, first) =>
+      prefix + (first === '0' ? '1' : '0'))
+    assert(invalidCommand !== command)
+    await ui('pair-command').fill(invalidCommand)
+    await ui('pair-submit').click()
+    await ui('error').waitFor()
+    await phase('unpaired')
+    assert.match(await ui('error').innerText(), /配对码无效.*已过期.*重新复制/)
+    assert(await ui('error').evaluate(el => el.getBoundingClientRect().top >= 0))
+    assert(!(await ui('error').innerText()).includes(invalidCommand.split('--code ')[1].split(' ')[0]))
+    await ui('pair-command').fill(command)
+    await page.locator('.preview code').waitFor()
+    assert(await ui('pair-submit').isEnabled())
     await ui('pair-submit').click()
     step = '核对首次上线与主机指纹'
     await phase('online')

@@ -3,7 +3,7 @@ use futures_util::SinkExt;
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     process::{Child, Command},
     time::timeout,
@@ -117,6 +117,72 @@ async fn pairing_requires_browser_verification_and_hides_bad_inputs() -> Result<
         assert!(!event.to_string().contains("ABC12"));
         assert!(!dir.path().join("client.json").exists());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pairing_errors_are_actionable_and_preserve_the_existing_binding() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let dir = data.path();
+    binding(dir, "https://example.com", dir)?;
+    let original = fs::read(dir.join("client.json"))?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let request = json!({
+        "action":"connect", "url":format!("http://{}", server.local_addr()?),
+        "code":"ABC12-DEF34", "verify":"1234-1234-1234-1234", "name":"本机",
+        "roots":[dir], "shell":false, "replace":true,
+    });
+    let unexpected = r#"{"error":"internal-private ABC12-DEF34"}"#;
+    for (status, body, hint) in [
+        (400, r#"{"error":"配对码无效或已过期"}"#, "重新复制"),
+        (
+            400,
+            r#"{"error":"请求过于频繁，请稍后重试"}"#,
+            "等待 1 分钟",
+        ),
+        (400, unexpected, "HTTP 400"),
+        (403, unexpected, "HTTP 403"),
+        (404, "internal-page", "HTTP 404"),
+        (502, "internal-gateway", "配对服务暂不可用"),
+        (302, "internal-redirect", "重定向"),
+        (200, "<html>internal-login</html>", "JSON"),
+    ] {
+        let respond = async {
+            let (socket, _) = server.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await?, 0);
+            }
+            assert!(headers.starts_with("POST /api/enroll "));
+            let length = headers
+                .to_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                .unwrap();
+            reader.read_exact(&mut vec![0; length]).await?;
+            reader.get_mut().write_all(format!(
+                "HTTP/1.1 {status} Test\r\nLocation: /other\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (event, ()) = timeout(LIMIT, async {
+            tokio::try_join!(one(dir, request.clone()), respond)
+        })
+        .await??;
+        assert_eq!(event["event"], "error");
+        assert!(
+            event["message"].as_str().unwrap().contains(hint),
+            "HTTP {status}"
+        );
+        assert!(!event.to_string().contains("ABC12"));
+        assert!(fs::read(dir.join("client.json"))? == original);
+    }
+    drop(server);
+    let event = one(dir, request).await?;
+    assert!(event["message"].as_str().unwrap().contains("拒绝连接"));
+    assert!(fs::read(dir.join("client.json"))? == original);
     Ok(())
 }
 
