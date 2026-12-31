@@ -81,27 +81,31 @@ server {
 
 [compose.yaml](../compose.yaml) 只运行服务端。镜像用 UID/GID 10001 运行，根文件系统只读，命名卷 `data` 挂载到 `/data`。端口默认绑定宿主机回环地址。接入端在能访问项目和官方 CLI 的开发主机运行。
 
-从项目根目录使用已发布的服务端镜像，示例固定为 `v0.1.0`。可把 `VIBE_IMAGE` 持久化到 Compose 的 `.env`。
+在 `compose.yaml` 所在目录运行以下命令。首次部署和后续更新默认拉取最新稳定版 `ghcr.io/lengyuesky/vibe-remote:latest`。
 
 ~~~sh
-export VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.0
 docker compose up -d --no-build --pull always
 docker compose logs vibe-server
 ~~~
 
-使用本机镜像 `vibe-server:local` 时，清除 `VIBE_IMAGE` 覆盖，在项目根执行以下命令。源码首次构建需先执行文末的网页构建，再执行 `docker compose build vibe-server`。
+需要自定义配置时，在同目录的 `.env` 中按需添加以下设置，每行一项，然后重新执行启动命令。
+
+- `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
+- `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
+
+使用发布镜像时，按本节开头的命令更新。`v0.1.0` 设备页显示的 `--build` 命令用于源码构建。Web Push、升级等出站连接使用容器内的 CA 证书。
+
+停机用 `docker compose stop`，移除容器和网络用 `docker compose down`。两种命令都会保留数据卷。后续在原目录使用相同的 Compose 项目名复用该卷。
+
+**使用本机镜像**时，在源码根目录的 `.env` 中写入 `VIBE_IMAGE=vibe-server:local`。首次构建或更新源码后，先[构建网页](#从源码构建)，再运行 `docker compose build vibe-server`。已有本机镜像时可直接启动。
 
 ~~~sh
 docker compose up -d --no-build --pull never
 docker compose logs vibe-server
 curl -fsS http://127.0.0.1:8787/healthz
 ~~~
-
-后续管理同一实例时使用相同的 Compose 项目名和环境配置。可在 Compose 的 `.env` 指定外部站点 `VIBE_ORIGIN`、宿主机回环端口 `VIBE_PORT`、镜像 `VIBE_IMAGE` 和 `VIBE_PUSH_CONTACT`。使用反代时让上游地址对应 `VIBE_PORT`。Web Push、升级等出站连接使用容器内的 CA 证书。
-
-- 更新本地源码后重新构建网页，再执行设备页提示的 `docker compose up -d --build`。仅使用本地镜像时也可分别运行 `docker compose build vibe-server` 和 `docker compose up -d --no-build --pull never`。
-- 使用自己已发布的镜像时，将 `VIBE_IMAGE` 指向新镜像，执行 `docker compose up -d --no-build --pull always`。
-- 停机用 `docker compose stop`，移除容器和网络用 `docker compose down`。两种命令都会保留数据卷。
 
 ## 登录后运行
 

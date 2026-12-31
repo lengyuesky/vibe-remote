@@ -1,25 +1,40 @@
+# 默认使用最新稳定版。自定义配置时，可在同目录的 .env 中每行写一项。
 services:
   vibe-server:
-    image: ${VIBE_IMAGE:-vibe-server:local}
+    # 需要固定版本时可设置 VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.1.0
+    image: ${VIBE_IMAGE:-ghcr.io/lengyuesky/vibe-remote:latest}
+    # 从源码构建时，先设置 VIBE_IMAGE=vibe-server:local 并生成 web/dist。
     build: .
     ports:
+      # VIBE_PORT 指定宿主机端口，仅绑定 127.0.0.1。容器内固定监听 8787。
       - "127.0.0.1:${VIBE_PORT:-8787}:8787"
     environment:
+      # 浏览器访问的站点地址，默认端口跟随 VIBE_PORT。
+      # 使用反向代理时填写外部 HTTPS 地址，例如 https://vibe.example.com。
       VIBE_ORIGIN: ${VIBE_ORIGIN:-http://127.0.0.1:${VIBE_PORT:-8787}}
+      # 启用 Web Push 时填写管理员的联系邮箱，例如 mailto:admin@example.com。
       VIBE_PUSH_CONTACT: ${VIBE_PUSH_CONTACT:-mailto:admin@localhost}
+      # 设为 1 表示容器运行模式，升级由宿主机更换镜像完成。
       VIBE_DOCKER: "1"
+      # 可选的自托管更新检查。签名清单 URL 和 P-256 发布公钥需在 .env 中成对设置。
       VIBE_UPDATE_URL:
       VIBE_UPDATE_PUBLIC_KEY:
     volumes:
+      # 持久化账号、设备授权和推送密钥，重建容器时复用此卷。
       - data:/data
     init: true
+    # 服务异常退出或 Docker 重启时自动启动，手动停止后保持停止。
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
+    # 根文件系统只读。/tmp 最多使用 32 MiB 内存，容器停止后清空。
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=32m
 
 volumes:
   data:
+    # 复用旧版快速开始创建的卷时，先停止原容器，再取消下面两行的注释。
+    # external: true
+    # name: vibe-server-data

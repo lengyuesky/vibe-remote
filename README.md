@@ -19,16 +19,23 @@
 
 ## 快速开始
 
-**启动服务端**。在有 Docker 的电脑上运行以下命令，镜像支持 Linux AMD64 和 ARM64。
+### 用 Docker Compose 启动服务端
+
+默认使用 `ghcr.io/lengyuesky/vibe-remote:latest`，支持 Linux AMD64 和 ARM64。在装有 Docker Compose 的主机上，进入一个空目录，下载 [compose.yaml](compose.yaml) 并启动服务。
 
 ~~~sh
-docker run -d --name vibe-server \
-  -p 127.0.0.1:8787:8787 -v vibe-server-data:/data \
-  ghcr.io/lengyuesky/vibe-remote:latest
-docker logs vibe-server
+curl -fsSLO https://raw.githubusercontent.com/lengyuesky/vibe-remote/main/compose.yaml
+docker compose up -d --no-build --pull always
+docker compose logs -f vibe-server
 ~~~
 
-首次运行请在本机打开日志里带 `#setup=` 的一次性链接，设置管理员密码。以后在同一浏览器访问 `http://127.0.0.1:8787` 即可。若需要用手机或其他电脑访问，先配置 HTTPS 站点与 `VIBE_ORIGIN`，并在最终地址完成初始化。[HTTPS 与反向代理](docs/deployment.md#https-和-wss) · [从源码构建两个程序](docs/deployment.md#从源码构建)
+默认地址为 `http://127.0.0.1:8787`，仅限本机访问。要用手机或其他电脑访问，请先配置 HTTPS 反向代理，并在最终站点完成初始化。[反向代理示例](docs/deployment.md#https-和-wss)
+
+打开日志中最新一条带 `#setup=` 的一次性链接，设置管理员密码。按 `Ctrl+C` 退出日志，服务端会继续在后台运行。
+
+Compose 将账号和设备授权保存在 `data` 卷中。后续在原部署目录管理服务，以便复用该卷。[修改端口、固定版本与更新](docs/deployment.md#docker-compose) · [从源码构建](docs/deployment.md#从源码构建)
+
+### 连接开发主机
 
 **下载接入端**。按开发主机的平台选择压缩包，使用同一版本的 `SHA256SUMS` 核对后解压。Apple Silicon 选 `macos-arm64`，Intel Mac 选 `macos-x64`，Linux 选 `linux-arm64` 或 `linux-x64`，Windows x64 选 ZIP。[GitHub Releases](https://github.com/lengyuesky/vibe-remote/releases/latest)
 
@@ -36,7 +43,7 @@ docker logs vibe-server
 
 核对网页与接入端显示的主机指纹并确认配对。看到「端到端加密」后，点「添加项目 → 新建会话」，选择 Agent、工作目录和权限。首次使用项目时核实实际路径，勾选「我信任此项目，允许在该目录启动」。聊天模式在首次发送时启动 CLI，原生终端模式在点击「启动终端」时启动程序。
 
-接入端前台运行时保持终端打开。后续用 `docker start vibe-server` 和 `vibe-client run` 启动已有实例。登录后自动运行的模板见 [部署说明](docs/deployment.md#登录后运行)。
+接入端前台运行时保持终端打开。服务端停止后，在部署目录执行 `docker compose start vibe-server`。已配对的接入端用 `vibe-client run` 重新连接。[登录后自动运行](docs/deployment.md#登录后运行)
 
 ## 接管与数据边界
 
