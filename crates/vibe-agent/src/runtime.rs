@@ -368,7 +368,7 @@ impl Session {
             validate_attachments(ctx, &mut input)?;
             self.dispatch(Action::Send(input.clone(), self.turn_options()))?;
             self.queue.remove(0);
-            self.user_message(ctx, &input)?;
+            self.user_message(ctx, &input, false)?;
             self.status = "running".into();
         } else {
             self.status = "idle".into();
@@ -431,7 +431,7 @@ impl Session {
                 }
                 return Ok(());
             }
-            Event::SteerAccepted(input) => self.user_message(ctx, &input)?,
+            Event::SteerAccepted(input) => self.user_message(ctx, &input, true)?,
             Event::SteerRejected(input) => {
                 self.queue.push(input);
                 self.message(
@@ -445,7 +445,17 @@ impl Session {
                     self.next(ctx)?;
                 }
             }
-            Event::Reverted(turns) => self.revert(ctx, turns)?,
+            Event::TurnStarted {
+                message_id,
+                turn_id,
+            } => {
+                if let Some(mut message) = self.saved_message(ctx, &message_id)? {
+                    message.turn_id = Some(turn_id);
+                    self.message(ctx, message)?;
+                }
+                return Ok(());
+            }
+            Event::Reverted(request) => self.revert(ctx, request)?,
             Event::Finished => {
                 self.approvals.clear();
                 if let Err(reason) = self.next(ctx) {

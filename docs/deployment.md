@@ -126,7 +126,7 @@ docker compose logs vibe-server
 
 - `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
 - `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
-- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.4.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.4.1` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
 - `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
 
 更新发布镜像时，在部署目录执行 `docker compose up -d --pull always`。Web Push、升级等出站连接使用容器内的 CA 证书。
@@ -235,7 +235,9 @@ docker compose -p vibe-restore up -d --pull never
 首次从旧版升级到原生桌面版时，请手动替换整个应用。协议 1 站点还需[同步升级服务端](#升级到协议-2)。桌面版的更新不会替换服务器或单独安装的命令行版。
 
 - 解压后的新版桌面应用默认在启动时和每 6 小时检查一次本项目的 GitHub 稳定版。可在「软件更新」关闭自动更新，或点「检查更新」手动检查。手动检查发现新版后，点「安装并重启」确认。
-- 自动检查发现新版时，若接入端正在连接、重连、运行任务或有待保存的设置，应用会等待。结束任务、断开连接并完成或取消编辑后，应用才会安装并重启。既有配对和授权目录会保留。
+- **从服务端工作台手动更新客户端**：管理员登录后，在「偏好设置 → 主机管理」选择在线主机，在「客户端更新」点「检查更新」，核对版本后点「安装并重启」。也可从「设备管理」展开主机操作。需要先安装支持远程更新的桌面版；旧版需先在本机升级一次。客户端自行从固定发布源检查和校验，工作台不能指定下载地址，也不会改变本机自动更新开关。收到请求不代表安装已完成，主机重新上线后可核对版本。
+- 已连接或正在重连时，可以直接点「安装并重启」，无需手动断开。自动更新也遵循相同流程：下载和校验期间保持连接，安装前自动断开，重启后沿用原绑定和授权目录自动重连。原本未连接的主机不会自动上线。
+- 有任务、终端或未完成的设置编辑时，自动更新会等待。下载期间新启动的任务和终端也会等到结束再安装。其他接入端占用数据目录时，桌面版不会将其断开。
 - 应用核对发布附件的 SHA-256 摘要和 `SHA256SUMS` 清单，解压到安装目录下的临时目录，检查新版可执行文件的版本。在 macOS 上还会核对应用标识和签名。校验失败时不会替换旧版。发布附件和清单均来自同一个 GitHub 项目。
 - 若无法访问 GitHub、安装目录只读或修改过应用文件名，请结束任务，备份数据并退出桌面版，手动使用核验过的新包替换整个应用。需要固定版本或协调服务端升级时，可提前关闭自动更新。
 
@@ -293,6 +295,10 @@ docker buildx build --load -t vibe-server:local -t vibe-server:0.1.0 .
 
 Dockerfile 使用预构建的 `web/dist`，默认生成构建节点架构的 Linux 服务端镜像。指定 `--platform linux/amd64` 或 `--platform linux/arm64` 可选择目标。`binaries` 阶段导出 Linux 的两个可执行程序，`windows-binaries` 阶段通过 MinGW 导出 Windows x64 的两个程序。
 
+默认的 `runtime` 从 `scratch` 构建，保留服务端、Debian 运行库、DNS 配置、CA 证书和备份所需的 GNU tar，不含 Shell 和包管理器。请在宿主机检查 `/healthz`，不要依赖 `docker exec … sh`。需要 Shell 排查时，可用 `docker buildx build --target runtime-debian --load -t vibe-server:debian .` 构建原 Debian 版，启动参数、端口和卷路径相同。
+
+在源码根目录执行 `bash scripts/test-server-image.sh vibe-server:local`，用临时端口和匿名卷验证只读运行、内嵌网页、备份及恢复后启动。更新系统库或 CA 时，用 `docker buildx build --pull --load -t vibe-server:local .` 刷新基础镜像并重新构建。精简镜像的 `/usr/share/doc/runtime-packages` 记录 Debian 包和对应源包版本，版权声明与许可文本分别在 `/usr/share/doc/` 和 `/usr/share/common-licenses/`。
+
 ### 验证 Pi 接入
 
 第一条命令运行适配器单元测试。第二条需要 PATH 中的原版 `pi`，使用临时配置和本机模拟的模型响应，检查流式输出、排队、恢复默认模型、复制、终端切换和历史导入。
@@ -339,9 +345,11 @@ node --test desktop/tests/proxy.cjs
 ~~~
 
 - 测试通过管道操作临时目录中的接入端，启动真实的本地服务端，并在浏览器中模拟系统 WebView 消息，检查配对、权限、更新开关和安装限制。工作台联测覆盖手机管理权限和服务端重启后终端重连。在 macOS 和 Linux 上还使用本地 Codex 协议夹具验证会话复制和独立续聊。
+- `--native-restart` 在图形桌面启动两次原生客户端，在临时站点检查更新重启后是否按原连接状态上线。先执行 `cargo build --locked -p vibe-client --features gui`，再执行 `npm --prefix desktop run test:e2e -- --native-restart`。此测试关闭在线更新，不替换当前应用。
+- **远程更新发布前验收（macOS）**：在普通用户的图形桌面，完成上述构建并安装 OpenSSL 后，执行 `npm --prefix desktop run test:e2e -- --remote-update`。测试在临时源码副本中离线构建当前版本和测试版本 `12345.0.0`，用本地 HTTPS 模拟稳定版发布，保留摘要校验、应用签名检查和启动自检。管理员从真实工作台确认安装；先验证发布内容变化、损坏包和替换失败时的重试与恢复，再验证旧进程正常退出、新版沿用原绑定和权限上线，服务端、工作台与安装目录版本一致。不访问公网发布源、不改动已安装的应用或 `release/`。如需保留更新前后的面板截图，可将 `VIBE_DESKTOP_TEST_SCREENSHOTS` 指向一个新建的空目录。
 - `--touch` 用触屏浏览器运行工作台联测，检查终端辅助键。在 macOS 和 Linux 上还检查标签操作、分屏、横竖屏切换、文件引用和输入框可见性。测试用 `visualViewport` 模拟键盘引起的高度和位置变化，iOS 系统键盘与输入法仍需真机验收。
 - `--settings` 在隔离站点检查桌面和手机的设置分类、多标签页和跨设备同步、通知草稿、导入导出、缓存清理、站点策略和普通账号管理。改名测试覆盖重名提示、已有授权保留和管理员跨设备核对。模拟旧版响应时，检查本机偏好重载和通知选项是否与服务端能力一致。
-- `tool-settings.cjs` 使用内存中的主机接口和剪贴板，检查终端、编辑器、Git 与快捷键设置、切换主机时的智能体预选，以及 Pi 权限提示、模型和思考强度选择。测试还会延迟 Git 读取，验证再次手动刷新或返回面板后能看到最新变更，编辑草稿仍然保留。
+- `tool-settings.cjs` 使用内存中的主机接口和剪贴板，检查终端、编辑器、Git 与快捷键设置、智能体预选和 Pi 权限提示。新建会话测试覆盖上次配置恢复、账号和项目隔离、取消和失败保护，以及智能体或模式不可用时的回退。测试还会延迟 Git 读取，验证再次手动刷新或返回面板后能看到最新变更，编辑草稿仍然保留。
 - 设置 `VIBE_DESKTOP_CHROMIUM` 可指定 Chromium 可执行文件，`--sandbox` 可启用 Chromium 沙箱。设置 `VIBE_DESKTOP_WEBKIT` 为 Playwright WebKit 启动文件的绝对路径可优先使用 WebKit。
 - 用 `VIBE_DESKTOP_APP` 指向解压后的程序，或用优先级更高的 `VIBE_CLIENT_BIN` 指定接入端。macOS 的程序路径是 `Vibe Remote.app/Contents/MacOS/Vibe Remote`。代理测试使用本机回环代理和临时证书，验证 HTTPS 配对、WSS 重连和证书校验。
 - 原生窗口、目录选择器、系统代理和托盘需在对应图形桌面另行验收。用临时数据目录启动应用，检查关闭窗口后能从托盘或再次启动唤回，并确认「软件更新」的开关在退出重启后保留。

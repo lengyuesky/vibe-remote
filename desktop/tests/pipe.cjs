@@ -47,7 +47,14 @@ function start(dir, env, request) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
   }
-  return { next, stop }
+  function requestUpdate() {
+    // 保持 stdin 打开，确认是更新请求而非 EOF 触发了退出。
+    child.stdin.write(JSON.stringify({ action: 'update' }) + '\n')
+  }
+  function replyUpdate(id, result) {
+    child.stdin.write(JSON.stringify({ action: 'updatereply', id, result }) + '\n')
+  }
+  return { next, stop, requestUpdate, replyUpdate }
 }
 
 async function onceOnly(dir, env, request, expected = 'status') {

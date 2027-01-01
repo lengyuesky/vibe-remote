@@ -159,9 +159,15 @@ export function useCatalog() {
   })
 }
 
-interface Snapshot {
-  session: Session
+interface Trace {
   messages: Message[]
+  turns?: number
+}
+function startsTurn(message?: Message) {
+  return message?.role === 'user' && !message.supplement
+}
+interface Snapshot extends Trace {
+  session: Session
   terminal: string
   seq: number
 }
@@ -177,25 +183,32 @@ interface Delta {
 export function useTrace(hostId: string, id: string) {
   const key = 'trace/' + hostId + '/' + id
   const messages = ref<Message[]>([])
+  const turns = ref(0)
+  function restore(trace: Trace) {
+    messages.value = trace.messages
+    turns.value = trace.turns ?? trace.messages.filter(startsTurn).length
+  }
   const terminal = ref('')
   const terminalOffset = ref(0)
   const reset = ref(0)
   const lastSync = ref(0)
   const loading = ref(false)
   const error = ref('')
-  let seq = -1
+  const sequence = ref(-1)
   let disposed = false
   let pending: Delta[] = []
   let retryTimer: number | undefined
   let repeat = false
   function persist() {
-    storeLater(key, () => session(hostId, id) ? { messages: messages.value.slice(-160), lastSync: lastSync.value } : null)
+    storeLater(key, () => session(hostId, id) ? { messages: messages.value.slice(-160), turns: turns.value, lastSync: lastSync.value } : null)
   }
   function apply(e: Delta) {
-    if (e.seq <= seq) return
-    if (e.seq > seq + 1) { buffer(e); scheduleSync(); return }
+    if (e.seq <= sequence.value) return
+    if (e.seq > sequence.value + 1) { buffer(e); scheduleSync(); return }
     if (e.type === 'message') {
       const idx = messages.value.findIndex(m => m.id === e.message.id)
+      // 同一条用户消息可能随后补齐原生轮次 ID，只计一次。
+      turns.value += Number(startsTurn(e.message)) - Number(startsTurn(messages.value[idx]))
       if (idx < 0) messages.value.push(e.message)
       else messages.value[idx] = e.message
       persist()
@@ -206,7 +219,7 @@ export function useTrace(hostId: string, id: string) {
       terminal.value = text.slice(clipped)
     }
     lastSync.value = Date.now()
-    seq = e.seq
+    sequence.value = e.seq
   }
   function buffer(e: Delta) {
     if (pending.length < 2000) pending.push(e)
@@ -219,17 +232,19 @@ export function useTrace(hostId: string, id: string) {
   async function sync() {
     if (disposed || !online(hostId)) return
     if (loading.value) { repeat = true; return }
+    clearTimeout(retryTimer)
+    retryTimer = undefined
     loading.value = true
     repeat = false
     error.value = ''
     try {
       const snapshot = await rpc<Snapshot>(hostId, 'session.get', { id })
       if (disposed) return
-      messages.value = snapshot.messages
+      restore(snapshot)
       terminal.value = snapshot.terminal || ''
       terminalOffset.value = 0
       reset.value++
-      seq = snapshot.seq
+      sequence.value = snapshot.seq
       lastSync.value = Date.now()
       upsert(hostId, snapshot.session)
       const buffered = pending.sort((a, b) => a.seq - b.seq)
@@ -244,21 +259,21 @@ export function useTrace(hostId: string, id: string) {
   }
   const unsubscribe = onEvent((machine, e) => {
     if (machine !== hostId || e.id !== id || !['message', 'terminal'].includes(e.type)) return
-    if (loading.value || seq < 0) {
+    if (loading.value || sequence.value < 0) {
       buffer(e)
       return
     }
     apply(e)
   })
   onMounted(async () => {
-    const local = await cached<{ messages: Message[]; lastSync: number }>(key).catch(() => null)
+    const local = await cached<Trace & { lastSync: number }>(key).catch(() => null)
     if (local && !lastSync.value) {
-      messages.value = local.messages
+      restore(local)
       lastSync.value = local.lastSync
     }
     sync()
   })
   watch(() => online(hostId), ready => { if (ready) sync() })
   onUnmounted(() => { disposed = true; unsubscribe(); clearTimeout(retryTimer) })
-  return { messages, terminal, terminalOffset, reset, lastSync, loading, error, sync }
+  return { messages, turns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence }
 }

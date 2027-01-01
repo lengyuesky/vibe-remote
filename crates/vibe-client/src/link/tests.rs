@@ -121,7 +121,7 @@ async fn signed_admin_access_establishes_a_tunnel_until_revoked() -> Result<()> 
             signature: sign(&key, &payload),
         })
     };
-    let rt = Runtime::new(dir, &cfg, None)?;
+    let rt = Runtime::new(dir, &cfg, crate::runtime::Updates::Unmanaged)?;
     let (wire, _frames) = mpsc::channel(16);
     let (responses, _replies) = mpsc::channel(16);
     let mut router = Router {

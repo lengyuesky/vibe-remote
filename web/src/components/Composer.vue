@@ -5,7 +5,7 @@ import { cache, cached, rpc } from '../bridge'
 import { mention } from '../bench'
 import { online, updateSession } from '../catalog'
 import { basename, controls, keyboardOpen, mobile, prefs, report, touch } from '../ui'
-import type { Session } from '../groups'
+import type { Message, Session } from '../groups'
 import type { Search } from '../workspace/types'
 import { uploadAttachment } from '../workspace/files'
 
@@ -23,6 +23,7 @@ const attachments = ref<string[]>([])
 const selecting = ref(false)
 const sending = ref(false)
 const uploading = ref(false)
+const draftLoaded = ref(false)
 const mode = ref<'steer' | 'queue' | 'interrupt'>('steer')
 const modes = { steer: '尽快补充', queue: '排到下一轮', interrupt: '停止并发送' }
 const suggestions = ref<Suggestion[]>([])
@@ -58,6 +59,7 @@ function resize() {
 }
 onMounted(async () => {
   const saved = await cached<Draft>(cacheKey).catch(() => null)
+  draftLoaded.value = true
   if (disposed || edited || !saved) return
   text.value = saved.text
   attachments.value = saved.attachments || []
@@ -189,6 +191,23 @@ function key(event: KeyboardEvent) {
     if (!event.repeat) send()
   }
 }
+const canRestore = computed(() => draftLoaded.value && !sending.value && !uploading.value)
+const hasDraft = computed(() => !!text.value || !!attachments.value.length)
+function restore(message: Message) {
+  if (disposed || !canRestore.value) return
+  dismiss()
+  // 只恢复接入端明确记录的附件，不把正文中的 @路径 当成文件授权。
+  const paths = message.attachments || []
+  const suffix = paths.map(path => '\n@' + path).join('')
+  text.value = suffix && message.text.endsWith(suffix) ? message.text.slice(0, -suffix.length) : message.text
+  attachments.value = paths.slice()
+  nextTick(() => {
+    if (!props.active || !props.enabled) return
+    field.value?.focus({ preventScroll: true })
+    field.value?.setSelectionRange(text.value.length, text.value.length)
+  })
+}
+defineExpose({ canRestore, hasDraft, restore })
 function editQueued(id: string, prior: string) {
   const next = prompt('编辑排队消息', prior)?.trim()
   if (next && next !== prior) updateSession(props.hostId, props.session, 'queue', { queueId: id, text: next }).catch(report)

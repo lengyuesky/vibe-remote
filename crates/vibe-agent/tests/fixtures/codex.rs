@@ -109,6 +109,68 @@ exec env -i PATH="$PATH" HOME="$root" CODEX_HOME="$root" TERM=xterm-256color cod
 }
 
 #[tokio::test]
+#[ignore = "使用本机 Codex CLI 和隔离的环回服务验证消息级回退"]
+async fn real_codex_rollback() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let host = isolated_host(home.path()).await?;
+    let listener = model(home.path(), &host.cwd).await?;
+    host.trust().await?;
+    let m = &host.manager;
+    let session = m
+        .handle(
+            "pc",
+            "session.create",
+            json!({"agent":"codex","mode":"chat","cwd":host.cwd}),
+        )
+        .await?;
+    let id = &session["id"];
+    let mut snapshot = Value::Null;
+    for prompt in ["VR-KEEP", "VR-EDIT", "VR-DROP"] {
+        m.handle(
+            "pc",
+            "session.send",
+            json!({"id":id,"epoch":1,"text":prompt}),
+        )
+        .await?;
+        timeout(Duration::from_secs(20), request(&listener, prompt)).await??;
+        snapshot = host.wait(id, &["idle", "error"]).await?;
+        assert_eq!(snapshot["session"]["status"], "idle");
+    }
+    let message = snapshot["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"] == "VR-EDIT")
+        .unwrap();
+    assert!(message["turnId"].is_string());
+    let mut params = json!({"id":id,"epoch":1,"messageId":message["id"],"seq":0});
+    assert!(
+        m.handle("pc", "session.rollback", params.clone())
+            .await
+            .is_err()
+    );
+    params["seq"] = snapshot["seq"].clone();
+    m.handle("pc", "session.rollback", params).await?;
+    let done = host.wait(id, &["idle", "error"]).await?;
+    assert_eq!(done["session"]["status"], "idle");
+    assert_eq!(done["session"]["nativeId"], snapshot["session"]["nativeId"]);
+    let visible = done["messages"].to_string();
+    assert!(
+        visible.contains("VR-KEEP") && !visible.contains("VR-EDIT") && !visible.contains("VR-DROP")
+    );
+    m.handle(
+        "pc",
+        "session.send",
+        json!({"id":id,"epoch":1,"text":"VR-REVISED"}),
+    )
+    .await?;
+    let (_, body) = timeout(Duration::from_secs(20), request(&listener, "VR-REVISED")).await??;
+    let input = body["input"].to_string();
+    assert!(input.contains("VR-KEEP") && !input.contains("VR-EDIT") && !input.contains("VR-DROP"));
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "使用本机 Codex CLI 和隔离的环回模型服务验证会话复制"]
 async fn real_codex_copy() -> Result<()> {
     let home = tempfile::tempdir()?;

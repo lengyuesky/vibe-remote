@@ -47,6 +47,9 @@ export interface Message {
   text: string
   createdAt: number
   title?: string
+  turnId?: string
+  supplement?: boolean
+  attachments?: string[]
 }
 export interface History {
   nativeId: string

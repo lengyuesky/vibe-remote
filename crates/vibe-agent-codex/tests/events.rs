@@ -55,6 +55,21 @@ fn patch_is_correlated_and_late_details_replace_the_same_approval() -> Result<()
 }
 
 #[test]
+fn failed_tool_is_identifiable_without_reading_its_output() -> Result<()> {
+    let mut codex = adapter();
+    let mut out = Output::default();
+    let item = json!({"id":"one","type":"mcpToolCall","server":"local","tool":"test","error":{"message":"not found"}});
+    codex.frame(
+        json!({"method":"item/completed","params":{"item":item}}),
+        &mut out,
+    )?;
+    assert!(
+        matches!(&out.events[..], [Event::Message(m)] if m.title.as_deref() == Some("工具失败 · local · test") && m.text.contains("not found"))
+    );
+    Ok(())
+}
+
+#[test]
 fn command_context_and_background_child_lifetime() -> Result<()> {
     let mut codex = adapter();
     let mut out = Output::default();
@@ -114,6 +129,40 @@ fn each_turn_uses_current_options_on_the_same_thread() -> Result<()> {
 }
 
 #[test]
+fn rollback_checks_the_native_boundary_before_reverting() -> Result<()> {
+    use vibe_agent_api::Revert;
+    let mut codex = adapter();
+    for (target, accepted) in [("newer", false), ("first", true)] {
+        let mut out = Output::default();
+        codex.input(
+            Action::Revert(Revert {
+                turns: 2,
+                turn_id: Some("first".into()),
+            }),
+            &mut out,
+        )?;
+        assert_eq!(out.frames[0]["params"]["limit"], 2);
+        codex.frame(
+            json!({"id":"listRevert", "result":{"data":[{"id":"last"},{"id":target}]}}),
+            &mut out,
+        )?;
+        if !accepted {
+            assert_eq!(out.frames.len(), 1);
+            assert!(matches!(&out.events[..], [Event::Failed(_)]));
+            continue;
+        }
+        assert_eq!(out.frames[1]["method"], "thread/revert");
+        assert_eq!(out.frames[1]["params"]["beforeTurnId"], "first");
+        assert!(out.events.is_empty());
+        codex.frame(json!({"id":"revert","result":{}}), &mut out)?;
+        assert!(
+            matches!(&out.events[..], [Event::Reverted(r), Event::Finished] if r.turns == 2 && r.turn_id.as_deref() == Some("first"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn quick_stop_only_targets_the_starting_turn() -> Result<()> {
     let mut codex = adapter();
     let mut out = Output::default();
@@ -138,5 +187,17 @@ fn quick_stop_only_targets_the_starting_turn() -> Result<()> {
     assert_eq!(out.frames.len(), 2);
     assert_eq!(out.frames[1]["method"], "turn/interrupt");
     assert_eq!(out.frames[1]["params"]["turnId"], "t1");
+    let starts = out
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TurnStarted {
+                message_id,
+                turn_id,
+            } => Some((message_id.as_str(), turn_id.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts, [("q", "t1")]);
     Ok(())
 }

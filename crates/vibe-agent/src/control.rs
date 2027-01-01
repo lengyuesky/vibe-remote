@@ -4,7 +4,9 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
-use vibe_agent_api::{Action, Answer, Input, Message, ModelCatalog, Options, clipped, id, str_at};
+use vibe_agent_api::{
+    Action, Answer, Input, Message, ModelCatalog, Options, Revert, clipped, id, str_at,
+};
 
 impl Session {
     pub fn terminal(&mut self, method: &str, params: &Value) -> Result<()> {
@@ -140,11 +142,24 @@ impl Session {
                 let action = if method == "session.compact" {
                     Action::Compact
                 } else {
-                    let count = p["turns"]
-                        .as_u64()
-                        .filter(|n| (1..=100).contains(n))
-                        .context("回退轮数应为 1 至 100")?;
-                    Action::Revert(count as usize)
+                    ensure!(
+                        self.mode == "chat" && self.approvals.is_empty() && self.queue.is_empty(),
+                        "请先结束任务并清空消息队列"
+                    );
+                    let request = if p.get("messageId").is_some() {
+                        ensure!(
+                            p["seq"].as_u64() == Some(self.seq),
+                            "对话已变化，请重新选择消息"
+                        );
+                        self.revert_from(ctx, required(p, "messageId")?)?
+                    } else {
+                        Revert {
+                            turns: p["turns"].as_u64().unwrap_or_default().try_into()?,
+                            turn_id: None,
+                        }
+                    };
+                    ensure!((1..=100).contains(&request.turns), "回退轮数应为 1 至 100");
+                    Action::Revert(request)
                 };
                 if self.process.is_none() {
                     self.start_chat(ctx, Some(action), None)?;
@@ -338,7 +353,7 @@ impl Session {
         if self.title == "新会话" && !input.text.is_empty() {
             self.title = clipped(input.text.lines().next().unwrap_or_default(), 120);
         }
-        self.user_message(ctx, &input)?;
+        self.user_message(ctx, &input, false)?;
         self.status = "running".into();
         self.unread = false;
         Ok(())

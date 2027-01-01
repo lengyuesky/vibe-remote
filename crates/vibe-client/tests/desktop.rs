@@ -200,7 +200,7 @@ async fn pairing_errors_are_actionable_and_preserve_the_existing_binding() -> Re
 }
 
 #[tokio::test]
-async fn signed_sync_upgrades_binding_and_stop_or_eof_releases_lock() -> Result<()> {
+async fn signed_sync_preserves_binding_and_releases_lock_on_update_stop_or_eof() -> Result<()> {
     let data = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
     let dir = data.path();
@@ -217,7 +217,7 @@ async fn signed_sync_upgrades_binding_and_stop_or_eof_releases_lock() -> Result<
     let mut expected = cfg()?;
     expected.as_object_mut().unwrap().remove("owner");
     expected["authority"] = json!(authority);
-    for explicit in [true, false] {
+    for action in ["update", "stop", "eof"] {
         timeout(LIMIT, async {
             let mut child = spawn(dir, json!({"action":"run"})).await?;
             let mut input = child.stdin.take().unwrap();
@@ -248,14 +248,16 @@ async fn signed_sync_upgrades_binding_and_stop_or_eof_releases_lock() -> Result<
             socket.send(Message::Text(sync.to_string().into())).await?;
             assert_eq!(next().await?["event"], "online");
             assert!(cfg()? == expected);
-            if explicit {
+            if action == "stop" {
                 socket.close(None).await?;
                 let retry = next().await?;
                 assert_eq!(retry["event"], "retry");
                 assert_eq!(retry["delay"], 1);
-                input.write_all(b"{\"action\":\"stop\"}\n").await?;
-            } else {
+            }
+            if action == "eof" {
                 drop(input);
+            } else {
+                input.write_all(format!("{}\n", json!({"action":action})).as_bytes()).await?;
             }
             assert!(child.wait().await?.success());
             assert!(lock_dir(dir).is_ok());

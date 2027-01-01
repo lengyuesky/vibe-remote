@@ -15,12 +15,13 @@ const fixture = `
   import TerminalView from './components/TerminalView.vue'
   import WorkspaceEditor from './workspace/WorkspaceEditor.vue'
   import GitPanel from './workspace/GitPanel.vue'
-  import { openDocument, view } from './bench'
+  import { openDocument, quickCreate, view } from './bench'
   import { machines } from './catalog'
+  import { state } from './bridge'
   import { prefs, resetPreferences, importPreferences } from './preferences'
   const section = ref('terminal')
   const showGit = ref(true)
-  Object.assign(window, { prefs, resetPreferences, importPreferences, section, showGit, calls: [], copied: [] })
+  Object.assign(window, { prefs, resetPreferences, importPreferences, section, showGit, state, view, machines, quickCreate, calls: [], copied: [] })
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => window.copied.push(text) } })
   const codex = { id: 'codex', name: 'Codex', available: true, capabilities: ['chat'] }
   const claude = { id: 'claude', name: 'Claude Code', available: true, capabilities: ['chat'] }
@@ -43,10 +44,13 @@ const fixture = `
   ] }).mount('#app')
 `
 const bridge = `
-  export const state = { peer: 'browser', connected: true, hosts: [
+  export const state = { peer: 'browser', accountId: 'first', connected: true, hosts: [
     { id: 'local', name: 'Local', ready: true }, { id: 'other', name: 'Other', ready: true },
   ] }
-  export function cache() {} export function cached() {} export function onEvent() {} export function updatePreferences() {}
+  const saved = new Map()
+  export async function cache(key, data) { saved.set(key, JSON.stringify(data)) }
+  export async function cached(key) { return JSON.parse(saved.get(key) || 'null') }
+  export function onEvent() {} export function updatePreferences() {}
   export async function rpc(host, method, args) {
     window.calls.push([method, args])
     if (method === 'agent.models') {
@@ -57,7 +61,10 @@ const bridge = `
           { model: 'local/fast', efforts: [] }, { model: 'other/large', efforts: null }],
       }
     }
-    if (method === 'session.create') return { ...args, id: 'created', status: 'idle', approvals: [] }
+    if (method === 'session.create') {
+      if (window.failCreate) throw new Error('模拟创建失败')
+      return { ...args, id: 'created-' + window.calls.length, status: 'idle', approvals: [] }
+    }
     if (method === 'fs.read') return { version: '1', size: 3, data: btoa('abc') }
     if (method === 'git.status') {
       const branch = window.branch || 'main'
@@ -331,9 +338,134 @@ async function run() {
     assert.equal(created.agent, 'pi')
     assert.equal(created.mode, 'chat')
     assert.deepEqual(created.options, { model: 'other/large', effort: 'off' })
+
+    const ready = () => form.locator('fieldset:enabled').waitFor()
+    const reopenSession = async () => {
+      await section('general')
+      await section('session')
+      await ready()
+    }
+    const selectAgent = name => form.getByRole('button', { name, exact: true }).click()
+    const submit = page.locator('[form=create-session]')
+    await page.evaluate(() => { prefs.defaultAgent = 'auto' })
+    await reopenSession()
+    assert.equal(await currentAgent.innerText(), 'Pi')
+    assert.equal(await summary.innerText(), '模型与权限 · other/large · off')
+    await summary.click()
+    assert.equal(await model.inputValue(), 'other/large')
+    assert.equal(await effort.inputValue(), 'off')
+    // 改动后取消、创建失败都不能更新记录，指定首选程序也不能继承别人的参数。
+    await model.selectOption('local/fast')
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await reopenSession()
+    assert.equal(await summary.innerText(), '模型与权限 · other/large · off')
+    await page.evaluate(() => { prefs.defaultAgent = 'codex'; window.failCreate = true })
+    await reopenSession()
+    assert.equal(await currentAgent.innerText(), 'Codex')
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await submit.click()
+    await form.getByText('模拟创建失败').waitFor()
+    await page.evaluate(() => { prefs.defaultAgent = 'auto'; window.failCreate = false })
+    await reopenSession()
+    assert.equal(await currentAgent.innerText(), 'Pi')
+    assert.equal(await summary.innerText(), '模型与权限 · other/large · off')
+
+    await selectAgent('Codex')
+    await summary.click()
+    await model.selectOption('-')
+    await form.getByLabel('模型名称').fill('manual-model')
+    await effort.selectOption('high')
+    await permission.selectOption('on-request')
+    await sandbox.selectOption('read-only')
+    await form.getByLabel('会话名称').fill('仅此一次')
+    await submit.click()
+    await reopenSession()
+    assert.equal(await form.getByLabel('会话名称').inputValue(), '')
+    assert.equal(await summary.innerText(), '模型与权限 · manual-model · high · on-request · read-only')
+    await summary.click()
+    assert.equal(await model.inputValue(), 'manual-model')
+    assert.equal(await effort.inputValue(), 'high')
+    assert.equal(await permission.inputValue(), 'on-request')
+    assert.equal(await sandbox.inputValue(), 'read-only')
+    // 当前工作台即使选中了另一台主机，快捷新建也以点击的会话为准。
+    await page.evaluate(async () => {
+      view.hostId = 'local'
+      view.cwd = '/test'
+      prefs.defaultAgent = 'pi'
+      await quickCreate('other', '/other')
+      prefs.defaultAgent = 'auto'
+    })
+    const lastCreation = () => page.evaluate(() => calls.filter(c => c[0] === 'session.create').at(-1)[1])
+    const fast = await lastCreation()
+    assert.equal(fast.cwd, '/other')
+    assert.equal(fast.agent, 'codex')
+    assert.equal(fast.title, undefined)
+    assert.deepEqual(fast.options, { model: 'manual-model', effort: 'high', permission: 'on-request', sandbox: 'read-only' })
+    await selectAgent('Pi')
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await selectAgent('Codex')
+    assert.equal(await sandbox.inputValue(), 'read-only')
+
+    // 不同目录、主机和账号互不继承；重新要求信任的项目必须手动勾选。
+    await page.evaluate(() => {
+      machines.other.projects.push({ name: 'Second', path: '/second', trusted: false })
+      machines.local.projects = [{ name: 'Same path', path: '/other', trusted: true }]
+    })
+    const directory = form.getByLabel(/^项目目录/)
+    await directory.selectOption('/second')
+    await ready()
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await form.getByRole('checkbox').check()
+    await directory.selectOption('/other')
+    await ready()
+    assert.equal(await sandbox.inputValue(), 'read-only')
+    await directory.selectOption('/second')
+    await ready()
+    assert(!await form.getByRole('checkbox').isChecked())
+    await host.selectOption('local')
+    await ready()
+    assert.equal(await directory.inputValue(), '/other')
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await page.evaluate(() => { state.accountId = 'second' })
+    await reopenSession()
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await page.evaluate(() => { state.accountId = 'first' })
+    await reopenSession()
+    assert.match(await summary.innerText(), /read-only/)
+
+    await selectAgent('Pi')
+    await form.getByRole('button', { name: '原生终端' }).click()
+    await submit.click()
+    await reopenSession()
+    assert.equal(await currentAgent.innerText(), 'Pi')
+    assert.equal(await form.locator('.switches .active').innerText(), '原生终端')
+    assert.equal(await summary.count(), 0)
+    await page.evaluate(() => quickCreate('other', '/other'))
+    assert.equal((await lastCreation()).mode, 'terminal')
+    const createdCount = await count('session.create')
+    await page.evaluate(async () => {
+      state.accountId = 'second'
+      await quickCreate('other', '/other')
+      state.accountId = 'first'
+      await quickCreate('local', '/other')
+      machines.other.projects[0].trusted = false
+      await quickCreate('other', '/other')
+      machines.other.projects[0].trusted = true
+      machines.other.agents.find(a => a.id === 'pi').capabilities = ['chat']
+      await quickCreate('other', '/other')
+    })
+    assert.equal(await count('session.create'), createdCount)
+    assert.equal(await count('project.trust'), 0)
+    assert.equal(await page.evaluate(() => view.dialog), 'create')
+    await reopenSession()
+    assert.equal(await form.locator('.switches .active').innerText(), '聊天')
+    await page.evaluate(() => { machines.other.agents.find(a => a.id === 'pi').available = false })
+    await reopenSession()
+    assert.equal(await currentAgent.innerText(), 'Codex')
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
     assert.equal(await count('agent.configure'), 0)
     assert.deepEqual(errors, [])
-    console.log('已验证终端、编辑器、Git 和快捷键偏好与分类恢复，跨主机智能体预选及 Pi 权限提示、模型和强度切换')
+    console.log('已验证工具偏好、快捷键、智能体预选、会话配置恢复、取消与失败保护、账号及主机和项目隔离、终端模式与不可用回退')
   } finally { await browser.close() }
 }
 

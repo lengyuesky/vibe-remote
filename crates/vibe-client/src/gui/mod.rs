@@ -20,8 +20,8 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     platform::run_return::EventLoopExtRunReturn,
 };
-use tokio::sync::oneshot;
-use vibe_protocol::{lock_dir, private_dir, save_private};
+use tokio::sync::mpsc;
+use vibe_protocol::{private_dir, save_private};
 
 type Proxy = EventLoopProxy<Event>;
 #[derive(Deserialize)]
@@ -39,13 +39,21 @@ enum Event {
     Finished(Result<()>),
     Check,
     Checked(Result<Option<updates::Release>>, bool),
-    Installed(Result<()>),
+    Prepared(Result<updates::Prepared>),
+    Installed(Result<()>, bool),
 }
 
 struct Child {
     action: &'static str,
     reply: u64,
-    stop: Option<oneshot::Sender<()>>,
+    control: mpsc::UnboundedSender<host::Control>,
+    remote_check: Option<u64>,
+}
+
+impl Child {
+    fn reply_update(&self, id: u64, result: Value) {
+        let _ = self.control.send(host::Control::UpdateReply(id, result));
+    }
 }
 
 struct App {
@@ -55,6 +63,8 @@ struct App {
     view: View,
     state: State,
     child: Option<Child>,
+    prepared: Option<updates::Prepared>,
+    reconnect: bool,
     quitting: bool,
 }
 
@@ -84,16 +94,20 @@ impl App {
             s.phase = Phase::Loading;
         }
         request["action"] = json!(action);
-        let stop = host::launch(self.dir.clone(), request, url, self.proxy.clone());
+        if url.is_some() {
+            request["managed"] = json!(true);
+        }
+        let control = host::launch(self.dir.clone(), request, url, self.proxy.clone());
         self.child = Some(Child {
             action,
             reply,
-            stop: Some(stop),
+            control,
+            remote_check: None,
         });
     }
 
     fn stop(&mut self, quit: bool) -> bool {
-        if self.state.update.installing {
+        if self.state.update_locks_stop() {
             self.view.show();
             return false;
         }
@@ -107,12 +121,17 @@ impl App {
             }
         }
         self.quitting |= quit;
-        if let Some(child) = &mut self.child
-            && let Some(stop) = child.stop.take()
+        if self.prepared.take().is_some() {
+            // 等待任务结束时用户明确选择了断开或退出，不再重连。
+            self.state.update.installing = false;
+            self.state.update.ready = false;
+        }
+        if let Some(child) = &self.child
+            && self.state.phase != Phase::Stopping
         {
             self.state.phase = Phase::Stopping;
             self.state.working = true;
-            let _ = stop.send(());
+            let _ = child.control.send(host::Control::Stop);
         }
         true
     }
@@ -132,8 +151,33 @@ impl App {
         true
     }
 
+    // 工作台只能请求检查或确认当前版本，不接受远端指定的下载源和自动更新设置。
+    fn remote_update(&mut self, id: u64, data: &Value) -> Option<Value> {
+        if self.quitting || !matches!(self.state.phase, Phase::Online | Phase::Retrying) {
+            return Some(json!({"error":"客户端连接状态已变化，请重新检查"}));
+        }
+        if !updates::packaged() {
+            return Some(json!({"error":"请使用解压后的正式桌面应用进行更新"}));
+        }
+        match data["op"].as_str() {
+            Some("check") if self.check(false) => {
+                self.child.as_mut()?.remote_check = Some(id);
+                None
+            }
+            Some("install") if !self.state.update.matches_version(&data["version"]) => {
+                Some(json!({"error":"目标版本已变化，请重新检查客户端更新"}))
+            }
+            Some("install") if self.install() => {
+                self.state.log("管理员已从工作台发起客户端更新", "info");
+                Some(json!({"current":vibe_protocol::VERSION, "available":false,
+                    "note":"客户端已接受更新请求，校验通过后将自动重启并重连"}))
+            }
+            _ => Some(json!({"error":"客户端正在更新、编辑设置或运行任务，请稍后重试"})),
+        }
+    }
+
     fn install(&mut self) -> bool {
-        if self.quitting || self.child.is_some() || !self.state.can_install() {
+        if self.quitting || !self.state.can_install() {
             return false;
         }
         let update = &mut self.state.update;
@@ -141,20 +185,28 @@ impl App {
             return false;
         };
         update.pending = false;
-        // 状态快照后命令行版仍可能启动，必须再次争用同一个目录锁。
-        let Ok(guard) = lock_dir(&self.dir) else {
-            update.error = "无法锁定接入端目录，请停止其他接入端后重试".into();
-            return false;
-        };
         update.error.clear();
         update.installing = true;
         let proxy = self.proxy.clone();
         tokio::spawn(async move {
-            let result = updates::install(release).await;
-            drop(guard);
-            let _ = proxy.send_event(Event::Installed(result));
+            let _ = proxy.send_event(Event::Prepared(updates::prepare(release).await));
         });
         true
+    }
+
+    fn replace(&self, package: updates::Prepared, reconnect: bool) {
+        let dir = self.dir.clone();
+        let proxy = self.proxy.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = package.install(&dir, reconnect);
+            let _ = proxy.send_event(Event::Installed(result, reconnect));
+        });
+    }
+
+    fn resume(&mut self) {
+        if !self.quitting && self.child.is_none() && self.state.phase == Phase::Idle {
+            self.launch("run", json!({}), 0);
+        }
     }
 
     fn invoke(&mut self, id: u64, method: &str, payload: Value) -> Result<Option<Value>> {
@@ -274,6 +326,14 @@ impl App {
                 let _ = self.invoke(0, method, Value::Null);
             }
             Event::Show => self.view.show(),
+            Event::Output(data) if data["event"] == "update" => {
+                if let Some(id) = data["id"].as_u64() {
+                    let result = self.remote_update(id, &data);
+                    if let (Some(child), Some(reply)) = (&self.child, result) {
+                        child.reply_update(id, reply);
+                    }
+                }
+            }
             Event::Output(data) => {
                 if let Some(child) = &self.child {
                     self.state.output(data, child.action);
@@ -281,22 +341,59 @@ impl App {
             }
             Event::Finished(result) => {
                 if let Some(child) = self.child.take() {
+                    let stopped = result.is_ok() && self.prepared.is_some();
+                    if stopped {
+                        self.state.phase = Phase::Stopping;
+                    }
                     self.state.finish(child.action, result);
                     self.view
                         .reply(child.reply, Ok(json!(self.state.error.is_empty())));
+                    if let Some(package) = self.prepared.take() {
+                        if stopped {
+                            self.replace(package, true);
+                        } else {
+                            self.state.update.failed("接入端未正常退出，已取消更新");
+                            self.resume();
+                        }
+                    } else if child.action == "status" && std::mem::take(&mut self.reconnect) {
+                        self.resume();
+                    }
                 }
             }
             Event::Check => {
                 self.check(true);
             }
             Event::Checked(result, automatic) => {
+                if let Some(child) = &mut self.child
+                    && let Some(id) = child.remote_check.take()
+                {
+                    child.reply_update(id, updates::report(&result));
+                }
                 self.state.update.checked(result, automatic);
             }
-            Event::Installed(result) => match result {
+            Event::Prepared(result) => match result {
+                Err(err) => self.state.update.failed(err),
+                Ok(package) => {
+                    self.state.update.ready = true;
+                    if let Some(child) = &self.child {
+                        // 等 Finished 确认接入端退出并释放 run.lock，再替换应用。
+                        if child.control.send(host::Control::Update).is_ok() {
+                            self.prepared = Some(package);
+                        } else {
+                            self.state.update.failed("无法通知接入端，已取消更新");
+                        }
+                    } else {
+                        self.replace(package, false);
+                    }
+                }
+            },
+            Event::Installed(result, reconnect) => match result {
                 Ok(()) => self.quitting = true,
                 Err(err) => {
-                    self.state.update.installing = false;
-                    self.state.update.error = err.to_string();
+                    self.state.update.failed(err);
+                    if reconnect {
+                        self.resume();
+                    }
                 }
             },
         }
@@ -314,7 +411,7 @@ fn instance(dir: &Path) -> Result<Option<fs::File>> {
         .create(true)
         .truncate(false)
         .open(dir.join("window.lock"))?;
-    let restarting = env::var_os("VIBE_DESKTOP_RESTART").is_some();
+    let restarting = env::var_os(updates::RESTART).is_some();
     for _ in 0..100 {
         match lock.try_lock() {
             Ok(()) => return Ok(Some(lock)),
@@ -349,6 +446,8 @@ pub fn start() -> Result<ExitCode> {
         state: State::new(auto),
         view: View::new(&events, &desktop)?,
         child: None,
+        prepared: None,
+        reconnect: env::var(updates::RESTART).as_deref() == Ok(updates::RECONNECT),
         quitting: false,
     };
     tokio::spawn(async move {

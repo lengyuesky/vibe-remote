@@ -29,7 +29,7 @@ const pages = [
   ['notifications', '通知', Bell, '推送 提醒 声音 静音 免打扰 等待审批 等待回答 任务完成 任务失败 主机离线'],
   ['shortcuts', '快捷键', Keyboard, Object.values(bindings).join(' ')],
   ['account', '账号与安全', ShieldCheck, '修改用户名 改名 修改密码 双重验证 验证器 登录设备 退出登录'],
-  ['hosts', '主机管理', Laptop, '连接状态 并发 并行 空闲回收 历史发现 Codex Claude Code Pi 接入端'],
+  ['hosts', '主机管理', Laptop, '连接状态 并发 并行 空闲回收 历史发现 Codex Claude Code Pi 接入端 客户端更新 检查更新 安装并重启'],
   ['system', '系统管理', Server, '站点名称 欢迎语 系统公告 有效期 配对码 授权策略 账号管理 创建 停用 恢复 重置密码 强制退出 部署信息 自动检查更新'],
   ['storage', '存储与数据', Database, '导入 导出 偏好 清理 离线缓存'],
   ['advanced', '高级', Radio, '连接诊断 运行信息 延迟'],

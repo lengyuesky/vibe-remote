@@ -4,40 +4,18 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { once } = require('node:events')
-const { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs')
+const { mkdtempSync, rmSync, existsSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { createHash, generateKeyPairSync, randomBytes, sign } = require('node:crypto')
 const { createServer: httpServer } = require('node:http')
 const { createServer: httpsServer } = require('node:https')
 const { connect } = require('node:net')
-const { execFileSync } = require('node:child_process')
+const certificates = require('./certificates.cjs')
 
 const local = '127.0.0.1'
 const origin = 'https://vibe.test:9443'
 const { start, onceOnly } = require('./pipe.cjs')
-
-function certificates(dir) {
-  const run = (...args) => execFileSync('openssl', args, { cwd: dir, stdio: 'ignore', timeout: 15000 })
-  writeFileSync(join(dir, 'test.cnf'), `[req]
-distinguished_name=dn
-[dn]
-[ca]
-basicConstraints=critical,CA:TRUE
-keyUsage=critical,keyCertSign
-[server]
-basicConstraints=critical,CA:FALSE
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:vibe.test
-`)
-  const req = ['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-config', 'test.cnf']
-  run(...req, '-x509', '-days', '1', '-extensions', 'ca', '-subj', '/CN=Vibe Test CA',
-    '-keyout', 'ca.key', '-out', 'ca.pem')
-  run(...req, '-subj', '/CN=vibe.test', '-keyout', 'server.key', '-out', 'server.csr')
-  run('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-set_serial', '2',
-    '-days', '1', '-extfile', 'test.cnf', '-extensions', 'server', '-out', 'server.pem')
-  return { key: readFileSync(join(dir, 'server.key')), cert: readFileSync(join(dir, 'server.pem')) }
-}
 
 test('桌面端配对、WebSocket 和已有绑定均走同一 HTTPS 代理，且仍校验证书', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vibe-proxy-'))

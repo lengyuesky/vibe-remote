@@ -4,7 +4,7 @@
 
 在接入端使用的系统用户下安装原版 CLI，通过本机登录或已有模型服务确认能正常对话。选择主机和项目，确认实际目录、Agent 与权限，再新建会话。聊天在首次发送时启动会话进程，终端在创建时启动。
 
-接入端继承本机环境，由原版 CLI 加载认证、模型服务、Skills、MCP 和 Hooks。更改、同步或导入[工作台偏好](workbench.md#偏好设置)不会改写 CLI 的登录信息、用户配置或项目配置。模型、思考强度、权限和沙箱默认沿用本机设置。在「模型与权限」中明确选择的选项保存在当前会话中，接入端在进程启动或每轮发送时传给 CLI。
+接入端继承本机环境，由原版 CLI 加载认证、模型服务、Skills、MCP 和 Hooks。更改、同步或导入[工作台偏好](workbench.md#偏好设置)不会改写 CLI 的登录信息、用户配置或项目配置。首次新建聊天时，模型、思考强度、权限和沙箱默认沿用本机设置。再次新建时，工作台会按[上次成功创建的配置](workbench.md#偏好设置)预填。确认后的选项保存在当前会话中，接入端在进程启动或每轮发送时传给 CLI。
 
 **原生操作会产生实际改动。** 聊天、续聊和复制可由 CLI 创建或更新原生历史。「回退对话」会改变原生历史，工作目录中的文件保留。单独确认的 `history.delete` 会删除支持该操作的 Codex 原生记录。「删除网页记录」、关闭历史发现和清理缓存均保留原生历史。Agent 执行的任务、项目 Hooks 和用户在终端输入的命令仍可按各自权限修改文件。
 
@@ -94,7 +94,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
 | session.list | {} | Session[]，含归档 |
-| session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number} |
+| session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number,turns:number}，turns 统计接入端已保存的对话轮数，不限于快照尾部。标记 supplement 的轮内补充不单独计数 |
 | session.create | {agent,cwd,mode,title?,options?,cols?,rows?} | Session，默认取得控制权。普通终端 agent=shell，mode=terminal |
 | session.take | {id} | Session，控制权变更时 epoch 增加 |
 | session.read | {id} | Session |
@@ -108,7 +108,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | session.delete | {id,epoch} | {ok:true}，清理已结束的网页记录，关联的原生历史在本接入端隐藏 |
 | session.compact | {id,epoch} | Session，支持时压缩当前上下文 |
 | session.fork | {id,epoch} | Session，复制已信任目录中的空闲聊天和选项。副本有独立的控制权、消息记录和队列，保留原工作目录 |
-| session.rollback | {id,epoch,turns:number} | Session，支持时回退指定会话轮数 |
+| session.rollback | {id,epoch,turns:number} 或 {id,epoch,messageId,seq} | Session，支持时回退 1 至 100 轮。按消息回退需匹配快照序号以及原生轮次起点，轮内补充不单独计数。返回表示已受理，以异步会话状态和新快照为准 |
 | terminal.input | {id,epoch,data:string} | {ok:true}，原始终端字符串 |
 | terminal.resize | {id,epoch,rows:number,cols:number} | {ok:true} |
 | history.list | {cwd?,agent?,refresh?:boolean} | History[] |

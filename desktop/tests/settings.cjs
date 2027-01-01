@@ -388,6 +388,7 @@ async function account({ web, browser, origin, host, step }) {
   await button(panel, '主机管理').click()
   await panel.getByLabel('最大并行任务数').waitFor()
   assert(await panel.getByLabel('最大并行任务数').isDisabled())
+  assert.equal(await panel.getByRole('button', { name: '检查更新' }).count(), 0)
   assert.equal(await button(panel, '保存设置').count(), 0)
 
   step('普通账号改名时拒绝同名，成功后已有授权不变，管理员同步看到新用户名')

@@ -142,7 +142,7 @@ impl View {
                 "连接主机"
             });
             tray.connection.set_enabled(
-                phase.running()
+                (phase.running() && !state.update_locks_stop())
                     || (phase == Phase::Idle && !state.working && !state.update.installing),
             );
             tray.workbench.set_enabled(!state.config.is_null());

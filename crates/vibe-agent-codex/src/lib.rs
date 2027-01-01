@@ -49,10 +49,10 @@ pub struct Codex {
     turn_id: Option<String>,
     last_completed: Option<String>,
     stop_on_start: bool,
-    starting: bool,
+    starting: Option<String>,
     steer: HashMap<String, Input>,
     reviews: review::Reviews,
-    revert: usize,
+    revert: Option<Revert>,
     compacting: bool,
 }
 
@@ -64,10 +64,10 @@ impl Codex {
             turn_id: None,
             last_completed: None,
             stop_on_start: false,
-            starting: false,
+            starting: None,
             steer: HashMap::new(),
             reviews: review::Reviews::default(),
-            revert: 0,
+            revert: None,
             compacting: false,
         }
     }
@@ -103,7 +103,13 @@ impl Codex {
         if self.last_completed.as_deref() == Some(turn_id) {
             return Ok(());
         }
-        self.starting = false;
+        // turn/start 的响应和 turn/started 通知可能先后到达，只关联一次。
+        if let Some(message_id) = self.starting.take() {
+            out.emit(Event::TurnStarted {
+                message_id,
+                turn_id: turn_id.to_owned(),
+            });
+        }
         self.turn_id = Some(turn_id.to_string());
         if std::mem::take(&mut self.stop_on_start) {
             self.input(Action::Interrupt, out)?;
@@ -131,7 +137,8 @@ impl Codex {
                     &format!("停止请求未确认，请核查当前回合。{reason}"),
                 )),
                 _ => {
-                    self.starting = false;
+                    self.starting = None;
+                    self.revert = None;
                     self.stop_on_start = false;
                     self.compacting = false;
                     out.emit(Event::Failed(reason));
@@ -200,15 +207,35 @@ impl Codex {
             }
             "turn" => self.started(&result["turn"], out)?,
             "listRevert" => {
-                if let Some(turn) = array(&result["data"]).get(self.revert.saturating_sub(1)) {
-                    out.send(json!({"id":"revert", "method":"thread/revert","params":{"threadId":self.thread_id,"beforeTurnId":turn["id"]}}));
-                } else {
+                let Some(mut request) = self.revert.take() else {
+                    return Ok(());
+                };
+                let turns = array(&result["data"]);
+                let Some(target) = turns
+                    .get(request.turns - 1)
+                    .and_then(|t| t["id"].as_str())
+                    .filter(|id| !id.is_empty())
+                else {
                     out.emit(Event::Failed("指定的回退轮数超出原生会话历史".into()));
+                    return Ok(());
+                };
+                if request.turn_id.as_deref().is_some_and(|id| id != target)
+                    || turns.iter().any(|turn| turn["status"] == "inProgress")
+                {
+                    out.emit(Event::Failed(
+                        "原生对话已变化，未执行回退，请核对会话历史".into(),
+                    ));
+                    return Ok(());
                 }
+                out.send(json!({"id":"revert", "method":"thread/revert","params":{"threadId":self.thread_id,"beforeTurnId":target}}));
+                request.turn_id = Some(target.to_owned());
+                self.revert = Some(request);
             }
             "revert" => {
-                out.emit(Event::Reverted(self.revert));
-                out.emit(Event::Finished);
+                if let Some(request) = self.revert.take() {
+                    out.emit(Event::Reverted(request));
+                    out.emit(Event::Finished);
+                }
             }
             _ => {}
         }
@@ -255,7 +282,7 @@ impl Adapter for Codex {
                 return Ok(());
             }
             Action::Send(input, options) => {
-                self.starting = true;
+                self.starting = Some(input.id.clone());
                 params["input"] = json!(user_input(&input));
                 params["clientUserMessageId"] = json!(input.id);
                 if !options.model.is_empty() {
@@ -280,7 +307,7 @@ impl Adapter for Codex {
             }
             Action::Interrupt => {
                 let Some(turn) = &self.turn_id else {
-                    self.stop_on_start = self.starting || self.compacting;
+                    self.stop_on_start = self.starting.is_some() || self.compacting;
                     return Ok(());
                 };
                 params["turnId"] = json!(turn);
@@ -290,9 +317,9 @@ impl Adapter for Codex {
                 self.compacting = true;
                 ("compact".to_owned(), "thread/compact/start")
             }
-            Action::Revert(n) => {
-                self.revert = n;
-                params["limit"] = json!(n);
+            Action::Revert(request) => {
+                params["limit"] = json!(request.turns);
+                self.revert = Some(request);
                 params["sortDirection"] = json!("desc");
                 params["itemsView"] = json!("notLoaded");
                 ("listRevert".to_owned(), "thread/turns/list")
@@ -341,7 +368,7 @@ impl Adapter for Codex {
                 self.last_completed = p["turn"]["id"].as_str().map(str::to_owned);
                 self.reviews.clear();
                 self.turn_id = None;
-                self.starting = false;
+                self.starting = None;
                 self.stop_on_start = false;
                 self.compacting = false;
                 if p["turn"]["status"] == "failed" {

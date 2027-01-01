@@ -32,6 +32,7 @@ export interface State {
     auto: boolean
     checking: boolean
     installing: boolean
+    ready: boolean
     version: string
     error: string
     checkedAt: number

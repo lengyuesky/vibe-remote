@@ -218,10 +218,23 @@ pub async fn read(program: &str, id: &str, cwd: &str) -> Result<(Vec<Message>, b
             active = true;
         }
         for turn in data {
+            let mut seen_user = false;
             let messages = array(&turn["items"])
                 .iter()
                 .filter_map(|item| {
+                    // 首条用户输入即使没有可显示的正文，也不能把轮内补充当成回退点。
+                    let supplement = seen_user;
+                    seen_user |= item["type"] == "userMessage";
                     let mut message = items::message(item)?;
+                    if message.role == "user" {
+                        message.supplement = supplement;
+                        if !supplement {
+                            message.turn_id = turn["id"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned);
+                        }
+                    }
                     if item["startedAtMs"].is_null()
                         && let Some(started) = turn["startedAt"].as_u64()
                     {

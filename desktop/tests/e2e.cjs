@@ -1,10 +1,10 @@
-// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch | --settings] [--sandbox]。
+// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch | --settings | --remote-update] [--native-restart] [--sandbox]。
 // --server-only 仅测站点 API。其余默认使用 Chrome，或设置 VIBE_DESKTOP_CHROMIUM / VIBE_DESKTOP_WEBKIT。
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const { createHash, createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto')
 const { once } = require('node:events')
-const { mkdtemp, mkdir, readFile, realpath, rm, rmdir } = require('node:fs/promises')
+const { mkdtemp, mkdir, readFile, realpath, rm, rmdir, writeFile } = require('node:fs/promises')
 const { createServer } = require('node:net')
 const { tmpdir } = require('node:os')
 const { join, toNamespacedPath } = require('node:path')
@@ -13,8 +13,9 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { clientBinary, serverBinary, start, onceOnly } = require('./pipe.cjs')
 const touch = process.argv.includes('--touch') && require('./touch.cjs')
 const settings = process.argv.includes('--settings') && require('./settings.cjs')
-const testWorkbench = touch || settings || process.argv.includes('--workbench')
-const copy = testWorkbench && !settings && process.platform !== 'win32' && require('./copy.cjs')
+const remoteUpdate = process.argv.includes('--remote-update') && require('./remote-update.cjs')
+const testWorkbench = touch || settings || remoteUpdate || process.argv.includes('--workbench')
+const copy = testWorkbench && !settings && !remoteUpdate && process.platform !== 'win32' && require('./copy.cjs')
 const chromiumSandbox = process.argv.includes('--sandbox')
 let step = '准备测试目录'
 
@@ -75,6 +76,7 @@ async function test(dir) {
   const origin = 'http://' + address
   const passphrase = randomBytes(32).toString('hex')
   let server, cli, client, cookie, browser, web, recoveryCode
+  let disconnects = 0
 
   async function startServer(first) {
     let token, failed = false
@@ -163,6 +165,10 @@ async function test(dir) {
       await launchBrowser()
       const context = await browser.newContext(touch ? { viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true } : {})
       web = await context.newPage()
+      // 更新失败后旧版可能立即重连，轮询 /state 会漏掉短暂离线。
+      if (remoteUpdate) web.on('websocket', socket => socket.on('framereceived', ({ payload }) => {
+        if (JSON.parse(payload).type === 'lost') disconnects++
+      }))
       web.setDefaultTimeout(15000)
       await web.goto(origin + '/#setup=' + token)
       await web.getByPlaceholder('例如，个人 Mac').fill('E2E')
@@ -263,6 +269,26 @@ async function test(dir) {
       await machine.click()
       assert.equal(await minutes.inputValue(), '42')
 
+      step = '手机管理员通过服务端检查桌面更新，确认选中的版本并收到回执'
+      const update = devices.locator('.update')
+      await update.getByRole('button', { name: '检查更新' }).click()
+      const check = await client.next(['update'])
+      assert.equal(check.op, 'check')
+      client.replyUpdate(check.id, { current: host.version, available: true, version: '9.8.7' })
+      await update.getByText('发现新版本 9.8.7').waitFor()
+      const install = update.getByRole('button', { name: '安装并重启' })
+      mobile.once('dialog', dialog => dialog.dismiss())
+      await install.click()
+      mobile.once('dialog', dialog => dialog.accept())
+      await install.click()
+      const request = await client.next(['update'])
+      assert.equal(request.op, 'install')
+      assert.equal(request.version, '9.8.7')
+      assert.notEqual(check.id, request.id)
+      client.replyUpdate(request.id, { note: '客户端已接受更新请求' })
+      await mobile.getByText('客户端已接受更新请求', { exact: true }).waitFor()
+      await install.waitFor({state: 'hidden'})
+
       step = '手机管理员可生成新的配对命令'
       await devices.getByRole('button', { name: '添加主机' }).click()
       await mobile.locator('.command code').waitFor()
@@ -334,8 +360,10 @@ async function test(dir) {
     await take.waitFor({ state: 'hidden' })
     await web.locator('.session-panel [aria-label="重新同步"]:enabled').waitFor()
     await hostState(true, host)
+    step = '更新等待活动终端，同一进程仍可接收输入'
+    client.requestUpdate()
     assert.equal(await writePid('after.txt'), pid)
-    step = '结束终端后恢复空闲'
+    step = '结束终端后允许更新'
     await terminal.pressSequentially('exit')
     await terminal.press('Enter')
     assert.equal((await client.next(['activity'])).active, false)
@@ -361,7 +389,7 @@ async function test(dir) {
     assert(!JSON.stringify(error).includes(invalid.code))
 
     step = '通过桌面管道配对、核对首次上线与主机指纹'
-    client = start(dir, env, pair)
+    client = start(dir, env, { ...pair, managed: true })
     const first = await client.next(['status'])
     await client.next(['online'])
     const host = await hostState(true)
@@ -380,6 +408,12 @@ async function test(dir) {
       assert.equal(await web.locator('.right').isVisible(), !touch)
     } else await api('confirm', { id: host.id, key: host.key })
     await hostState(true, host)
+    if (remoteUpdate) {
+      await client.stop()
+      await hostState(false, host)
+      await remoteUpdate({ dir, env, web, host, hostState, losses: () => disconnects, waitFor, step: text => { step = text } })
+      return
+    }
     if (web) await testMobileAdmin(host)
     if (settings) {
       console.log('通过设置中心桌面与手机布局、账号同步、偏好导入导出、分类清理、站点策略与普通账号授权')
@@ -415,7 +449,41 @@ async function test(dir) {
     await client.next(['online'])
     await hostState(true, host)
     if (web) await testActiveTerminal(host)
-    else await restartRelay()
+    else {
+      await restartRelay()
+      client.requestUpdate()
+    }
+    step = '接入端为更新自行退出，新进程用原绑定重新上线'
+    await hostState(false, host)
+    await client.stop()
+    if (process.argv.includes('--native-restart')) {
+      // 仅在图形桌面显式启用。使用相同的临时绑定，禁止访问在线更新源。
+      const desktop = join(clientDir, 'desktop')
+      await mkdir(desktop, { recursive: true })
+      await writeFile(join(desktop, 'auto-update.json'), 'false')
+      for (const restart of ['1', 'reconnect']) {
+        step = restart === '1' ? '原生应用更新后保持离线' : '原生应用更新后自动重连'
+        const app = spawn(clientBinary, ['--gui'], {
+          cwd: dir, stdio: 'ignore', env: { ...env, VIBE_DATA_DIR: clientDir, VIBE_DESKTOP_RESTART: restart },
+        })
+        try {
+          await once(app, 'spawn')
+          if (restart === '1') await delay(2000)
+          await hostState(restart === 'reconnect', host)
+          assert.equal(app.exitCode, null)
+          assert.equal(app.signalCode, null)
+        } finally {
+          await stopProcess(app)
+        }
+        await hostState(false, host)
+      }
+      console.log('通过原生桌面应用重启后保持离线和自动重连验证')
+    }
+    client = start(dir, env, { action: 'run' })
+    assert.deepEqual(await client.next(['status']), configured)
+    await client.next(['online'])
+    await hostState(true, host)
+    if (web) await web.getByText('端到端加密', { exact: true }).waitFor()
     if (copy) await copy.test(web, env, text => { step = text })
     if (touch && copy) await touch.workbench(web, text => { step = text })
     await hostState(true, host)
@@ -429,7 +497,7 @@ async function test(dir) {
     step = '桌面界面与 WebView 消息协议'
     await launchBrowser()
     await require('./ui.cjs')(browser, first, text => { step = text })
-    console.log('通过桌面接入管道配对、指纹核对、权限保存与撤销、CLI 互斥、自动重连、退出后离线' +
+    console.log('通过桌面接入管道配对、指纹核对、权限保存与撤销、CLI 互斥、自动重连、更新前安全断开与原绑定恢复、退出后离线' +
       (web ? '、管理员双重验证与手机跨设备管理、工作台终端跨重连保持同一进程' : '') +
       (copy ? '、工作台复制会话与独立续聊（临时 Codex 夹具）' : '') +
       (touch ? '、宽屏触控与可视视口适配' : '') +
@@ -453,7 +521,7 @@ async function main() {
 
 main().catch(error => {
   // Playwright 的错误上下文可能带有填入的配对码。仅输出阶段、错误类型和测试行号。
-  const line = error.stack?.match(/(?:e2e|ui|pipe|copy|touch|settings)\.cjs:\d+:\d+/)?.[0] || ''
+  const line = error.stack?.match(/(?:e2e|ui|pipe|copy|touch|settings|remote-update|certificates)\.cjs:\d+:\d+/)?.[0] || ''
   console.error('桌面端回归失败：%s (%s %s)', step, error.name, line)
   process.exitCode = 1
 })

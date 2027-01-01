@@ -1,5 +1,6 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { cache, cached, rpc, state } from './bridge'
+import { fingerprint } from './secure'
 import type { Project, WorkspaceDoc } from './workspace/types'
 import { hosts, host, loadProjects, machines, online, removed, session, upsert } from './catalog'
 import type { Session } from './groups'
@@ -46,6 +47,32 @@ export function create(hostId = view.hostId, cwd = view.cwd) {
   if (!hostId) { show(state.admin ? 'pair' : 'devices'); return }
   if (!online(hostId)) { show('devices'); return }
   show(!view.cwd ? 'project' : 'create')
+}
+export type SessionPreset = Pick<Session, 'agent' | 'mode' | 'options'>
+export async function presetKey(profile: string, hostId: string, cwd: string) {
+  // 缓存内容加密，索引也不直接写入项目路径。
+  return 'layout/new-session/' + await fingerprint(JSON.stringify([profile, hostId, cwd]))
+}
+export function createProjectSession(hostId: string, cwd: string, preset: SessionPreset, title?: string) {
+  return rpc<Session>(hostId, 'session.create', {
+    ...preset, cwd, title: title?.trim() || undefined, cols: 96, rows: 28,
+  })
+}
+export async function quickCreate(hostId: string, cwd: string) {
+  const profile = state.accountId || state.id
+  const previous = profile && await presetKey(profile, hostId, cwd)
+    .then(key => cached<SessionPreset>(key)).catch(() => null)
+  if (profile !== (state.accountId || state.id) || !online(hostId)) return
+  const machine = machines[hostId]
+  const project = machine?.projects.find(p => p.path === cwd)
+  const agent = previous && machine?.agents.find(a => a.id === previous.agent && a.available)
+  // 快捷入口只复用已确认过的组合，不能静默切换智能体、模式或信任目录。
+  if (!previous || !project?.trusted || project.missing || !agent || !agent.capabilities.includes(previous.mode)) {
+    create(hostId, cwd)
+    return
+  }
+  const created = await createProjectSession(hostId, cwd, previous)
+  if (profile === (state.accountId || state.id)) openSession(hostId, created)
 }
 export function activate(tab: Tab) {
   if (tab.key !== view.primary && tab.key !== view.secondary) {

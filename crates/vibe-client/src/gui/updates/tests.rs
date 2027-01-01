@@ -32,8 +32,19 @@ fn automatic_install_needs_current_consent_and_a_fresh_result() -> Result<()> {
     update.checked(Ok(next), true);
     assert!(update.pending);
     assert_eq!(json!(update)["version"], NEXT);
+    let status = report(&Ok(update.release.clone()));
+    assert_eq!(status["available"], true);
+    assert!(update.matches_version(&status["version"]));
+    assert!(!update.matches_version(&json!("0.0.1")));
+    assert!(!update.matches_version(&Value::Null));
     update.checked(Err(anyhow::anyhow!("检查失败")), true);
     assert!(!update.pending && update.release.is_none());
+    assert!(!update.matches_version(&json!(NEXT)));
+    assert_eq!(report(&Ok(None))["available"], false);
+    assert_eq!(
+        report(&Err(anyhow::anyhow!("检查失败")))["error"],
+        "检查失败"
+    );
     assert_eq!(json!(update)["version"], "");
     assert_eq!(update.error, "检查失败");
     Ok(())
@@ -151,7 +162,10 @@ fn staged_app() -> Result<(tempfile::TempDir, tempfile::TempDir)> {
     fs::create_dir_all(current.parent().unwrap())?;
     fs::create_dir_all(next.parent().unwrap())?;
     fs::write(&current, "original")?;
-    fs::write(next, "#!/bin/sh\n[ \"$VIBE_DESKTOP_RESTART\" = 1 ]\n")?;
+    fs::write(
+        next,
+        "#!/bin/sh\nprintf '%s' \"$VIBE_DESKTOP_RESTART\" > \"$0.restart\"\n",
+    )?;
     Ok((dir, stage))
 }
 
@@ -159,13 +173,36 @@ fn staged_app() -> Result<(tempfile::TempDir, tempfile::TempDir)> {
 #[test]
 fn replace_and_restart_from_install_location() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    for (reconnect, flag) in [(true, "reconnect"), (false, "1")] {
+        let (dir, stage) = staged_app()?;
+        let next = stage.path().join(BINARY);
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
+        let expected = fs::read(&next)?;
+        assert!(replace(dir.path(), stage, reconnect)?.wait()?.success());
+        let installed = dir.path().join(BINARY);
+        assert_eq!(
+            fs::read_to_string(installed.with_extension("restart"))?,
+            flag
+        );
+        assert_eq!(fs::read(installed)?, expected);
+        assert!(!next.exists());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn another_host_can_claim_the_directory_before_replacement() -> Result<()> {
     let (dir, stage) = staged_app()?;
-    let next = stage.path().join(BINARY);
-    fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
-    let expected = fs::read(&next)?;
-    assert!(replace(dir.path(), stage)?.wait()?.success());
-    assert_eq!(fs::read(dir.path().join(BINARY))?, expected);
-    assert!(!next.exists());
+    let data = tempfile::tempdir()?;
+    let _other = vibe_protocol::lock_dir(data.path())?;
+    let package = Prepared {
+        root: dir.path().into(),
+        stage,
+    };
+    let error = package.install(data.path(), true).unwrap_err();
+    assert!(error.to_string().contains("无法锁定接入端目录"));
+    assert_eq!(fs::read_to_string(dir.path().join(BINARY))?, "original");
     Ok(())
 }
 
@@ -174,7 +211,7 @@ fn replace_and_restart_from_install_location() -> Result<()> {
 fn restore_previous_app_if_restart_fails() -> Result<()> {
     let (dir, stage) = staged_app()?;
     assert_eq!(
-        replace(dir.path(), stage).unwrap_err().to_string(),
+        replace(dir.path(), stage, true).unwrap_err().to_string(),
         "新版无法启动，已恢复原程序"
     );
     assert_eq!(fs::read_to_string(dir.path().join(BINARY))?, "original");

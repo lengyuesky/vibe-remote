@@ -13,6 +13,12 @@ use vibe_agent::Manager;
 use vibe_protocol::{Command, VERSION, db, digest, now, update::Updater};
 use vibe_workspace::Workspace;
 
+pub enum Updates {
+    Cli(Updater),
+    Desktop(Arc<crate::desktop::Updates>),
+    Unmanaged,
+}
+
 pub struct Runtime {
     workspace: Workspace,
     pub agents: Manager,
@@ -21,14 +27,14 @@ pub struct Runtime {
     metrics: Arc<Mutex<sysinfo::System>>,
     since: Instant,
     shell: bool,
-    updates: Option<Updater>,
+    updates: Updates,
     history: Mutex<VecDeque<String>>,
-    /// A worktree cannot be removed between validating and launching a session.
-    lifecycle: RwLock<()>,
+    /// 独占操作不能与启动会话交错。桌面更新确认空闲后置为 true，拒绝新命令。
+    restarting: RwLock<bool>,
 }
 
 impl Runtime {
-    pub fn new(dir: &Path, config: &Config, updates: Option<Updater>) -> Result<Arc<Self>> {
+    pub fn new(dir: &Path, config: &Config, updates: Updates) -> Result<Arc<Self>> {
         let workspace = Workspace::new(dir, config.roots.clone())?;
         let (events, _) = broadcast::channel(1024);
         let agents = Manager::new(
@@ -69,8 +75,16 @@ impl Runtime {
             shell: config.shell,
             updates,
             history: Mutex::default(),
-            lifecycle: RwLock::default(),
+            restarting: RwLock::default(),
         }))
+    }
+    pub async fn begin_desktop_update(&self) -> bool {
+        let mut restarting = self.restarting.write().await;
+        if self.agents.busy().await {
+            return false;
+        }
+        *restarting = true;
+        true
     }
     fn claim(&self, browser: &str, cmd: &Command) -> Result<Option<Value>> {
         let db = self.store.lock().unwrap();
@@ -131,13 +145,16 @@ impl Runtime {
         // Keep the lock until the durable reply has been recorded, including slow Git calls.
         let exclusive = method == "git.worktree.remove"
             || (method == "host.update" && cmd.params["op"] == "install");
-        let (_write, _read) = if exclusive {
-            (Some(self.lifecycle.write().await), None)
+        let (write, read);
+        let restarting = if exclusive {
+            write = self.restarting.write().await;
+            *write
         } else {
-            (None, Some(self.lifecycle.read().await))
+            read = self.restarting.read().await;
+            *read
         };
         ensure!(
-            !self.updates.as_ref().is_some_and(Updater::restarting),
+            !restarting && !matches!(&self.updates, Updates::Cli(updates) if updates.restarting()),
             "主机正在重启，请稍后再试"
         );
         let durable = !matches!(
@@ -208,15 +225,18 @@ impl Runtime {
             "host.info" => self.info().await,
             "host.update" => {
                 let op = params["op"].as_str().context("请指定操作")?;
-                let Some(updates) = &self.updates else {
-                    let note = "请在本机更新 Vibe Remote 桌面应用";
-                    ensure!(op == "check", note);
-                    return Ok(json!({"current":VERSION,"available":false,"note":note}));
-                };
                 if op == "install" {
                     ensure!(!self.agents.busy().await, "请先结束仍在运行的任务和终端");
                 }
-                updates.request(op, &params).await
+                match &self.updates {
+                    Updates::Cli(updates) => updates.request(op, &params).await,
+                    Updates::Desktop(updates) => updates.request(op, &params).await,
+                    Updates::Unmanaged => {
+                        let note = "请在本机更新 Vibe Remote 桌面应用";
+                        ensure!(op == "check", note);
+                        Ok(json!({"current":VERSION,"available":false,"note":note}))
+                    }
+                }
             }
             "git.worktree.remove" => {
                 let target = self
@@ -289,7 +309,7 @@ mod tests {
     async fn desktop_updates_require_replacing_the_app() -> Result<()> {
         let data = tempfile::tempdir()?;
         let root = tempfile::tempdir()?;
-        let runtime = Runtime::new(data.path(), &test_config(root.path()), None)?;
+        let runtime = Runtime::new(data.path(), &test_config(root.path()), Updates::Unmanaged)?;
         let update = |op: &str| Command {
             id: op.to_owned(),
             method: "host.update".into(),
@@ -301,6 +321,12 @@ mod tests {
             assert_eq!(check["value"]["available"], false);
             // A previous successful receipt must not confer administrator rights.
             assert!(runtime.handle(peer, false, update("check")).await.is_err());
+            assert!(
+                runtime
+                    .handle(peer, false, update("install"))
+                    .await
+                    .is_err()
+            );
             for method in ["agent.configure", "agent.clearCache"] {
                 let cmd = Command {
                     method: method.into(),
@@ -313,6 +339,15 @@ mod tests {
             .handle("desktop.first", true, update("install"))
             .await?;
         assert_eq!(install["error"], "请在本机更新 Vibe Remote 桌面应用");
+        // 退出前即使有新命令到达，也不能再启动任务或写入数据。
+        assert!(runtime.begin_desktop_update().await);
+        for op in ["check", "install"] {
+            let error = runtime
+                .handle("desktop.first", true, update(op))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "主机正在重启，请稍后再试");
+        }
         Ok(())
     }
 
@@ -323,7 +358,7 @@ mod tests {
         let config = test_config(root.path());
         let open = || {
             let updates = Updater::new(data.path(), "vibe-client", Default::default())?;
-            Runtime::new(data.path(), &config, Some(updates))
+            Runtime::new(data.path(), &config, Updates::Cli(updates))
         };
         let mkdir = |id: &str, name: &str| Command {
             id: id.into(),

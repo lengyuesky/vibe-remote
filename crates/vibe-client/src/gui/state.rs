@@ -55,6 +55,7 @@ pub struct Update {
     pub auto: bool,
     pub checking: bool,
     pub installing: bool,
+    pub ready: bool,
     version: String,
     pub error: String,
     checked_at: u64,
@@ -65,6 +66,18 @@ pub struct Update {
 }
 
 impl Update {
+    pub fn failed(&mut self, error: impl ToString) {
+        self.installing = false;
+        self.ready = false;
+        self.error = error.to_string();
+    }
+
+    pub fn matches_version(&self, version: &Value) -> bool {
+        self.release
+            .as_ref()
+            .is_some_and(|release| version.as_str() == Some(&release.version))
+    }
+
     pub fn checked(&mut self, result: Result<Option<Release>>, automatic: bool) {
         self.checking = false;
         self.checked_at = now();
@@ -137,9 +150,15 @@ impl State {
         self.history.truncate(100);
     }
 
+    pub fn update_locks_stop(&self) -> bool {
+        self.update.installing && !(self.update.ready && self.active_tasks)
+    }
+
     pub fn can_install(&self) -> bool {
-        matches!(self.phase, Phase::Unpaired | Phase::Idle)
-            && !self.editing
+        matches!(
+            self.phase,
+            Phase::Unpaired | Phase::Idle | Phase::Online | Phase::Retrying
+        ) && !self.editing
             && !self.working
             && !self.active_tasks
             && !self.update.checking
@@ -262,13 +281,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn installation_requires_idle_client_and_no_edits() {
+    fn installation_allows_stable_connections_but_protects_tasks_and_edits() {
         let mut state = State::new(true);
         for phase in [
             Phase::Loading,
             Phase::Starting,
-            Phase::Online,
-            Phase::Retrying,
             Phase::Stopping,
             Phase::Busy,
             Phase::Failed,
@@ -276,7 +293,7 @@ mod tests {
             state.phase = phase;
             assert!(!state.can_install(), "{phase:?}");
         }
-        for phase in [Phase::Idle, Phase::Unpaired] {
+        for phase in [Phase::Idle, Phase::Unpaired, Phase::Online, Phase::Retrying] {
             state.phase = phase;
             assert!(state.can_install());
             state.editing = true;
@@ -289,6 +306,24 @@ mod tests {
             assert!(!state.can_install());
             state.working = false;
         }
+    }
+
+    #[test]
+    fn update_waits_for_late_tasks_and_unlocks_after_failure() {
+        let mut state = State::new(true);
+        state.phase = Phase::Online;
+        state.update.installing = true;
+        assert!(!state.can_install());
+        assert!(state.update_locks_stop());
+        state.output(json!({"event":"activity", "active":true}), "run");
+        state.update.ready = true;
+        assert!(!state.update_locks_stop());
+        state.output(json!({"event":"activity", "active":false}), "run");
+        assert!(state.update_locks_stop());
+        state.update.failed("更新失败");
+        assert!(state.can_install());
+        assert!(!state.update.ready);
+        assert!(!state.update_locks_stop());
     }
 
     #[test]

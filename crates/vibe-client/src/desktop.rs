@@ -1,6 +1,6 @@
 //! 桌面主进程用独占的标准输入输出管道管理一个接入端进程。
 //! 首行发起操作，连接期间收到 stop 或父进程关闭管道即退出。
-use crate::{Access, Action, Config, Mode, read_config, run, runtime::Runtime};
+use crate::{Access, Action, Config, Mode, configure, link, read_config, runtime::Runtime};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use tokio::sync::{broadcast::error::RecvError, oneshot};
+use tokio::sync::{Notify, broadcast::error::RecvError, oneshot};
 use tokio_tungstenite::tungstenite::http::{Uri, uri::Authority};
 use url::Url;
 use vibe_protocol::{VERSION, check_url, fingerprint, lock_dir, private_dir};
@@ -104,6 +104,8 @@ enum Request {
     Connect {
         url: String,
         proxy: Option<String>,
+        #[serde(default)]
+        managed: bool,
         code: String,
         verify: String,
         name: Option<String>,
@@ -118,8 +120,70 @@ enum Request {
     },
     Run {
         proxy: Option<String>,
+        #[serde(default)]
+        managed: bool,
     },
     Stop {},
+    Update {},
+    UpdateReply {
+        id: u64,
+        result: Value,
+    },
+}
+
+// 仅在原生应用管理的私有管道上转交管理员请求，不转发 URL、路径或命令。
+#[derive(Default)]
+pub struct Updates {
+    pending: std::sync::Mutex<Option<(u64, oneshot::Sender<Value>)>>,
+    sequence: std::sync::atomic::AtomicU64,
+}
+
+impl Updates {
+    pub async fn request(&self, op: &str, params: &Value) -> Result<Value> {
+        ensure!(
+            matches!(op, "check" | "install"),
+            "桌面版仅支持远程检查和手动安装"
+        );
+        let version = if op == "install" {
+            params["version"].as_str().unwrap_or_default()
+        } else {
+            ""
+        };
+        if op == "install" {
+            ensure!(
+                !version.is_empty() && version.len() <= 64,
+                "请先检查客户端更新"
+            );
+        }
+        let id = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            ensure!(
+                pending.as_ref().is_none_or(|(_, tx)| tx.is_closed()),
+                "正在处理其他更新请求"
+            );
+            *pending = Some((id, tx));
+        }
+        emit(json!({"event":"update", "id":id, "op":op, "version":version}))?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), rx)
+            .await
+            .context("等待桌面应用响应超时")?
+            .context("桌面应用已断开")?;
+        if let Some(error) = result["error"].as_str() {
+            bail!("{error}");
+        }
+        Ok(result)
+    }
+
+    fn reply(&self, id: u64, result: Value) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some((_, tx)) = pending.take_if(|(expected, _)| *expected == id) {
+            let _ = tx.send(result);
+        }
+    }
 }
 
 fn access(roots: Vec<PathBuf>, shell: bool) -> Result<Access> {
@@ -149,7 +213,9 @@ impl Request {
         let (Self::Connect {
             proxy: Some(proxy), ..
         }
-        | Self::Run { proxy: Some(proxy) }) = self
+        | Self::Run {
+            proxy: Some(proxy), ..
+        }) = self
         else {
             return Ok(None);
         };
@@ -181,7 +247,7 @@ impl Request {
                 roots,
                 shell,
                 replace,
-                proxy: _,
+                ..
             } => {
                 ensure!(
                     hex_groups(&code, 2, 5) && hex_groups(&verify, 4, 4),
@@ -220,21 +286,32 @@ pub fn emit(event: Value) -> Result<()> {
 }
 
 /// 即使中继暂时离线，本机任务仍在运行。只向桌面传递是否需要提醒。
-pub async fn watch_activity(runtime: &Runtime) -> Result<()> {
+async fn watch_activity(runtime: &Runtime, update: &Notify) -> Result<()> {
     let mut events = runtime.events.subscribe();
     let mut active = false;
+    let mut updating = false;
     loop {
         let busy = runtime.agents.busy().await;
         if busy != active {
             active = busy;
             emit(json!({"event":"activity","active":active}))?;
         }
+        // 桌面收到的活动快照可能已经过时。等在途命令结束，再原子地检查并停止接单。
+        if updating && !busy && runtime.begin_desktop_update().await {
+            return Ok(());
+        }
         loop {
-            match events.recv().await {
-                Ok(event) if event["type"] == "session" || event["type"] == "removed" => break,
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => break,
-                Err(RecvError::Closed) => return Ok(()),
+            tokio::select! {
+                _ = update.notified(), if !updating => {
+                    updating = true;
+                    break;
+                }
+                result = events.recv() => match result {
+                    Ok(event) if event["type"] == "session" || event["type"] == "removed" => break,
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return Ok(()),
+                }
             }
         }
     }
@@ -290,23 +367,50 @@ async fn execute(dir: &Path, request: Request) -> Result<()> {
     }
     let _guard = guard.context(BUSY)?;
     let proxy = request.proxy()?;
+    let managed = matches!(
+        request,
+        Request::Run { managed: true, .. } | Request::Connect { managed: true, .. }
+    );
     let action = request.action()?;
     let persistent = matches!(action, Action::Run | Action::Connect { .. });
-    let task = run(
-        dir,
-        action,
-        Default::default(),
-        Mode::Desktop(proxy.as_ref()),
-    );
+    let mode = Mode::Desktop(proxy.as_ref());
+    let setup = configure(dir, action, mode);
     if !persistent {
-        return task.await;
+        return setup.await.map(drop);
     }
-    // tokio::io::stdin 的阻塞读在配对失败等提前退出时会卡住运行时关闭。
-    // 独立读线程不会阻塞进程退出。
+    // 独立读线程不会阻塞运行时关闭。回复更新请求不关闭管道，仍响应停止和 EOF。
     let (tx, rx) = oneshot::channel();
+    let update = std::sync::Arc::new(Notify::new());
+    let signal = update.clone();
+    let replies = std::sync::Arc::new(Updates::default());
+    let updates = if managed {
+        crate::runtime::Updates::Desktop(replies.clone())
+    } else {
+        crate::runtime::Updates::Unmanaged
+    };
     std::thread::spawn(move || {
-        let _ = tx.send(read_request());
+        loop {
+            match read_request() {
+                Ok(Some(Request::UpdateReply { id, result })) if managed => {
+                    replies.reply(id, result)
+                }
+                Ok(Some(Request::Update {})) => signal.notify_one(),
+                request => {
+                    let _ = tx.send(request);
+                    break;
+                }
+            }
+        }
     });
+    let task = async {
+        let config = setup.await?.context(INVALID)?;
+        // 桌面接入端随应用整体升级，不能单独替换签名包里的可执行文件。
+        let runtime = Runtime::new(dir, &config, updates)?;
+        tokio::select! {
+            result = link::run(dir, config, runtime.clone(), mode) => result,
+            result = watch_activity(&runtime, &update) => result,
+        }
+    };
     tokio::select! {
         result = task => result,
         stop = rx => match stop?? {
@@ -336,6 +440,28 @@ pub async fn start(dir: Option<PathBuf>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[tokio::test]
+async fn desktop_update_rejects_unconfirmed_installs_and_ignores_late_replies() {
+    let updates = Updates::default();
+    assert!(
+        updates
+            .request("auto", &json!({"enabled":true}))
+            .await
+            .is_err()
+    );
+    assert!(updates.request("install", &json!({})).await.is_err());
+    let (tx, mut rx) = oneshot::channel();
+    *updates.pending.lock().unwrap() = Some((2, tx));
+    assert!(updates.request("check", &json!({})).await.is_err());
+    updates.reply(1, json!({"available":false}));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    updates.reply(2, json!({"available":true}));
+    assert_eq!(rx.await.unwrap()["available"], true);
 }
 
 #[test]

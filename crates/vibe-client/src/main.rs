@@ -283,7 +283,7 @@ async fn main() -> Result<ExitCode> {
     } else {
         Some(lock_dir(&dir)?)
     };
-    let result = run(&dir, action, options.updates, Mode::Cli).await;
+    let result = run(&dir, action, options.updates).await;
     if result.is_err() && _guard.is_some() {
         vibe_protocol::update::rollback_on_error(&dir, "vibe-client")?;
     }
@@ -295,7 +295,17 @@ fn read_config(path: &Path) -> Result<Config> {
         .context("无法读取本机绑定，请检查配置文件")
 }
 
-async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>) -> Result<()> {
+async fn run(dir: &Path, action: Action, options: UpdateOptions) -> Result<()> {
+    let Some(config) = configure(dir, action, Mode::Cli).await? else {
+        return Ok(());
+    };
+    let updates = Updater::new(dir, "vibe-client", options)?;
+    let runtime = runtime::Runtime::new(dir, &config, runtime::Updates::Cli(updates))?;
+    vibe_protocol::update::ready(dir)?;
+    link::run(dir, config, runtime, Mode::Cli).await
+}
+
+async fn configure(dir: &Path, action: Action, mode: Mode<'_>) -> Result<Option<Config>> {
     let path = dir.join("client.json");
     let show_only = matches!(action, Action::Status | Action::Configure { .. });
     let config = match action {
@@ -368,7 +378,10 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>)
             save_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
             cfg
         }
-        Action::Approve { browser } => return recover(dir, &read_config(&path)?, browser).await,
+        Action::Approve { browser } => {
+            recover(dir, &read_config(&path)?, browser).await?;
+            return Ok(None);
+        }
         _ => read_config(&path)?,
     };
     if mode != Mode::Cli {
@@ -386,21 +399,5 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>)
             if config.shell { "开" } else { "关" }
         );
     }
-    if show_only {
-        return Ok(());
-    }
-    // 桌面接入端随应用整体升级，不能单独替换签名包里的可执行文件。
-    let updates = match mode {
-        Mode::Cli => Some(Updater::new(dir, "vibe-client", options)?),
-        Mode::Desktop(_) => None,
-    };
-    let runtime = runtime::Runtime::new(dir, &config, updates)?;
-    if mode == Mode::Cli {
-        vibe_protocol::update::ready(dir)?;
-        return link::run(dir, config, runtime, mode).await;
-    }
-    tokio::select! {
-        result = link::run(dir, config, runtime.clone(), mode) => result,
-        result = desktop::watch_activity(&runtime) => result,
-    }
+    Ok((!show_only).then_some(config))
 }

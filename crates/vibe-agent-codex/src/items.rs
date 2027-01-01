@@ -52,6 +52,19 @@ pub fn message(item: &Value) -> Option<Message> {
         "contextCompaction" => Message::new("system", "上下文压缩"),
         _ => return None,
     };
+    if matches!(kind, "fileChange" | "mcpToolCall" | "dynamicToolCall") {
+        let status = match str_at(item, "status") {
+            "failed" | "declined" => "工具失败",
+            _ if !item["error"].is_null() => "工具失败",
+            "inProgress" => "执行工具",
+            _ => "",
+        };
+        if !status.is_empty()
+            && let Some(name) = message.title.take()
+        {
+            message = message.title(&format!("{status} · {name}"));
+        }
+    }
     if message.text.is_empty() {
         return None;
     }

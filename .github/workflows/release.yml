@@ -220,7 +220,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 按摘要上传镜像并核对内嵌工作台
+      - name: 按摘要上传镜像并验证只读运行、内嵌工作台和备份恢复
         run: |
           docker buildx build --platform "linux/$ARCH" --target runtime \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -230,15 +230,7 @@ jobs:
             --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
           digest=$(jq -er '."containerimage.digest"' image.json)
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          docker run --name smoke -d -p 127.0.0.1:8787:8787 "$IMAGE@$digest"
-          trap 'docker rm -f smoke' EXIT
-          base=http://127.0.0.1:8787
-          # 容器端口已映射、应用尚未监听时，Docker 也可能重置连接。
-          curl -fsS --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -o health.txt "$base/healthz"
-          grep -qx ok health.txt
-          for file in web/dist/index.html web/dist/sw.js web/dist/assets/*.wasm; do
-            curl -fsS "$base/${file#web/dist/}" | cmp - "$file"
-          done
+          bash scripts/test-server-image.sh "$IMAGE@$digest"
           echo "$digest" > out/digest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -316,17 +308,17 @@ jobs:
 
           **从 v0.1.5 或更早版本升级时，请先[备份两端数据并阅读升级步骤]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/deployment.md#升级到协议-2)。** 服务端和接入端必须同步升级到协议 2。首次升级请手动替换整个桌面应用，刷新网页后用管理员账号重新登录并完成双重验证。
 
-          ### 在工作台使用 Pi
+          ### 电脑和手机工作台
 
-          - 从 v0.2.0 或 v0.3.0 升级时继续使用协议 2。要使用 [Pi]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/agents.md#pi)，请更新服务端和接入端，刷新网页，在开发主机确认 \`pi\` 可以正常对话。
-          - 新建会话时选择 Pi，支持流式回复、发送图片、排队、压缩上下文和切换模型与思考强度。也可以在「偏好设置 → 通用」里将 Pi 设为默认智能体。
-          - 在「原生会话历史」中打开 Pi 记录，继续聊天或切换到原生终端。支持 \`--fork\` 的 Pi 版本可以复制已保存的会话。续聊或复制前，请先退出使用同一会话的其他 Pi 进程。
-          - **Pi 默认按主机当前用户的权限执行命令和修改文件，不逐次请求审批。** 请先核对项目和本机扩展。网页可处理扩展主动发出的确认、选择和文本输入请求。
+          - 连续工具调用默认折叠为一行，保留运行和失败提示。可逐条展开、复制输出，审批请求仍独立显示。
+          - 点已发消息下方的「编辑」可将原文放回输入框。支持原生回退的 Codex 可选择回到该轮之前再编辑。**回退会移除该轮及之后的原生对话，不会撤销文件修改。**
+          - 会话栏新增「＋ 新建」，在当前项目沿用上次成功新建的智能体、模式、模型和权限配置。聊天输入框上方显示对话轮数，轮内补充不重复计数。
 
-          ### 修改自己的用户名
+          ### 桌面更新与服务端镜像
 
-          - 管理员和已获授权的普通账号可在「偏好设置 → 账号与安全 → 修改用户名」输入新用户名和当前密码。下次登录请用新用户名。
-          - 已登录设备、主机授权、偏好、已绑定的验证器和未使用的恢复码继续有效。若改名时正在绑定或更换验证器，请重新开始绑定。详见[账号与浏览器授权]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/workbench.md#账号与浏览器授权)。
+          - 管理员可在工作台远程检查并确认桌面版更新。应用等待任务和终端结束后安装，重启后恢复原连接状态。旧版桌面应用需先升级至支持远程更新的版本。
+          - 精简服务端运行镜像，保留 CA 证书、DNS 配置和用于备份恢复的 GNU tar，不再内置 Shell。请在宿主机检查 \`/healthz\`。
+          - 本版继续使用协议 2。建议同步更新服务端和接入端，再刷新网页，以使用完整的消息回退和轮次统计。
 
           ### 下载与安装
 

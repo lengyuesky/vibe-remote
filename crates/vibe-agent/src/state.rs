@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
-use vibe_agent_api::{Action, Approval, Input, Message, Options, clipped, id, now};
+use vibe_agent_api::{Action, Approval, Input, Message, Options, Revert, clipped, id, now};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -240,7 +240,22 @@ impl Session {
             messages.push(serde_json::from_str::<Value>(&data)?);
         }
         messages.reverse();
-        Ok(json!({"session":self,"seq":self.seq,"terminal":self.terminal,"messages":messages}))
+        // 长会话的快照只发送尾部，轮数仍按接入端保存的完整对话统计。
+        let turns: usize = if messages.len() == 1024 || bytes > 1536 * 1024 {
+            ctx.db.query_row(
+                "SELECT count(*) FROM messages WHERE session_id=?1
+                 AND json_extract(data,'$.role')='user' AND NOT coalesce(json_extract(data,'$.supplement'),0)",
+                [&self.id], |row| row.get(0),
+            )?
+        } else {
+            messages
+                .iter()
+                .filter(|m| m["role"] == "user" && m["supplement"] != true)
+                .count()
+        };
+        Ok(
+            json!({"session":self,"seq":self.seq,"terminal":self.terminal,"messages":messages,"turns":turns}),
+        )
     }
     pub fn record(&self, db: &Connection, message: &Message) -> Result<()> {
         db.execute("INSERT INTO messages(session_id, id, data) VALUES (?1,?2,?3) ON CONFLICT(session_id,id) DO UPDATE SET data=excluded.data",params![self.id,message.id,serde_json::to_string(message)?])?;
@@ -252,7 +267,7 @@ impl Session {
         ctx.emit(json!({"type":"message","id":self.id,"message":message,"seq":self.seq}));
         Ok(())
     }
-    pub fn delta(&mut self, ctx: &Context, id: &str, role: &str, text: &str) -> Result<()> {
+    pub fn saved_message(&self, ctx: &Context, id: &str) -> Result<Option<Message>> {
         let saved: Option<String> = ctx
             .db
             .query_row(
@@ -261,10 +276,12 @@ impl Session {
                 |row| row.get(0),
             )
             .optional()?;
-        let mut message = match saved {
-            Some(data) => serde_json::from_str::<Message>(&data)?,
-            None => Message::new(role, "").identified(id),
-        };
+        Ok(saved.map(|data| serde_json::from_str(&data)).transpose()?)
+    }
+    pub fn delta(&mut self, ctx: &Context, id: &str, role: &str, text: &str) -> Result<()> {
+        let mut message = self
+            .saved_message(ctx, id)?
+            .unwrap_or_else(|| Message::new(role, "").identified(id));
         if message.text.len() >= 96 * 1024 {
             return Ok(());
         }
@@ -283,12 +300,17 @@ impl Session {
         self.seq += 1;
         ctx.emit(json!({"type":"terminal","id":self.id,"data":data,"seq":self.seq}));
     }
-    pub fn user_message(&mut self, ctx: &Context, input: &Input) -> Result<()> {
+    pub fn user_message(&mut self, ctx: &Context, input: &Input, supplement: bool) -> Result<()> {
         let mut text = input.text.clone();
         for path in &input.attachments {
             text.push_str(&format!("\n@{path}"));
         }
-        self.message(ctx, Message::new("user", &text).identified(&input.id))
+        let mut message = Message::new("user", &text).identified(&input.id);
+        message.supplement = supplement;
+        if message.text == text {
+            message.attachments = input.attachments.clone();
+        }
+        self.message(ctx, message)
     }
     pub fn dispatch(&self, action: Action) -> Result<()> {
         let Some(Process::Chat(chat)) = &self.process else {
@@ -296,9 +318,35 @@ impl Session {
         };
         chat.send(action)
     }
-    pub fn revert(&mut self, ctx: &Context, turns: usize) -> Result<()> {
-        // 回退只影响会话记录。告知网页用快照替换已显示的旧尾部。
-        ctx.db.execute("DELETE FROM messages WHERE session_id=?1 AND rowid >= (SELECT rowid FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user' ORDER BY rowid DESC LIMIT 1 OFFSET ?2)",params![self.id,turns-1])?;
+    pub fn revert_from(&self, ctx: &Context, message_id: &str) -> Result<Revert> {
+        let turn_id = self
+            .saved_message(ctx, message_id)?
+            .filter(|m| m.role == "user")
+            .and_then(|m| m.turn_id)
+            .ok_or_else(|| anyhow::anyhow!("无法确定此消息的原生轮次"))?;
+        // 轮内补充也是用户消息，但并不开始新的一轮。
+        let turns: usize = ctx.db.query_row(
+            "SELECT count(*) FROM messages WHERE session_id=?1 AND rowid >=
+             (SELECT rowid FROM messages WHERE session_id=?1 AND id=?2)
+             AND json_extract(data,'$.turnId') IS NOT NULL",
+            params![self.id, message_id],
+            |row| row.get(0),
+        )?;
+        Ok(Revert {
+            turns,
+            turn_id: Some(turn_id),
+        })
+    }
+    pub fn revert(&mut self, ctx: &Context, request: Revert) -> Result<()> {
+        let turns = request.turns;
+        // 优先按原生轮次定位。旧版仅有用户消息，保留按轮数手动回退的兼容路径。
+        ctx.db.execute(
+            "DELETE FROM messages WHERE session_id=?1 AND rowid >= coalesce(
+             (SELECT rowid FROM messages WHERE session_id=?1 AND json_extract(data,'$.turnId')=?2),
+             (SELECT rowid FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user' ORDER BY rowid DESC LIMIT 1 OFFSET ?3))",
+            params![self.id, request.turn_id, turns-1],
+        )?;
+        // 跳过一个序号，通知网页重新加载快照。
         self.seq += 1;
         self.message(
             ctx,
@@ -370,6 +418,46 @@ impl Store {
         self.ctx.emit(json!({"type":"removed","id":id}));
         Ok(json!({"ok":true}))
     }
+}
+
+#[tokio::test]
+async fn turns_include_history_outside_the_snapshot_but_not_supplements() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let data = root.join("client");
+    let workspace = vibe_workspace::Workspace::new(&data, vec![root.clone()])?;
+    let manager = crate::Manager::new(
+        &data,
+        workspace,
+        false,
+        BTreeMap::new(),
+        tokio::sync::broadcast::channel(8).0,
+    )?;
+    let mut store = manager.state.lock().await;
+    let ctx = &mut store.ctx;
+    let session = Session::new(
+        "pc",
+        root.display().to_string(),
+        "codex",
+        "chat",
+        "测试",
+        Options::default(),
+    );
+    let mut extra = Message::new("user", "补充");
+    extra.supplement = true;
+    session.record(&ctx.db, &Message::new("user", "首轮"))?;
+    session.record(&ctx.db, &extra)?;
+    assert_eq!(session.snapshot(ctx)?["turns"], 1);
+    let tx = ctx.db.transaction()?;
+    for _ in 0..1024 {
+        session.record(&tx, &Message::new("tool", "工具结果"))?;
+    }
+    session.record(&tx, &Message::new("user", "第二轮"))?;
+    tx.commit()?;
+    let snapshot = session.snapshot(ctx)?;
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1024);
+    assert_eq!(snapshot["turns"], 2);
+    Ok(())
 }
 
 #[test]

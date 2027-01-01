@@ -528,8 +528,8 @@ export async function push(kinds: string[], quiet: QuietHours | null = null, sil
   await refresh()
 }
 const versions = new Map<string, string>()
-async function update(op: string, host?: string, enabled?: boolean) {
-  const args = { op, enabled, version: versions.get(host || '') }
+async function update(op: string, host?: string, enabled?: boolean, version?: string) {
+  const args = { op, enabled, version: version ?? versions.get(host || '') }
   const result: Update = host ? await rpc(host, 'host.update', args) : await api('update', args)
   if (result.version) versions.set(host || '', result.version)
   if (!host) state.serverUpdate = result
@@ -537,4 +537,4 @@ async function update(op: string, host?: string, enabled?: boolean) {
 }
 export function checkUpdate(host?: string) { return update('check', host) }
 export async function autoUpdate(enabled: boolean, host?: string) { await update('auto', host, enabled) }
-export async function installUpdate(host?: string) { await update('install', host) }
+export function installUpdate(host?: string, version?: string) { return update('install', host, undefined, version) }

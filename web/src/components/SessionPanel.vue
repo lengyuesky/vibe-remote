@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Box, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pin, RefreshCw, SquareTerminal, Wrench } from 'lucide-vue-next'
+import { Box, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pencil, Pin, Plus, RefreshCw, SquareTerminal } from 'lucide-vue-next'
 import { rpc } from '../bridge'
 import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
-import { openSession, show, switchHost } from '../bench'
+import { openSession, quickCreate, show, switchHost } from '../bench'
 import { basename, canChange, controls, copyText, date, prefs, report } from '../ui'
-import { agentNames, piPermissions, type Options, type Session } from '../groups'
+import { agentNames, piPermissions, type Message, type Options, type Session } from '../groups'
+import ToolGroup from './ToolGroup.vue'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
 import AgentOptions from './AgentOptions.vue'
@@ -17,7 +18,17 @@ const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
 const props = defineProps<{ hostId: string; id: string; active: boolean; shell?: boolean }>()
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
-const { messages, terminal, terminalOffset, reset, lastSync, loading, error, sync } = useTrace(props.hostId, props.id)
+const { messages, turns: turnCount, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
+const timeline = computed(() => {
+  const items: { msg: Message; tools?: Message[] }[] = []
+  for (const msg of messages.value) {
+    const previous = items.at(-1)
+    if (msg.role !== 'tool') items.push({ msg })
+    else if (previous?.tools) previous.tools.push(msg)
+    else items.push({ msg, tools: [msg] })
+  }
+  return items
+})
 const scroller = ref<HTMLElement>()
 const content = ref<HTMLElement>()
 const bottom = ref(true)
@@ -32,6 +43,10 @@ const owns = computed(() => s.value && controls(s.value))
 const canManage = computed(() => !!owns.value && connected.value && loaded.value)
 const writable = computed(() => canManage.value && !s.value?.forkPending)
 const canEdit = computed(() => writable.value && s.value?.mode === 'chat' && (s.value.agent === 'codex' || canChange(s.value)))
+const composer = ref<InstanceType<typeof Composer>>()
+const selected = ref<{ msg: Message; seq: number; turns: number }>()
+const rewind = ref(false)
+const rollingBack = ref(false)
 const needsRestart = computed(() => {
   const current = s.value
   if (!current?.pid) return false
@@ -55,6 +70,42 @@ const copyBlocked = computed(() => {
   return ''
 })
 const features = computed(() => Object.entries(s.value?.features || {}).filter(([, list]) => list?.length))
+const canRestore = computed(() => writable.value && trusted.value && composer.value?.canRestore && !working.value && !rollingBack.value)
+const rollbackBlocked = computed(() => {
+  const current = s.value
+  if (!caps.value.includes('rollback')) return '当前智能体或版本不支持原生回退。'
+  if (!current?.nativeId || !selected.value?.msg.turnId) return '只有能确定原生轮次的首条消息可以回退。'
+  if (!canChange(current) || current.queue.length || current.approvals.length) return '请等任务和队列结束后再回退。'
+  if (selected.value.seq !== sequence.value) return '对话已变化，回退前请重新选择消息。'
+  if (selected.value.turns > 100) return '一次最多回退 100 轮对话。'
+  return ''
+})
+function selectMessage(msg: Message) {
+  if (!canRestore.value) return
+  const start = messages.value.findIndex(m => m.id === msg.id)
+  const turns = messages.value.slice(start).filter(m => m.turnId).length
+  selected.value = { msg, seq: sequence.value, turns }
+  rewind.value = false
+}
+async function restoreMessage() {
+  const target = selected.value
+  if (!target || !canRestore.value || !s.value || !composer.value) return
+  if (rewind.value) {
+    if (rollbackBlocked.value) return
+    const accepted = await action('rollback', { messageId: target.msg.id, seq: target.seq })
+    if (!accepted) return
+  }
+  composer.value?.restore(target.msg)
+  selected.value = undefined
+  nextTick(jump)
+}
+// RPC 只表示接入端已受理。原生进程完成并刷新历史之前不能把草稿送进队列。
+watch([rollingBack, () => s.value?.status], ([pending, status]) => {
+  if (!pending || !s.value || !canChange(s.value)) return
+  rollingBack.value = false
+  if (status !== 'idle') report('回退未完成，请检查会话记录再发送。')
+  sync()
+})
 let lastTop = 0
 function jump() {
   const el = scroller.value
@@ -105,11 +156,21 @@ async function action(method: string, args: Record<string, unknown> = {}) {
   more.value = false
   try {
     const result = await updateSession(props.hostId, s.value, method, args)
+    if (method === 'rollback') rollingBack.value = true
     if (method === 'fork') openSession(props.hostId, result)
     if (method === 'update') editing.value = false
     if (method === 'take') await sync()
+    return result
   } catch (reason) { report(reason) }
   finally { working.value = false }
+}
+const creating = ref(false)
+async function newSession() {
+  if (creating.value || !connected.value || !s.value) return
+  creating.value = true
+  try { await quickCreate(props.hostId, s.value.cwd) }
+  catch (reason) { report(reason) }
+  finally { creating.value = false }
 }
 function take() {
   if (s.value?.controller && !confirm('接管后，另一台设备将切换到观察模式。继续？')) return
@@ -137,6 +198,7 @@ function compact() {
 function rollback() {
   const turns = Number(prompt('从原生会话中回退最近几轮对话？', '1'))
   if (!Number.isSafeInteger(turns) || turns <= 0) return
+  if (turns > 100) { report('一次最多回退 100 轮对话。'); return }
   if (confirm('确认回退“' + s.value?.title + '”最近 ' + turns + ' 轮对话？这会改变 CLI 历史，工作目录中的文件会保留。')) action('rollback', { turns })
 }
 function switchMode(current: Session) {
@@ -168,6 +230,10 @@ async function trust() {
       <span class="grow" />
       <Status v-if="connected" :session="s" text />
       <button v-if="!owns && connected" class="btn small" :disabled="working" @click="take"><Hand />{{ s.controller ? '接管' : '取得控制' }}</button>
+      <button v-if="!shell" class="icon quick-create" title="在当前项目新建会话 · 沿用上次配置" aria-label="在当前项目新建会话"
+        :disabled="!connected || creating" @click="newSession">
+        <LoaderCircle v-if="creating" class="spin" /><Plus v-else /><span>新建</span>
+      </button>
       <button class="icon" :disabled="loading || !connected" title="重新同步" aria-label="重新同步" @click="sync"><RefreshCw :class="{ spin: loading }" /></button>
       <div class="more">
         <button class="icon" title="会话操作" aria-label="会话操作" :disabled="working" @click.stop="more = !more"><LoaderCircle v-if="working" class="spin" /><Ellipsis v-else /></button>
@@ -189,7 +255,7 @@ async function trust() {
           <template v-if="s.mode === 'chat' && (caps.includes('compact') || caps.includes('rollback'))">
             <div class="menu-caption">原生会话 · 影响 CLI</div>
             <button v-if="caps.includes('compact')" :disabled="!writable || !s.pid || !s.nativeId || !canChange(s)" @click="compact">压缩上下文</button>
-            <button v-if="caps.includes('rollback')" :disabled="!writable || !s.nativeId || !canChange(s)" @click="rollback">回退对话</button>
+            <button v-if="caps.includes('rollback')" :disabled="!writable || !trusted || !s.nativeId || !canChange(s) || !!s.queue.length || !!s.approvals.length" @click="rollback">回退对话</button>
             <hr class="line" />
           </template>
           <button :disabled="!canManage || !s.pid" class="danger" @click="end">结束进程</button>
@@ -219,9 +285,10 @@ async function trust() {
               <p v-if="!s.nativeId && !s.forkPending">发送第一条消息后启动 {{ agent?.name || s.agent }}</p>
             </template>
           </div>
-          <article v-for="msg of messages" :key="msg.id" :class="msg.role">
-            <details v-if="msg.role === 'reasoning' || msg.role === 'tool'" :open="msg.role === 'tool' ? !prefs.collapseTools : !prefs.collapseThinking">
-              <summary><Wrench v-if="msg.role === 'tool'" /><FlaskConical v-else />{{ msg.title || (msg.role === 'tool' ? '工具调用' : '思考摘要') }}<ChevronDown /></summary>
+          <article v-for="{ msg, tools } of timeline" :key="msg.id" :class="msg.role">
+            <ToolGroup v-if="tools" :tools="tools" @expand="bottom = false" />
+            <details v-else-if="msg.role === 'reasoning'" :open="!prefs.collapseThinking">
+              <summary><FlaskConical /><span class="ellipsis">{{ msg.title || '思考摘要' }}</span><ChevronDown /></summary>
               <pre>{{ msg.text }}</pre>
             </details>
             <template v-else>
@@ -231,11 +298,14 @@ async function trust() {
               <div class="message-meta row" v-if="msg.role !== 'system'">
                 <time class="small muted">{{ date(msg.createdAt) }}</time>
                 <button class="icon" title="复制消息" aria-label="复制消息" @click="copyText(msg.text)"><Copy /></button>
-                <button v-if="msg.role === 'user' && writable && canChange(s)" class="small muted" @click="action('send', { text: msg.text })">重新发送</button>
+                <template v-if="msg.role === 'user' && owns && !s.forkPending">
+                  <button class="small muted row edit-message" :disabled="!canRestore" @click="selectMessage(msg)"><Pencil />编辑</button>
+                  <button v-if="writable && canChange(s)" class="small muted" :disabled="!canRestore" @click="action('send', { text: msg.text })">重新发送</button>
+                </template>
               </div>
             </template>
           </article>
-          <div v-if="s.status === 'running' && connected && !s.forkPending" class="row small muted"><LoaderCircle class="spin" />处理中…</div>
+          <div v-if="s.status === 'running' && connected && !s.forkPending" class="row small muted"><LoaderCircle class="spin" />{{ rollingBack ? '正在回退对话…' : '处理中…' }}</div>
           <ApprovalCard v-for="req in s.approvals" :key="req.id" :host-id="hostId" :session="s" :request="req" :enabled="canManage" />
         </div>
       </div>
@@ -244,12 +314,32 @@ async function trust() {
         <summary class="row"><Box />工具与扩展<ChevronDown /></summary>
         <p v-for="[label, list] of features" :key="label"><strong>{{ label }}</strong> {{ list.join(' · ') }}</p>
       </details>
-      <div v-if="s.usage?.total" class="usage muted small">输入 {{ s.usage.input }} · 输出 {{ s.usage.output }} · {{ s.usage.total }} Token<span v-if="s.usage.context"> / {{ s.usage.context }}</span></div>
-      <Composer v-if="!s.forkPending" :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted" :can-edit="canEdit && !working" @edit="edit" />
+      <div class="usage row muted small">
+        <span class="turn-count">对话 {{ turnCount }} 轮</span>
+        <span v-if="s.usage?.total" class="grow">输入 {{ s.usage.input }} · 输出 {{ s.usage.output }} · {{ s.usage.total }} Token<span v-if="s.usage.context"> / {{ s.usage.context }}</span></span>
+      </div>
+      <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
     </template>
     <TerminalView v-else :host-id="hostId" :session="s" :content="terminal" :offset="terminalOffset" :reset="reset" :active="active" :loaded="loaded" />
   </div>
   <div v-else class="empty"><p>{{ error || (machine?.loading ? '正在同步会话…' : '此会话已不可用') }}</p><button class="btn small" :disabled="!connected || loading" @click="sync">重新同步</button></div>
+  <Modal v-if="selected && s" title="编辑已发消息" :busy="working" @close="selected = undefined">
+    <div class="stack">
+      <div class="box plain edit-preview">{{ selected.msg.text }}</div>
+      <p class="small muted">将原文放回输入框，修改后再手动发送。</p>
+      <p v-if="composer?.hasDraft" class="note warning">这会替换输入框中尚未发送的草稿和附件。</p>
+      <p v-if="rollbackBlocked" class="small muted">{{ rollbackBlocked }}原对话会保留。</p>
+      <template v-else>
+        <label class="check"><input type="checkbox" v-model="rewind" :disabled="working" />回退到这条消息之前</label>
+        <p v-if="rewind" class="note warning">将从原生历史中移除这条消息及之后的对话（共 {{ selected.turns }} 轮），无法撤销。工作目录中的文件不会回退。</p>
+        <p v-else class="small muted">不勾选则保留全部对话，修改后作为新消息发送。</p>
+      </template>
+    </div>
+    <template #actions>
+      <button class="btn" :disabled="working" @click="selected = undefined">取消</button>
+      <button class="btn primary" :disabled="!canRestore || (rewind && !!rollbackBlocked)" @click="restoreMessage">{{ rewind ? '回退并编辑' : '放入输入框' }}</button>
+    </template>
+  </Modal>
   <Modal v-if="editing && s" title="模型与权限" :busy="working" @close="editing = false">
     <div class="stack">
       <AgentOptions :host-id="hostId" :agent="s.agent" :cwd="trusted ? s.cwd : undefined" v-model="options" :models="s.features?.models" :running="!canChange(s)" />
@@ -289,7 +379,11 @@ article > header .agent-icon { background: var(--panel); width: 27px; height: 27
 .message-meta svg { width: 13px; height: 13px; }
 .message-meta time { font-size: 11px; }
 article:hover .message-meta { color: var(--muted); }
-.user .message-meta { justify-content: flex-end; }
+.user .message-meta { justify-content: flex-end; flex-wrap: wrap; }
+.user .message-meta button { flex: none; white-space: nowrap; }
+.user .message-meta .edit-message { gap: 3px; }
+.user .message-meta button:enabled:hover { color: var(--accent); }
+.edit-preview { max-height: min(22dvh, 160px); overflow: auto; font-size: 14px; }
 .system .plain { border-left: 2px solid var(--border); color: var(--muted); font-size: 12px; padding-left: 10px; }
 article details { border-radius: 9px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); }
 summary { display: flex; align-items: center; gap: 8px; color: var(--muted); cursor: pointer; font-size: 12px; overflow-wrap: anywhere; }
@@ -301,7 +395,10 @@ article pre { margin-top: 9px; line-height: 1.65; max-height: 44dvh; overflow: a
 .empty .agent-icon :deep(svg) { width: 30px; height: 30px; }
 .empty .path, .empty h2 { max-width: 100%; overflow-wrap: anywhere; }
 .features, .usage { color: var(--muted); font-size: 11px; margin: 0 auto; max-width: 830px; width: 100%; padding: 3px clamp(16px,3vw,30px); max-height: 90px; overflow: auto; overflow-wrap: anywhere; }
-.usage { text-align: right; }
+.usage { text-align: right; font-variant-numeric: tabular-nums; }
+.turn-count { flex: none; white-space: nowrap; }
+.session-panel { container: session / inline-size; }
+.session-bar .quick-create { width: auto; gap: 3px; padding: 0 8px; color: var(--accent); background: var(--accent-soft); font-size: 12px; }
 .jump { position: relative; }
 .jump button { position: absolute; top: -40px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); }
 .session-panel > .note { border-radius: 0; padding-block: 6px; }
@@ -324,12 +421,18 @@ html[data-touch] .session-bar .more .menu {
   max-width: calc(100cqw - 15px);
 }
 html[data-touch] .copy-session small { white-space: normal; }
-html[data-touch] .message-meta .icon, html[data-touch] .message-meta button { min-height: 38px; min-width: 38px; }
+html[data-touch] .message-meta .icon, html[data-touch] .message-meta button { min-height: 40px; min-width: 40px; }
+html[data-touch] .user .message-meta { gap: 4px; }
+html[data-touch] .user .edit-message { justify-content: center; min-width: 48px; }
 html[data-touch] .features summary { min-height: 36px; }
 html[data-touch] .messages { overflow-anchor: none; }
 @container session (max-width: 500px) {
   .agent-title, .location { display: none; }
   .message-list { padding: 12px; gap: 12px; }
+}
+@container session (max-width: 380px) {
+  .session-bar:has(.btn) .quick-create span, .session-bar .pin { display: none; }
+  .session-bar:has(.btn) .quick-create { min-width: 40px; padding: 0; }
 }
 @container session (max-height: 350px) {
   .features, .usage { display: none; }

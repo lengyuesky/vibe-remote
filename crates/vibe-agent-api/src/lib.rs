@@ -207,13 +207,20 @@ pub struct Answer {
 }
 
 #[derive(Debug)]
+pub struct Revert {
+    pub turns: usize,
+    // 从消息发起时必须与原生历史中的目标轮次相符，不能只按用户消息条数推算。
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug)]
 pub enum Action {
     Send(Input, Options),
     Steer(Input),
     Answer(Answer),
     Interrupt,
     Compact,
-    Revert(usize),
+    Revert(Revert),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +232,14 @@ pub struct Message {
     pub created_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    // 仅标记原生轮次的第一条用户消息，不标记轮内补充。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    // 同一轮追加的输入或分块展示的用户内容不单独计轮。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supplement: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 impl Message {
@@ -235,6 +250,9 @@ impl Message {
             text: clipped(text, 96 * 1024),
             created_at: now(),
             title: None,
+            turn_id: None,
+            supplement: false,
+            attachments: vec![],
         }
     }
     pub fn identified(mut self, id: &str) -> Self {
@@ -305,7 +323,11 @@ pub enum Event {
     Background(String, bool),
     SteerAccepted(Input),
     SteerRejected(Input),
-    Reverted(usize),
+    TurnStarted {
+        message_id: String,
+        turn_id: String,
+    },
+    Reverted(Revert),
     Finished,
     Failed(String),
 }

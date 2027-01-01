@@ -42,7 +42,7 @@ module.exports = async function testUI(browser, status, step) {
       phase: 'unpaired', version, config: null, hostname: '开发主机', history: [],
       tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }, { name: 'pi', path: '/tools/pi' }],
       error: '', working: false, activeTasks: false, tray: true, since: 0, retryAt: 0,
-      update: { auto: true, checking: false, installing: false, version: '', error: '', checkedAt: 0 },
+      update: { auto: true, checking: false, installing: false, ready: false, version: '', error: '', checkedAt: 0 },
     }
     window.pushStateChange = ({ update, ...patch }) => {
       state = { ...state, ...patch, update: { ...state.update, ...update } }
@@ -120,10 +120,18 @@ module.exports = async function testUI(browser, status, step) {
   assert(await ui('save-access').isDisabled())
   await capture('03-permissions')
 
-  step('更新安装仅允许空闲状态，安装中锁定操作')
+  step('在线和重连时可直接安装，保护任务、终端和其他接入端')
   await ui('updates').click()
   await capture('04-updates')
-  for (const phase of ['online', 'retrying', 'stopping', 'busy', 'failed', 'starting']) {
+  assert(await ui('install-update').isDisabled())
+  for (const phase of ['online', 'retrying']) {
+    await send({ phase, activeTasks: false })
+    assert(await ui('install-update').isEnabled())
+    await page.getByText('安装前会自动断开连接，重启后自动重连。').waitFor()
+    await send({ activeTasks: true })
+    assert(await ui('install-update').isDisabled())
+  }
+  for (const phase of ['stopping', 'busy', 'failed', 'starting', 'loading']) {
     await send({ phase, activeTasks: false })
     assert(await ui('install-update').isDisabled())
   }
@@ -143,9 +151,19 @@ module.exports = async function testUI(browser, status, step) {
   await ui('check-update').click()
   await send({ update: { checking: false, checkedAt: Date.now(), version: '9.8.8' } })
   assert.match(await ui('update-status').innerText(), /发现新版本 v9\.8\.8/)
+  await send({ phase: 'online' })
   await ui('install-update').click()
   assert.deepEqual(await requests('install-update'), [{ method: 'install-update', payload: null }])
-  assert.match(await ui('update-status').innerText(), /正在下载并校验安装包/)
+  assert.deepEqual(await requests('stop'), [])
+  assert.match(await ui('update-status').innerText(), /正在下载并校验安装包.*自动重连/)
+  await ui('overview').click()
+  assert(await ui('stop').isDisabled())
+  await send({ activeTasks: true, update: { ready: true } })
+  assert(await ui('stop').isEnabled())
+  await ui('updates').click()
+  assert.match(await ui('update-status').innerText(), /等待任务和终端结束/)
+  await send({ activeTasks: false })
+  assert.match(await ui('update-status').innerText(), /正在断开连接.*自动重连/)
   assert(await ui('check-update').isDisabled())
   assert(await ui('auto-update').isDisabled())
   assert.equal(await ui('install-update').count(), 0)

@@ -14,11 +14,14 @@ async function run(action: 'install' | 'check' | 'auto') {
   busy.value = true
   try {
     if (action === 'install') {
-      if (!confirm('确认安装 ' + update.value?.version + ' 并重启程序？')) return
-      await installUpdate(props.hostId)
-      alertUser('已发出安装请求')
+      const version = update.value?.version
+      if (!version || !confirm(`确认安装 ${version} 并重启${props.hostId ? '这台主机的客户端' : '服务端'}？`)) return
+      const accepted = await installUpdate(props.hostId, version)
+      if (props.hostId) result.value = undefined
+      alertUser(accepted?.note || '已发出安装请求')
     } else {
       if (action === 'auto') await autoUpdate(!update.value?.auto, props.hostId)
+      if (props.hostId) result.value = undefined
       result.value = await checkUpdate(props.hostId)
     }
   } catch (err) { report(err) }
@@ -27,7 +30,7 @@ async function run(action: 'install' | 'check' | 'auto') {
 </script>
 <template>
   <div class="stack update">
-    <div class="row spread wrap"><strong>{{ hostId ? '接入端' : '服务端' }} {{ update?.current || version }}</strong><button class="btn small" :disabled="!ready" @click="run('check')"><RefreshCw :class="{ spin: busy }" />检查更新</button></div>
+    <div class="row spread wrap"><strong>{{ hostId ? '客户端更新' : '服务端' }} {{ update?.current || version }}</strong><button class="btn small" :disabled="!ready" @click="run('check')"><RefreshCw :class="{ spin: busy }" />检查更新</button></div>
     <template v-if="update">
       <div class="muted small">{{ update.available ? '发现新版本 ' + update.version : (update.note || '当前已是最新版本') }}</div>
       <p class="small muted" v-if="update.source">更新来源 {{ update.source }}</p>

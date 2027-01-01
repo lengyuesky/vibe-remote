@@ -7,7 +7,7 @@ use std::{env, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::oneshot,
+    sync::mpsc,
 };
 use url::Url;
 
@@ -132,19 +132,25 @@ pub fn open(url: &str) -> bool {
     cmd.arg(url).spawn().is_ok()
 }
 
+pub enum Control {
+    Stop,
+    Update,
+    UpdateReply(u64, Value),
+}
+
 pub fn launch(
     dir: PathBuf,
     mut request: Value,
     url: Option<String>,
     proxy: Proxy,
-) -> oneshot::Sender<()> {
-    let (stop, mut cancel) = oneshot::channel();
+) -> mpsc::UnboundedSender<Control> {
+    let (control, mut commands) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let result = async {
             if let Some(url) = url {
                 tokio::select! {
                     biased;
-                    _ = &mut cancel => return Ok(()),
+                    _ = commands.recv() => return Ok(()),
                     route = route(&url) => request["proxy"] = json!(route?),
                 }
             }
@@ -155,7 +161,7 @@ pub fn launch(
                 "VIBE_UPDATE_URL",
                 "VIBE_UPDATE_PUBLIC_KEY",
                 "VIBE_RESTART",
-                "VIBE_DESKTOP_RESTART",
+                super::updates::RESTART,
             ] {
                 command.env_remove(name);
             }
@@ -175,7 +181,7 @@ pub fn launch(
             let frame = format!("{request}\n");
             tokio::select! {
                 biased;
-                _ = &mut cancel => return Ok(()),
+                _ = commands.recv() => return Ok(()),
                 result = input.write_all(frame.as_bytes()) => result?,
             }
             let read = async {
@@ -190,20 +196,32 @@ pub fn launch(
                 Ok(())
             };
             tokio::pin!(read);
-            tokio::select! {
-                result = &mut read => result,
-                _ = cancel => {
-                    // 保留已写入的配对状态，但不再处理迟到的上线事件。
-                    drop(input);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
-                    Ok(())
+            loop {
+                tokio::select! {
+                    result = &mut read => return result,
+                    command = commands.recv() => match command {
+                        Some(Control::UpdateReply(id, result)) => {
+                            let reply = json!({"action":"updatereply", "id":id, "result":result});
+                            input.write_all(format!("{reply}\n").as_bytes()).await?;
+                        }
+                        Some(Control::Update) => {
+                            // 不关闭管道或强杀进程，由接入端确认空闲并自行退出。
+                            input.write_all(b"{\"action\":\"update\"}\n").await?;
+                        }
+                        Some(Control::Stop) | None => {
+                            // 保留已写入的配对状态，但不再处理迟到的上线事件。
+                            drop(input);
+                            let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
         .await;
         let _ = proxy.send_event(Event::Finished(result));
     });
-    stop
+    control
 }
 
 #[cfg(test)]

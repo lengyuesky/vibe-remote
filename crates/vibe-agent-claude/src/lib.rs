@@ -372,8 +372,9 @@ fn messages(frame: &Value) -> Vec<Message> {
         return vec![Message::new(role, text).identified(str_at(frame, "uuid"))];
     }
     let mut messages = vec![];
+    let mut seen_user = false;
     for block in array(content) {
-        let message = match str_at(block, "type") {
+        let mut message = match str_at(block, "type") {
             "text" => Message::new(role, str_at(block, "text")),
             "tool_use" => {
                 Message::new("tool", &block["input"].to_string()).title(str_at(block, "name"))
@@ -399,6 +400,10 @@ fn messages(frame: &Value) -> Vec<Message> {
             _ => continue,
         };
         if !message.text.is_empty() {
+            if message.role == "user" {
+                message.supplement = seen_user;
+                seen_user = true;
+            }
             messages.push(message);
         }
     }

@@ -252,7 +252,10 @@ fn exchange(first: &Path, second: &Path) -> Result<()> {
     Ok(())
 }
 
-fn replace(root: &Path, stage: tempfile::TempDir) -> Result<Child> {
+pub const RESTART: &str = "VIBE_DESKTOP_RESTART";
+pub const RECONNECT: &str = "reconnect";
+
+fn replace(root: &Path, stage: tempfile::TempDir, reconnect: bool) -> Result<Child> {
     let current = root.join(PACKAGE);
     let next = stage.path().join(PACKAGE);
     #[cfg(unix)]
@@ -271,7 +274,7 @@ fn replace(root: &Path, stage: tempfile::TempDir) -> Result<Child> {
         backup
     };
     let error = match Command::new(root.join(BINARY))
-        .env("VIBE_DESKTOP_RESTART", "1")
+        .env(RESTART, if reconnect { RECONNECT } else { "1" })
         .spawn()
     {
         Ok(child) => return Ok(child),
@@ -304,8 +307,36 @@ pub fn packaged() -> bool {
     current_root().is_ok()
 }
 
-/// 调用方须保持数据目录锁并禁止连接，成功后立即退出让新实例接管。
-pub async fn install(release: Release) -> Result<()> {
+pub fn report(result: &Result<Option<Release>>) -> serde_json::Value {
+    use serde_json::json;
+    match result {
+        Err(error) => json!({"error":error.to_string()}),
+        Ok(None) => json!({"current":VERSION,"available":false}),
+        Ok(Some(release)) => json!({
+            "current":VERSION, "available":true, "version":release.version,
+            "source":"GitHub 稳定版（桌面客户端）",
+            "note":"安装前自动断开，重启后自动重连。运行中的任务和终端不会被强制关闭。"
+        }),
+    }
+}
+
+pub struct Prepared {
+    root: PathBuf,
+    stage: tempfile::TempDir,
+}
+
+impl Prepared {
+    /// 接入端退出后重新争用目录锁，防止其他接入端已接管数据目录。
+    pub fn install(self, dir: &Path, reconnect: bool) -> Result<()> {
+        let _guard =
+            vibe_protocol::lock_dir(dir).context("无法锁定接入端目录，请停止其他接入端后重试")?;
+        // 新版等待当前窗口锁释放，旧进程不能在这里等待新版退出。
+        replace(&self.root, self.stage, reconnect).map(drop)
+    }
+}
+
+/// 下载、解压和自检期间不动当前应用，也不需要中断连接。
+pub async fn prepare(release: Release) -> Result<Prepared> {
     let root = current_root()?;
     // 在只读卷上直接提示手动更新，避免每次自动检查都下载整个应用。
     let stage = tempfile::tempdir_in(&root).context("当前安装目录不可写，请手动更新")?;
@@ -316,8 +347,7 @@ pub async fn install(release: Release) -> Result<()> {
     );
     let bytes = release.download().await?;
     unpack(stage.path(), &bytes, &release.version).await?;
-    // 新版等待当前窗口锁释放，旧进程不能在这里等待新版退出。
-    replace(&root, stage).map(drop)
+    Ok(Prepared { root, stage })
 }
 
 #[cfg(test)]

@@ -39,8 +39,22 @@ const editing = computed(() => view.value === 'pair' || (!config.value && !!stat
   (view.value === 'permissions' && !!config.value && (shell.value !== config.value.shell ||
     JSON.stringify(roots.value) !== JSON.stringify(config.value.roots))))
 watch(editing, value => desktop.editing(value))
+const connected = computed(() => phase.value === 'online' || phase.value === 'retrying')
+const stopDisabled = computed(() => phase.value === 'stopping' ||
+  (update.value?.installing && !(update.value.ready && state.value?.activeTasks)))
+const installHint = computed(() => {
+  if (editing.value) return '请先完成或取消正在编辑的设置。'
+  if (state.value?.activeTasks) return '请先结束正在运行的任务和终端。'
+  if (phase.value === 'busy') return '请先停止其他接入端，再刷新状态。'
+  if (connected.value) return '安装前会自动断开连接，重启后自动重连。'
+  return '安装完成后，桌面版将自动重启。'
+})
 const updateStatus = computed(() => {
   const u = update.value
+  if (u?.ready && state.value?.activeTasks) return '等待任务和终端结束后自动安装…'
+  if (u?.ready && connected.value) return '正在断开连接，重启后将自动重连…'
+  if (u?.ready) return '正在安装更新，完成后将自动重启…'
+  if (u?.installing && connected.value) return '正在下载并校验安装包，安装后将自动重连…'
   if (u?.installing) return '正在下载并校验安装包，完成后将自动重启…'
   if (u?.checking) return '正在检查更新…'
   if (u?.error) return u.error
@@ -246,15 +260,15 @@ function time(value: number) {
               <label class="row">
                 <Download/>
                 <span class="grow"><strong>自动更新</strong>
-                  <small>启动时和每 6 小时检查 GitHub 稳定版。空闲时自动安装并重启，连接期间只提示。</small>
+                  <small>启动时和每 6 小时检查 GitHub 稳定版。任务和终端结束后自动安装，重启后恢复原连接。</small>
                 </span>
                 <input type="checkbox" role="switch" aria-label="自动更新" class="toggle" data-testid="auto-update"
                   :checked="update.auto" :disabled="update.installing" @change="perform(() => desktop.autoUpdate(!update!.auto))">
               </label>
             </div>
             <div v-if="update.version && !update.installing" class="row actions">
-              <p class="grow">{{ editing ? '请先完成或取消正在编辑的设置。' : state.activeTasks ? '请先结束任务和终端，再断开连接。' : running || phase === 'busy' ? '断开接入端连接后即可安装。' : '安装完成后，桌面版将自动重启。' }}</p>
-              <button class="button primary" data-testid="install-update" :disabled="locked || editing || update.checking || state.activeTasks || !['idle', 'unpaired'].includes(phase)"
+              <p class="grow">{{ installHint }}</p>
+              <button class="button primary" data-testid="install-update" :disabled="locked || editing || update.checking || state.activeTasks || !(connected || ['idle', 'unpaired'].includes(phase))"
                 @click="perform(desktop.installUpdate)">安装并重启</button>
             </div>
           </template>
@@ -281,7 +295,7 @@ function time(value: number) {
             </section>
             <div v-if="phase !== 'idle'" class="row info">
               <CircleHelp/>{{ phase === 'busy' ? '其他接入端正在运行，请停止后在概览中刷新。' : '先断开连接，再修改访问权限。' }}
-              <button v-if="running" class="link" :disabled="phase === 'stopping'" @click="perform(desktop.stop)">断开连接</button>
+              <button v-if="running" class="link" :disabled="stopDisabled" @click="perform(desktop.stop)">断开连接</button>
             </div>
             <AccessEditor v-model:roots="roots" v-model:shell="shell" :disabled="!canEdit" @error="localError = $event"/>
             <p v-if="config.programs.length">保留命令行版登记的额外程序：{{ config.programs.join('、') }}</p>
@@ -317,7 +331,7 @@ function time(value: number) {
             <div class="row actions">
               <button type="button" v-if="config && !running" class="button" @click="navigate('overview')">取消</button>
               <span class="grow"/>
-              <button type="button" v-if="running" class="button" :disabled="phase === 'stopping'" @click="perform(desktop.stop)">取消连接</button>
+              <button type="button" v-if="running" class="button" :disabled="stopDisabled" @click="perform(desktop.stop)">取消连接</button>
               <button type="submit" data-testid="pair-submit" class="button primary" :disabled="!preview || !roots.length || !name.trim() || locked || running">
                 <LoaderCircle class="spin" v-if="running"/>{{ running ? '正在配对' : '配对并连接' }}<ArrowRight v-if="!running"/>
               </button>
@@ -337,7 +351,7 @@ function time(value: number) {
                 <p>{{ summary }}</p>
                 <button v-if="phase === 'busy'" class="button primary" data-testid="refresh" :disabled="locked" @click="perform(desktop.refresh)"><RefreshCw/>刷新状态</button>
                 <button v-else-if="phase === 'idle'" class="button primary" data-testid="start" :disabled="locked" @click="perform(desktop.start)"><Play/>开始连接</button>
-                <button v-else class="button" data-testid="stop" :disabled="phase === 'stopping'" @click="perform(desktop.stop)"><Pause/>断开连接</button>
+                <button v-else class="button" data-testid="stop" :disabled="stopDisabled" @click="perform(desktop.stop)"><Pause/>断开连接</button>
               </div>
               <LinkArt/>
             </section>

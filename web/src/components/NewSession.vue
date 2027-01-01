@@ -2,10 +2,10 @@
 import { computed, ref, watch } from 'vue'
 import { AlertTriangle, Check, FolderPlus, LoaderCircle, MessageSquare, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { activeHosts, machines, loadProjects } from '../catalog'
-import { openSession, show, switchHost, view } from '../bench'
+import { createProjectSession, openSession, presetKey, show, switchHost, view, type SessionPreset } from '../bench'
 import { piPermissions, type Options, type Session } from '../groups'
-import { rpc } from '../bridge'
-import { errorText, prefs } from '../ui'
+import { cache, cached, rpc, state } from '../bridge'
+import { errorText, prefs, report } from '../ui'
 import AgentIcon from './AgentIcon.vue'
 import AgentOptions from './AgentOptions.vue'
 import Modal from './Modal.vue'
@@ -14,17 +14,21 @@ const path = ref(view.cwd)
 const machine = computed(() => machines[hostId.value])
 const project = computed(() => machine.value?.projects.find(p => p.path === path.value))
 const available = computed(() => machine.value?.agents?.filter(a => a.available) || [])
+const previous = ref<SessionPreset>()
+const restoring = ref(false)
+let currentKey = ''
 const preferredAgent = prefs.defaultAgent
 const selectedAgent = ref('')
-// 自动回退不算手动选择，切换主机或检测完成后仍优先采用首选智能体。
+// 手动选择和账号指定的智能体优先；不可用时再回退，不改写任何偏好。
 const agent = computed(() => {
   const list = available.value
   return list.find(a => a.id === selectedAgent.value) || list.find(a => a.id === preferredAgent) ||
-    list.find(a => a.capabilities.includes('chat')) || list[0]
+    list.find(a => a.id === previous.value?.agent) || list.find(a => a.capabilities.includes('chat')) || list[0]
 })
 const agentId = computed(() => agent.value?.id || '')
 const canChat = computed(() => !!agent.value?.capabilities.includes('chat'))
-const mode = ref<'chat'|'terminal'>('chat')
+const canTerminal = computed(() => !!agent.value?.capabilities.includes('terminal'))
+const mode = ref<Session['mode']>('chat')
 const title = ref('')
 const options = ref<Options>({})
 const expanded = ref(false)
@@ -33,26 +37,51 @@ const busy = ref(false)
 const error = ref('')
 const others = computed(() => machine.value?.sessions.filter(s => s.cwd === path.value && (s.status === 'running' || s.approvals.length > 0)) || [])
 watch(hostId, () => { path.value = machine.value?.projects.find(p => !p.missing)?.path || '' })
-watch([path, hostId], () => { trusted.value = false; error.value = ''; options.value = {} })
-watch([agentId, canChat], () => { mode.value = canChat.value ? 'chat' : 'terminal'; options.value = {} }, { immediate: true })
+watch([hostId, path, () => state.accountId || state.id], async ([host, cwd, profile], _, onCleanup) => {
+  trusted.value = false
+  error.value = ''
+  previous.value = undefined
+  currentKey = ''
+  restoring.value = !!(profile && host && cwd)
+  if (!restoring.value) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const key = await presetKey(profile, host, cwd)
+    if (stale) return
+    currentKey = key
+    const saved = await cached<SessionPreset>(key)
+    if (!stale && saved) previous.value = saved
+  } catch {
+    // 无法读取本地记录时仍可按原生默认值新建。
+  } finally {
+    if (!stale) restoring.value = false
+  }
+}, { immediate: true })
+watch([hostId, path, agentId, canChat, canTerminal, previous], () => {
+  const saved = previous.value?.agent === agentId.value ? previous.value : undefined
+  mode.value = !canChat.value || (saved?.mode === 'terminal' && canTerminal.value) ? 'terminal' : 'chat'
+  options.value = saved?.mode === 'chat' && canChat.value ? { ...saved.options } : {}
+}, { immediate: true })
 watch(mode, () => { expanded.value = false })
 function addProject() { switchHost(hostId.value); show('project') }
 async function submit() {
-  if (!agent.value || !project.value || busy.value) return
+  if (!agent.value || !project.value || project.value.missing || busy.value || restoring.value) return
   error.value = ''
   busy.value = true
+  const host = hostId.value, cwd = path.value, key = currentKey
+  const preset: SessionPreset = {
+    agent: agentId.value, mode: mode.value, options: mode.value === 'chat' ? { ...options.value } : {},
+  }
   try {
     if (!project.value.trusted) {
       if (!trusted.value) return
-      await rpc(hostId.value, 'project.trust', { path: path.value })
-      await loadProjects(hostId.value)
+      await rpc(host, 'project.trust', { path: cwd })
+      await loadProjects(host)
     }
-    const s = await rpc<Session>(hostId.value, 'session.create', {
-      agent: agentId.value, cwd: path.value, mode: mode.value,
-      title: title.value.trim() || undefined, options: mode.value === 'chat' ? options.value : {},
-      cols: 96, rows: 28,
-    })
-    openSession(hostId.value, s)
+    const s = await createProjectSession(host, cwd, preset, title.value)
+    if (key) await cache(key, preset).catch(() => report('会话已创建，但未能保存本次配置'))
+    openSession(host, s)
   } catch (err) { error.value = errorText(err) }
   finally { busy.value = false }
 }
@@ -60,7 +89,7 @@ async function submit() {
 <template>
   <Modal title="新建会话" :busy="busy" :width="540" @close="show('')">
     <form id="create-session" class="stack" @submit.prevent="submit">
-      <fieldset class="stack" :disabled="busy">
+      <fieldset class="stack" :disabled="busy || restoring">
         <div class="form-grid">
           <label class="field">主机<select class="control" v-model="hostId"><option v-for="h of activeHosts" :key="h.id" :value="h.id">{{ h.name }}</option></select></label>
           <label class="field">项目目录
@@ -77,7 +106,7 @@ async function submit() {
         <p v-if="!available.length && !machine?.loading" class="note warning">这台主机暂无可用的 Agent。请在设备管理中检测安装环境。</p>
         <div class="switches" v-if="agent">
           <button type="button" class="row" :class="{ active: mode === 'chat' }" :disabled="!canChat" @click="mode = 'chat'"><MessageSquare />聊天</button>
-          <button type="button" class="row" :class="{ active: mode === 'terminal' }" :disabled="!agent.capabilities.includes('terminal')" @click="mode = 'terminal'"><SquareTerminal />{{ agent.id === 'shell' ? '普通终端' : '原生终端' }}</button>
+          <button type="button" class="row" :class="{ active: mode === 'terminal' }" :disabled="!canTerminal" @click="mode = 'terminal'"><SquareTerminal />{{ agent.id === 'shell' ? '普通终端' : '原生终端' }}</button>
         </div>
         <label class="field">会话名称<input v-model="title" class="control" maxlength="120" placeholder="可选" /></label>
         <details v-if="mode === 'chat' && agent" @toggle="expanded = ($event.target as HTMLDetailsElement).open">
@@ -97,7 +126,7 @@ async function submit() {
     </form>
     <template #actions>
       <button class="btn" :disabled="busy" @click="show('')">取消</button>
-      <button class="btn primary" type="submit" form="create-session" :disabled="busy || !agent || !project || project.missing || (!project.trusted && !trusted)"><LoaderCircle class="spin" v-if="busy" />{{ mode === 'chat' ? '创建会话' : '启动终端' }}</button>
+      <button class="btn primary" type="submit" form="create-session" :disabled="busy || restoring || !agent || !project || project.missing || (!project.trusted && !trusted)"><LoaderCircle class="spin" v-if="busy" />{{ mode === 'chat' ? '创建会话' : '启动终端' }}</button>
     </template>
   </Modal>
 </template>
