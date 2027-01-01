@@ -37,9 +37,9 @@ docker compose logs -f vibe-server
 
 默认地址为 `http://127.0.0.1:8787`，仅限本机访问。要用手机或其他电脑访问，请先配置 HTTPS 反向代理，并在最终站点完成初始化。[反向代理示例](docs/deployment.md#https-和-wss)
 
-打开日志中最新一条带 `#setup=` 的一次性链接，设置管理员密码。按 `Ctrl+C` 退出日志，服务端会继续在后台运行。
+打开日志中最新一条带 `#setup=` 的一次性链接，确认管理员用户名（默认 `admin`）并设置密码。按 `Ctrl+C` 退出日志，服务端会继续在后台运行。
 
-管理员可在「偏好设置」里[开启双重验证](docs/workbench.md#双重验证)，用验证器应用保护后续登录。默认关闭。
+管理员可在「偏好设置」里[创建普通账号](docs/workbench.md#账号与浏览器授权)。每个账号均可单独[开启双重验证](docs/workbench.md#双重验证)，默认关闭。
 
 Compose 将账号和设备授权保存在 `data` 卷中。后续在原部署目录管理服务，以便复用该卷。[修改端口、固定版本与更新](docs/deployment.md#docker-compose) · [从源码构建](docs/deployment.md#从源码构建)
 

@@ -3,10 +3,11 @@ use anyhow::{Context, Result, bail, ensure};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
 use constant_time_eq::constant_time_eq;
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -14,13 +15,24 @@ use totp_rs::{Builder, Secret, Totp};
 use vibe_protocol::{digest, now, save_private};
 use zeroize::Zeroizing;
 
+#[derive(Debug)]
+pub struct TwoFactorRequired;
+
+impl std::fmt::Display for TwoFactorRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("请输入动态验证码或恢复码")
+    }
+}
+
+impl std::error::Error for TwoFactorRequired {}
+
 pub struct TwoFactor {
     key_file: PathBuf,
-    pending: Option<Pending>,
+    pending: HashMap<String, Pending>,
 }
 
 struct Pending {
-    login: String,
+    account_id: String,
     expires: i64,
     totp: Totp,
 }
@@ -61,27 +73,32 @@ impl TwoFactor {
     pub fn new(dir: &Path) -> Self {
         Self {
             key_file: dir.join("two-factor.key"),
-            pending: None,
+            pending: HashMap::new(),
         }
     }
     pub fn expire(&mut self, ts: i64) {
-        if self.pending.as_ref().is_some_and(|p| p.expires <= ts) {
-            self.pending = None;
-        }
+        self.pending.retain(|_, p| p.expires > ts);
     }
     pub fn cancel(&mut self, login: &str) {
-        if self.pending.as_ref().is_some_and(|p| p.login == login) {
-            self.pending = None;
-        }
+        self.pending.remove(login);
+    }
+    pub fn cancel_account(&mut self, account_id: &str) {
+        self.pending.retain(|_, p| p.account_id != account_id);
     }
 
-    fn start(&mut self, login: &str, origin: &str) -> Result<Value> {
+    fn start(
+        &mut self,
+        login: &str,
+        account_id: &str,
+        username: &str,
+        origin: &str,
+    ) -> Result<Value> {
         let site = url::Url::parse(origin)?;
         let host = site.host_str().context("站点地址无效")?.replace(':', "-");
         // Distinguish independent sites on one host without putting ':' in the OTP label.
         let account = match site.port() {
-            Some(port) => format!("admin@{host} ({port})"),
-            None => format!("admin@{host}"),
+            Some(port) => format!("{username}@{host} ({port})"),
+            None => format!("{username}@{host}"),
         };
         let totp = Builder::new()
             .with_secret(random::<20>())
@@ -91,11 +108,14 @@ impl TwoFactor {
         let expires = now() + 300_000;
         let response =
             json!({"secret":totp.secret().to_base32(),"uri":totp.to_url()?,"expires":expires});
-        self.pending = Some(Pending {
-            login: login.into(),
-            expires,
-            totp,
-        });
+        self.pending.insert(
+            login.into(),
+            Pending {
+                account_id: account_id.into(),
+                expires,
+                totp,
+            },
+        );
         Ok(response)
     }
 
@@ -107,11 +127,11 @@ impl TwoFactor {
         Ok(XChaCha20Poly1305::new_from_slice(&key)?)
     }
 
-    fn enable(&self, tx: &Transaction, login: &str, code: &str) -> Result<Value> {
+    fn enable(&self, tx: &Transaction, login: &str, account_id: &str, code: &str) -> Result<Value> {
         let pending = self
             .pending
-            .as_ref()
-            .filter(|p| p.login == login && p.expires > now())
+            .get(login)
+            .filter(|p| p.account_id == account_id && p.expires > now())
             .context("绑定已过期，请重新输入密码开始绑定")?;
         ensure!(is_totp(code), "请输入 6 位动态验证码");
         let last_step = pending
@@ -119,8 +139,14 @@ impl TwoFactor {
             .check(code, now() as u64 / 1000)
             .context("动态验证码错误，请核对时间后再试")?;
         let nonce = random::<24>();
+        // Don't replace a missing shared key while another account still needs it.
+        let first: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM users WHERE two_factor IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
         let encrypted_secret = self
-            .cipher(true)
+            .cipher(first)
             .context("无法保存双重验证密钥，请检查服务端数据目录")?
             .encrypt(&nonce.into(), pending.totp.secret().as_bytes())?;
         let codes: Vec<_> = (0..8).map(|_| recovery_code()).collect();
@@ -130,28 +156,25 @@ impl TwoFactor {
             last_step,
             recovery_hashes: codes.iter().map(|c| recovery_hash(c)).collect(),
         };
-        tx.execute(
-            "INSERT INTO settings VALUES('two_factor',?)",
-            [serde_json::to_string(&factor)?],
+        let changed = tx.execute(
+            "UPDATE users SET two_factor=? WHERE id=? AND two_factor IS NULL",
+            [serde_json::to_string(&factor)?.as_str(), account_id],
         )?;
+        ensure!(changed == 1, "双重验证已开启");
         Ok(json!({"recoveryCodes":codes}))
     }
 
-    // Return false only when the site has never enabled 2FA or explicitly disabled it.
-    pub fn verify(&self, tx: &Transaction, code: &str) -> Result<bool> {
-        let row: Option<String> = tx
-            .query_row(
-                "SELECT value FROM settings WHERE name='two_factor'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+    // A missing account must fail, only an explicit NULL means no second factor.
+    pub fn verify(&self, tx: &Transaction, account_id: &str, code: &str) -> Result<bool> {
+        let row: Option<String> = tx.query_row(
+            "SELECT two_factor FROM users WHERE id=?",
+            [account_id],
+            |r| r.get(0),
+        )?;
         let Some(row) = row else { return Ok(false) };
         let mut factor: Factor = serde_json::from_str(&row).context("双重验证配置异常")?;
-        ensure!(
-            !code.is_empty() && code.len() <= 64,
-            "请输入动态验证码或恢复码"
-        );
+        ensure!(!code.is_empty(), TwoFactorRequired);
+        ensure!(code.len() <= 64, "验证码或恢复码过长");
         if is_totp(code) {
             let secret = self
                 .cipher(false)
@@ -175,14 +198,22 @@ impl TwoFactor {
             factor.recovery_hashes.swap_remove(position);
         }
         tx.execute(
-            "UPDATE settings SET value=? WHERE name='two_factor'",
-            [serde_json::to_string(&factor)?],
+            "UPDATE users SET two_factor=? WHERE id=?",
+            [serde_json::to_string(&factor)?.as_str(), account_id],
         )?;
         Ok(true)
     }
 }
 
 impl Store {
+    pub fn has_two_factor(&self, account_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT two_factor IS NOT NULL FROM users WHERE id=?",
+            [account_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn configure_two_factor(
         &mut self,
         action: &str,
@@ -190,25 +221,33 @@ impl Store {
         origin: &str,
         code: &str,
     ) -> Result<Value> {
-        if action != "2fa-disable" {
-            ensure!(self.setting("two_factor")?.is_none(), "双重验证已开启");
-        }
+        let user = self.user(login)?;
+        let account_id = user.account_id.as_str();
         if action == "2fa-start" {
-            return self.two_factor.start(login, origin);
+            ensure!(!self.has_two_factor(account_id)?, "双重验证已开启");
+            return self
+                .two_factor
+                .start(login, account_id, &user.username, origin);
         }
         let tx = self.db.transaction()?;
         let response = match action {
-            "2fa-enable" => self.two_factor.enable(&tx, login, code)?,
+            "2fa-enable" => self.two_factor.enable(&tx, login, account_id, code)?,
             "2fa-disable" => {
-                ensure!(self.two_factor.verify(&tx, code)?, "双重验证未开启");
-                tx.execute("DELETE FROM settings WHERE name='two_factor'", [])?;
+                ensure!(
+                    self.two_factor.verify(&tx, account_id, code)?,
+                    "双重验证未开启"
+                );
+                tx.execute("UPDATE users SET two_factor=NULL WHERE id=?", [account_id])?;
                 json!({"ok":true})
             }
             _ => bail!("未知的双重验证操作"),
         };
-        tx.execute("DELETE FROM logins WHERE hash != ?", [login])?;
+        tx.execute(
+            "DELETE FROM logins WHERE hash != ? AND browser IN (SELECT id FROM devices WHERE user_id=?)",
+            [login, account_id],
+        )?;
         tx.commit()?;
-        self.two_factor.pending = None;
+        self.two_factor.cancel_account(account_id);
         self.close_invalid();
         self.changed();
         Ok(response)

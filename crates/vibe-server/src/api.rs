@@ -1,6 +1,7 @@
 use crate::{
     App,
     store::{Store, User},
+    two_factor::TwoFactorRequired,
 };
 use anyhow::{Context, Result, bail, ensure};
 use argon2::{
@@ -52,6 +53,17 @@ fn name(v: &Value) -> Result<&str> {
     );
     Ok(value)
 }
+fn username(v: &Value) -> Result<&str> {
+    let value = field(v, "username")?.trim();
+    ensure!(
+        (1..=32).contains(&value.chars().count())
+            && value
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "用户名应为 1 到 32 个字符，只能包含字母、数字、点、下划线或短横线"
+    );
+    Ok(value)
+}
 fn key(input: &Value) -> Result<&str> {
     let key = field(input, "key")?;
     ensure!(B64.decode(key)?.len() == 32, "请使用有效的设备身份");
@@ -91,11 +103,13 @@ pub async fn http(
             }
             response
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":err.to_string()})),
-        )
-            .into_response(),
+        Err(err) => {
+            let mut data = json!({"error":err.to_string()});
+            if action == "login" && err.is::<TwoFactorRequired>() {
+                data["twoFactorRequired"] = json!(true);
+            }
+            (StatusCode::BAD_REQUEST, Json(data)).into_response()
+        }
     };
     response
         .headers_mut()
@@ -118,20 +132,42 @@ async fn dispatch(
         let cookie = authenticate(app, action == "setup", input).await?;
         return Ok((json!({"ok":true}), Some(cookie)));
     }
-    if matches!(action, "2fa-start" | "2fa-enable" | "2fa-disable") {
-        let current = {
+    if action == "create-user" {
+        let name = username(&input)?;
+        {
             let mut s = app.lock();
             s.user(&hash)?.require_admin()?;
-            s.attempt("2fa", 10)?;
-            s.setting("password")?.context("请先完成初始化")?
+            s.attempt("create-user", 10)?;
+        }
+        let encoded = password_hash(&input, None).await?;
+        let s = app.lock();
+        ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
+        s.user(&hash)?.require_admin()?;
+        let created = s.db.execute(
+            "INSERT INTO users(id,username,password) VALUES(?,?,?) ON CONFLICT(username) DO NOTHING",
+            params![id(), name, encoded],
+        )?;
+        ensure!(created == 1, "用户名已存在");
+        return Ok((json!({"ok":true}), None));
+    }
+    if matches!(action, "2fa-start" | "2fa-enable" | "2fa-disable") {
+        let account_id = {
+            let mut s = app.lock();
+            let user = s.user(&hash)?;
+            s.attempt(format!("2fa:{}", user.account_id), 10)?;
+            user.account_id
         };
         // Confirmation is bound to the login that just verified the password.
         if action != "2fa-enable" {
+            let current = app.lock().db.query_row(
+                "SELECT password FROM users WHERE id=?",
+                [&account_id],
+                |row| row.get(0),
+            )?;
             password_hash(&input, Some(current)).await?;
         }
         let mut s = app.lock();
         ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
-        s.user(&hash)?.require_admin()?;
         let code = input["code"].as_str().unwrap_or_default().trim();
         let result = s.configure_two_factor(action, &hash, &app.origin, code)?;
         return Ok((result, None));
@@ -158,10 +194,9 @@ async fn dispatch(
             let mut state = if let Ok(user) = s.user(&hash) {
                 s.state(&user)?
             } else {
-                let setup = s.setting("password")?.is_none();
+                let setup = !s.initialized()?;
                 json!({"phase":if setup{"setup"}else{"login"},"version":VERSION})
             };
-            state["twoFactor"] = json!(s.setting("two_factor")?.is_some());
             state["protocol"] = json!({
                 "min":vibe_protocol::MIN_PROTOCOL,
                 "max":vibe_protocol::PROTOCOL,
@@ -229,7 +264,7 @@ async fn password_hash(v: &Value, existing: Option<String>) -> Result<String> {
                     password.as_bytes(),
                     &PasswordHash::new(&encoded).map_err(|_| anyhow::anyhow!("账户状态异常"))?,
                 )
-                .map_err(|_| anyhow::anyhow!("登录密码错误"))?;
+                .map_err(|_| anyhow::anyhow!("用户名或密码错误"))?;
             Ok(encoded)
         } else {
             argon
@@ -242,11 +277,17 @@ async fn password_hash(v: &Value, existing: Option<String>) -> Result<String> {
 }
 
 async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
+    // Older clients did not send a username. Only an omitted field selects the legacy account.
+    let username = if v.get("username").is_some() {
+        username(&v)?
+    } else {
+        "admin"
+    };
     let key = key(&v)?;
     let name = name(&v)?;
     let signer = field(&v, "signer")?;
     let nonce = field(&v, "nonce")?;
-    let existing = {
+    let account: Option<(String, String)> = {
         let mut s = app.lock();
         s.attempt("login", 15)?;
         ensure!(
@@ -260,13 +301,28 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
         )?;
         if setup {
             ensure!(
-                s.setting("setup")? == Some(digest(field(&v, "token")?)),
+                !s.initialized()? && s.setting("setup")? == Some(digest(field(&v, "token")?)),
                 "初始化链接无效或已使用"
             );
+            None
+        } else {
+            s.db.query_row(
+                "SELECT id,password FROM users WHERE username=?",
+                [username],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
         }
-        s.setting("password")?
     };
-    ensure!(setup == existing.is_none(), "站点状态已更新，请刷新");
+    // Also do the Argon2 work for an unknown name. Never create an account during login.
+    let (account_id, existing) = match account {
+        Some((account_id, encoded)) => (account_id, Some(encoded)),
+        None if setup => (id(), None),
+        None => {
+            password_hash(&v, None).await?;
+            bail!("用户名或密码错误");
+        }
+    };
     let hash = password_hash(&v, existing).await?;
     let mut s = app.lock();
     ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
@@ -280,15 +336,22 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
             )? == 1,
             "初始化链接已经使用"
         );
-        tx.execute("INSERT INTO settings VALUES('password',?)", [hash])?;
+        tx.execute(
+            "INSERT INTO users(id,username,password) VALUES(?,?,?)",
+            params![account_id, username, hash],
+        )?;
     } else {
         // Check the current policy and consume the code atomically with the new login.
-        two_factor.verify(&tx, v["code"].as_str().unwrap_or_default().trim())?;
+        two_factor.verify(
+            &tx,
+            &account_id,
+            v["code"].as_str().unwrap_or_default().trim(),
+        )?;
     }
     let known: Option<String> = tx
         .query_row(
-            "SELECT id FROM devices WHERE key=? AND signer=? AND kind='browser'",
-            params![key, signer],
+            "SELECT id FROM devices WHERE key=? AND signer=? AND kind='browser' AND user_id=?",
+            params![key, signer, account_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -296,7 +359,15 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
         Some(id) => id,
         None => {
             let browser = id();
-            tx.execute("INSERT INTO devices(id,name,key,signer,kind,admin,trusted,created) VALUES(?,?,?,?,'browser',?,?,?)",params![browser,name,key,signer,setup,setup,now()]).context("浏览器身份冲突，请重新登记")?;
+            let added = tx.execute(
+                "INSERT INTO devices(id,name,key,signer,kind,admin,trusted,created,user_id)
+                 VALUES(?,?,?,?,'browser',?,?,?,?) ON CONFLICT(key) DO NOTHING",
+                params![browser, name, key, signer, setup, setup, now(), account_id],
+            )?;
+            ensure!(
+                added == 1,
+                "浏览器身份已被使用，请使用独立的浏览器配置登录其他账号"
+            );
             browser
         }
     };

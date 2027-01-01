@@ -7,7 +7,7 @@ export interface Host {
   pending: boolean; online: boolean; ready: boolean; expires: number; error?: string; latency?: number
 }
 export interface Browser {
-  id: string; name: string; key: string; signer: string; fingerprint: string; status: 'pending' | 'trusted'
+  id: string; name: string; username?: string; key: string; signer: string; fingerprint: string; status: 'pending' | 'trusted'
   hosts: string[]; expires: number; created: number
 }
 export interface Update {
@@ -18,9 +18,11 @@ type Phase = 'loading' | 'setup' | 'login' | 'pending' | 'ready'
 export const state = reactive({
   phase: 'loading' as Phase, setupToken: '', error: '', id: '', peer: '', fingerprint: '', version: '',
   hosts: [] as Host[], browsers: [] as Browser[], connected: false, admin: false, offlineAt: 0,
-  twoFactor: undefined as boolean | undefined,
+  username: '', twoFactor: undefined as boolean | undefined,
   pushSupported: false, pushKinds: [] as string[], serverUpdate: null as Update | null,
 })
+
+export class TwoFactorRequired extends Error {}
 
 async function api(action: string, body: unknown = {}) {
   const response = await fetch('/api/' + action, {
@@ -28,7 +30,10 @@ async function api(action: string, body: unknown = {}) {
     signal: AbortSignal.timeout(action === 'update' ? 300000 : 18000),
   })
   const result = await response.json()
-  if (!response.ok) throw new Error(result.error || '请求失败')
+  if (!response.ok) {
+    if (action === 'login' && result.twoFactorRequired === true) throw new TwoFactorRequired(result.error)
+    throw new Error(result.error || '请求失败')
+  }
   return result
 }
 const hooks = new Set<(id: string, event: any) => void>()
@@ -260,6 +265,7 @@ export async function refresh() {
   state.version = data.version
   state.id = data.id || ''
   state.admin = !!data.admin
+  state.username = data.username || ''
   state.twoFactor = data.twoFactor
   state.browsers = data.browsers || []
   state.pushKinds = data.pushKinds || []
@@ -336,22 +342,24 @@ export async function init() {
     Object.assign(state, previous, { phase: 'ready', connected: false })
   }
 }
-async function authenticate(action: 'login' | 'setup', password: string, name: string, extra: { token?: string; code?: string }) {
+async function authenticate(action: 'login' | 'setup', password: string, name: string, extra: { username: string; token?: string; code?: string }) {
   const { nonce } = await api('challenge')
   await api(action, { ...await credentials(nonce), password, name, ...extra })
   state.setupToken = ''
   await refresh()
 }
-export async function login(password: string, name: string, code?: string) {
-  try { await authenticate('login', password, name, { code }) }
+export async function login(password: string, name: string, code?: string, username = 'admin') {
+  try { await authenticate('login', password, name, { username, code }) }
   catch (error) {
-    // 登录页没有 WebSocket，其他浏览器可能刚刚开启了双重验证。
-    refresh().catch(schedule)
+    if (!(error instanceof TwoFactorRequired)) refresh().catch(schedule)
     throw error
   }
 }
-export function setup(password: string, name: string, token = state.setupToken) {
-  return authenticate('setup', password, name, { token })
+export function setup(password: string, name: string, token = state.setupToken, username = 'admin') {
+  return authenticate('setup', password, name, { username, token })
+}
+export async function createUser(username: string, password: string) {
+  await api('create-user', { username, password })
 }
 export function startTwoFactor(password: string): Promise<{ secret: string; uri: string; expires: number }> {
   return api('2fa-start', { password })

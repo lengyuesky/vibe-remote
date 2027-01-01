@@ -8,17 +8,22 @@ use std::{
 };
 use vibe_protocol::{Grant, VERSION, Wire, db, digest, fingerprint, now, token};
 
+mod schema;
+
 pub struct Store {
     pub db: Connection,
     pub peers: HashMap<String, Peer>,
     pub challenges: HashMap<String, i64>,
     pub two_factor: TwoFactor,
-    attempts: HashMap<&'static str, VecDeque<i64>>,
+    attempts: HashMap<String, VecDeque<i64>>,
 }
 
 #[derive(Clone)]
 pub struct User {
+    // Grants and relay peers still belong to a browser, not to every login of its account.
     pub id: String,
+    pub account_id: String,
+    pub username: String,
     pub admin: bool,
     pub trusted: bool,
 }
@@ -31,19 +36,8 @@ impl User {
 
 impl Store {
     pub fn new(dir: &Path) -> Result<(Self, Option<String>)> {
-        let db = db(&dir.join("server.sqlite3"))?;
-        db.execute_batch("
-          CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS devices(
-            id TEXT PRIMARY KEY, name TEXT NOT NULL, key TEXT UNIQUE NOT NULL, signer TEXT NOT NULL,
-            kind TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0, trusted INTEGER NOT NULL DEFAULT 0,
-            created INTEGER NOT NULL, expires INTEGER NOT NULL DEFAULT 0, token TEXT UNIQUE, version TEXT NOT NULL DEFAULT '');
-          CREATE TABLE IF NOT EXISTS logins(hash TEXT PRIMARY KEY,browser TEXT REFERENCES devices ON DELETE CASCADE,expires INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS pairings(hash TEXT PRIMARY KEY,issuer TEXT REFERENCES devices ON DELETE CASCADE,expires INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS grants(host TEXT REFERENCES devices ON DELETE CASCADE,browser TEXT REFERENCES devices ON DELETE CASCADE,
-            signature TEXT NOT NULL,PRIMARY KEY(host,browser));
-          CREATE TABLE IF NOT EXISTS subscriptions(browser TEXT PRIMARY KEY REFERENCES devices ON DELETE CASCADE, endpoint TEXT UNIQUE NOT NULL,kinds TEXT NOT NULL);
-          PRAGMA user_version=1;")?;
+        let mut db = db(&dir.join("server.sqlite3"))?;
+        schema::migrate(&mut db)?;
         let store = Self {
             db,
             peers: HashMap::new(),
@@ -51,7 +45,7 @@ impl Store {
             two_factor: TwoFactor::new(dir),
             attempts: HashMap::new(),
         };
-        let setup = if store.setting("password")?.is_none() {
+        let setup = if !store.initialized()? {
             let secret = token();
             store.set("setup", &digest(&secret))?;
             Some(secret)
@@ -59,6 +53,9 @@ impl Store {
             None
         };
         Ok((store, setup))
+    }
+    pub fn initialized(&self) -> Result<bool> {
+        schema::initialized(&self.db)
     }
     pub fn setting(&self, name: &str) -> Result<Option<String>> {
         Ok(self
@@ -73,8 +70,8 @@ impl Store {
             .execute("INSERT OR REPLACE INTO settings VALUES(?,?)", [name, value])?;
         Ok(())
     }
-    pub fn attempt(&mut self, kind: &'static str, max: usize) -> Result<()> {
-        let entries = self.attempts.entry(kind).or_default();
+    pub fn attempt(&mut self, kind: impl Into<String>, max: usize) -> Result<()> {
+        let entries = self.attempts.entry(kind.into()).or_default();
         let ts = now();
         while entries.front().is_some_and(|x| ts - x > 60_000) {
             entries.pop_front();
@@ -86,14 +83,17 @@ impl Store {
     pub fn user(&self, hash: &str) -> Result<User> {
         self.db
             .query_row(
-                "SELECT d.id,d.admin,d.trusted FROM logins l JOIN devices d ON d.id=l.browser
-             WHERE l.hash=?1 AND l.expires>?2 AND (d.expires=0 OR d.expires>?2)",
+                "SELECT d.id,d.admin,d.trusted,u.id,u.username FROM logins l
+                 JOIN devices d ON d.id=l.browser JOIN users u ON u.id=d.user_id
+                 WHERE d.kind='browser' AND l.hash=?1 AND l.expires>?2 AND (d.expires=0 OR d.expires>?2)",
                 params![hash, now()],
                 |r| {
                     Ok(User {
                         id: r.get(0)?,
                         admin: r.get(1)?,
                         trusted: r.get(2)?,
+                        account_id: r.get(3)?,
+                        username: r.get(4)?,
                     })
                 },
             )
@@ -144,7 +144,10 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn state(&self, user: &User) -> Result<Value> {
-        let mut devices=self.db.prepare("SELECT id,name,kind,key,signer,created,trusted,expires,version FROM devices ORDER BY created")?;
+        let mut devices = self.db.prepare(
+            "SELECT d.id,d.name,d.kind,d.key,d.signer,d.created,d.trusted,d.expires,d.version,u.username
+             FROM devices d LEFT JOIN users u ON d.user_id=u.id ORDER BY d.created",
+        )?;
         let mut hosts = vec![];
         let mut browsers = vec![];
         let mut rows = devices.query([])?;
@@ -165,11 +168,12 @@ impl Store {
                 let version: String = row.get(8)?;
                 hosts.push(json!({"id":id,"name":name,"key":key,"fingerprint":fingerprint(&key),"online":online,"version":version,"pending":!trusted,"ready":false,"expires":0}));
             } else if user.admin || id == user.id {
+                let username: String = row.get(9)?;
                 let mut links = self.db.prepare("SELECT host FROM grants WHERE browser=?")?;
                 let scope = links
                     .query_map([&id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                browsers.push(json!({"id":id,"name":name,"key":key,"signer":signer,"fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,"expires":expires,"status":if trusted{"trusted"}else{"pending"}}));
+                browsers.push(json!({"id":id,"name":name,"username":username,"key":key,"signer":signer,"fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,"expires":expires,"status":if trusted{"trusted"}else{"pending"}}));
             }
         }
         let kinds: Option<String> = self
@@ -181,9 +185,11 @@ impl Store {
             )
             .optional()?;
         let kinds: Vec<String> = serde_json::from_str(kinds.as_deref().unwrap_or("[]"))?;
-        Ok(
-            json!({"phase":if user.trusted{"ready"}else{"pending"},"admin":user.admin,"id":user.id,"version":VERSION,"hosts":hosts,"browsers":browsers,"pushKinds":kinds}),
-        )
+        Ok(json!({
+            "phase":if user.trusted{"ready"}else{"pending"}, "admin":user.admin,
+            "id":user.id, "username":user.username, "twoFactor":self.has_two_factor(&user.account_id)?,
+            "version":VERSION, "hosts":hosts, "browsers":browsers, "pushKinds":kinds
+        }))
     }
     pub fn changed(&self) {
         for peer in self.peers.values() {

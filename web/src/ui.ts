@@ -41,6 +41,9 @@ export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 export const toast = ref<{ message: string; error: boolean }>()
+// 授权通过时页面会从登录页切换至工作台，保存恢复码的弹窗需要跨页面保留。
+export const showTwoFactor = ref(false)
+watch(() => state.id, () => { showTwoFactor.value = false })
 let toastTimer: number
 export function alertUser(message: string, error = false) {
   clearTimeout(toastTimer)

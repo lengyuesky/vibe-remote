@@ -2,9 +2,10 @@
 import { defineAsyncComponent, onMounted } from 'vue'
 import { CircleAlert, CheckCircle2, X } from 'lucide-vue-next'
 import { init, onEvent, state } from './bridge'
-import { alertUser, errorText, toast } from './ui'
+import { alertUser, errorText, showTwoFactor, toast } from './ui'
 import AuthView from './AuthView.vue'
 const Workbench = defineAsyncComponent(() => import('./Workbench.vue'))
+const TwoFactor = defineAsyncComponent(() => import('./components/TwoFactor.vue'))
 
 onEvent((host, event) => {
   if (event.type === 'receipt') {
@@ -18,6 +19,7 @@ onMounted(() => init().catch(error => { state.error = errorText(error) }))
 <template>
   <Workbench v-if="state.phase === 'ready'" />
   <AuthView v-else />
+  <TwoFactor v-if="showTwoFactor" />
   <div v-if="toast" class="notice row" :class="{ fail: toast.error }" role="status">
     <CircleAlert v-if="toast.error" /><CheckCircle2 v-else />
     <span>{{ toast.message }}</span>
