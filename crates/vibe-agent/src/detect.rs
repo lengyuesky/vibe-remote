@@ -212,6 +212,9 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
             _ => {}
         }
     }
+    if caps.contains(&"resume") {
+        caps.push("releaseIdle");
+    }
     let mut info = json!({"id":id,"name":name,"version":version,"available":available,"level":level,"capabilities":caps});
     if !available {
         info["error"] = json!("当前主机找不到此程序，请检查安装和 PATH");

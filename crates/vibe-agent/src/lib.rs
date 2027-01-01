@@ -491,6 +491,7 @@ impl Store {
                 | "session.compact"
                 | "session.rollback"
                 | "session.delete"
+                | "session.releaseIdle"
         ) {
             self.check_copying(id)?;
         }
@@ -568,7 +569,12 @@ async fn failed_fork_unblocks_source_and_keeps_copy_read_only() -> Result<()> {
     let copy_params = json!({"id":copy["id"], "epoch":1,"text":"新消息"});
     let mut store = manager.state.lock().await;
     assert!(store.copy_source("pc", &params).is_err());
-    for method in ["session.send", "session.rollback", "session.delete"] {
+    for method in [
+        "session.send",
+        "session.rollback",
+        "session.delete",
+        "session.releaseIdle",
+    ] {
         let err = store.control("pc", method, &params, None).unwrap_err();
         assert!(err.to_string().contains("正在复制"));
     }

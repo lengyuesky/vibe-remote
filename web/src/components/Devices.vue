@@ -6,6 +6,7 @@ import { hosts, pendingHosts, requests } from '../catalog'
 import { show, view } from '../bench'
 import { alertUser, copyText, date, report } from '../ui'
 import HostInfo from './HostInfo.vue'
+import DeviceTopology from './DeviceTopology.vue'
 const expanded = ref('')
 const authorizing = ref('')
 const approvalUser = ref<string>()
@@ -33,6 +34,11 @@ watch(() => state.browsers, browsers => {
   if (!target || target.disabled || target.username !== approvalUser.value || (target.status === 'trusted') !== editing.value) authorizing.value = ''
 })
 function expand(id: string) { expanded.value = expanded.value === id ? '' : id }
+function selectNode(id: string) {
+  if (requests.value.some(b => b.id === id)) beginApproval(id)
+  else expand(id)
+  nextTick(() => document.getElementById('device-' + id)?.scrollIntoView({ block: 'nearest' }))
+}
 function beginApproval(id: string) {
   const browser = state.browsers.find(b => b.id === id)
   if (!browser || browser.disabled) return
@@ -71,17 +77,18 @@ function confirmBrowser(id: string) {
 </script>
 <template>
   <div class="stack devices">
-    <div class="row spread wrap">
+    <div class="row spread wrap devices-toolbar">
       <span class="row muted"><i class="dot" :class="{ online: state.connected }" />{{ state.connected ? '已连接服务端' : '服务端离线' }}</span>
       <div class="row">
         <button class="icon" title="刷新设备" aria-label="刷新设备" :disabled="busy" @click="run(refresh)"><RefreshCw :class="{ spin: busy }" /></button>
         <button v-if="state.admin" class="btn primary small" :disabled="!state.connected" @click="show('pair')"><Plus />{{ pendingHosts.length ? '确认主机配对' : '添加主机' }}</button>
       </div>
     </div>
+    <DeviceTopology :hosts="hosts" :browsers="state.browsers" :selected="authorizing || expanded" @select="selectNode" />
     <template v-if="state.admin">
       <strong v-if="authorizing && editing" class="row">调整主机授权</strong>
       <strong v-else-if="requests.length" class="row warning"><ShieldAlert />等待授权的浏览器</strong>
-      <div class="box stack" v-for="b in state.browsers.filter(b => !b.admin && (b.status === 'pending' || b.id === authorizing))" :key="b.id">
+      <div class="box stack" v-for="b in state.browsers.filter(b => !b.admin && (b.status === 'pending' || b.id === authorizing))" :key="b.id" :id="b.status === 'pending' ? 'device-' + b.id : undefined">
         <div class="row"><Globe /><strong class="grow ellipsis">{{ b.name }}</strong><button v-if="b.status === 'pending'" class="btn small danger" :disabled="busy" @click="remove(b.id,b.name)">拒绝</button><button class="btn small" :disabled="busy || b.disabled" @click="beginApproval(b.id)">{{ authorizing === b.id ? '收起' : '核对指纹' }}</button></div>
         <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}</span>
         <span v-if="b.disabled" class="small warning">账号已停用，暂时无法授权。</span>
@@ -89,7 +96,7 @@ function confirmBrowser(id: string) {
           <p id="edit-grant" class="small muted">{{ b.status === 'pending' ? '与新浏览器显示的指纹核对一致后，选择允许访问的主机。' : '保存后该浏览器会重新连接，只能访问选中的主机。' }}</p>
           <code class="accent">{{ b.fingerprint }}</code>
           <div>
-            <label v-for="h in hosts" :key="h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
+            <label v-for="h in hosts" :key="h.id" :id="'device-' + h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
             <span v-if="!hosts.length" class="muted">请先添加一台主机。</span>
           </div>
           <p class="small muted" v-if="editing && !b.expires && !permanent">现有长期授权仍然有效。重新授权时需设置有效期。</p>
@@ -105,7 +112,7 @@ function confirmBrowser(id: string) {
     </template>
     <strong>开发主机 · {{ hosts.length }}</strong>
     <p class="muted small" v-if="!hosts.length">{{ state.admin ? '添加安装有 Agent 的主机后即可开始开发。' : '等待管理员对主机授权。' }}</p>
-    <div class="box stack" v-for="h in hosts" :key="h.id">
+    <div class="box stack" v-for="h in hosts" :key="h.id" :id="'device-' + h.id">
       <div class="row">
         <button class="row grow expand" @click="expand(h.id)">
           <Laptop /><strong class="ellipsis">{{ h.name }}</strong><i class="dot" :class="{ online: h.ready }" />
@@ -126,7 +133,7 @@ function confirmBrowser(id: string) {
       </template>
     </div>
     <strong>浏览器设备</strong>
-    <div class="box stack" v-for="b in state.browsers.filter(item => item.status === 'trusted' || (state.admin && item.status === 'unverified'))" :key="b.id">
+    <div class="box stack" v-for="b in state.browsers.filter(item => item.status === 'trusted' || (state.admin && item.status === 'unverified'))" :key="b.id" :id="'device-' + b.id">
       <div class="row">
         <button class="row grow expand" @click="expand(b.id)"><Globe /><strong class="ellipsis">{{ b.name }}</strong><span v-if="state.id === b.id" class="chip">当前浏览器</span><ChevronDown v-if="expanded === b.id" /><ChevronRight v-else /></button>
         <template v-if="state.admin">
@@ -145,12 +152,15 @@ function confirmBrowser(id: string) {
         <button v-if="state.admin && !b.admin && b.status === 'trusted' && b.id !== state.id" class="btn small" :disabled="busy || !state.connected || b.disabled" @click="beginApproval(b.id)">调整主机授权</button>
       </div>
     </div>
-    <div v-if="!state.browsers.some(b => b.id === state.id)" class="box stack"><span class="row"><Globe />当前浏览器</span><code>{{ state.fingerprint }}</code></div>
+    <div v-if="!state.browsers.some(b => b.id === state.id)" :id="'device-' + state.id" class="box stack"><span class="row"><Globe />当前浏览器</span><code>{{ state.fingerprint }}</code></div>
     <button v-if="view.screen === 'devices' && view.dialog !== 'devices'" class="btn" @click="show('settings')">偏好设置与通知</button>
   </div>
 </template>
 <style scoped>
-.devices { overflow-wrap: anywhere; }
+.devices { overflow-wrap: anywhere; gap: 16px; }
+.devices-toolbar { padding: 4px 3px 0; }
+.devices > strong { display: flex; align-items: center; gap: 7px; font-size: 14px; letter-spacing: -.1px; }
+.devices > strong::before { content: ''; width: 4px; height: 17px; border-radius: 4px; background: var(--accent); }
 .expand { text-align: left; padding: 5px 0; }
 .expand:hover { color: var(--accent); }
 .expand > .small { white-space: nowrap; }

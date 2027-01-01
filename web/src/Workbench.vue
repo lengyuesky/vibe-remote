@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  Bell, ChevronDown, CirclePlus, FileCode2, FolderKanban, Laptop, LockKeyhole, Megaphone, MonitorSmartphone,
+  Bell, ChevronDown, FileCode2, FolderKanban, Laptop, LockKeyhole, Megaphone, MonitorSmartphone,
   PanelLeft, PanelRight, Plus, Search, Settings2, SquareTerminal, X, ArrowLeft, WifiOff,
 } from 'lucide-vue-next'
 import { state } from './bridge'
@@ -10,6 +10,7 @@ import {
   activate, addMention, close as closeTab, create, currentHost, currentMachine, currentProject, focused,
   openDocument, projectAdded, removeProject, show, switchHost, useLayout, view,
 } from './bench'
+import { useMobileHistory } from './mobileHistory'
 import { date, keyboardOpen, mobile, narrow, prefs, touch } from './ui'
 import { chord, shortcutLabel } from './preferences'
 import TabBar from './components/TabBar.vue'
@@ -76,6 +77,8 @@ const returnTo = ref<'activity' | 'projects' | 'view'>('activity')
 const pending = computed(() => state.admin ? requests.value.length + pendingHosts.value.length : 0)
 const dismissed = ref('')
 try { dismissed.value = sessionStorage.getItem('vibe.dismissedAnnouncement') || '' } catch { /* 临时浏览 */ }
+
+const mobileBack = useMobileHistory(() => !settings.value || settings.value.canLeave())
 function dismissAnnouncement() {
   dismissed.value = state.site.announcement
   try { sessionStorage.setItem('vibe.dismissedAnnouncement', dismissed.value) } catch { /* 仅本页隐藏 */ }
@@ -119,6 +122,10 @@ function switchRight() {
   if (mobile.value) view.screen = 'files'
   else if (narrowPanel.value) view.rightOverlay = !view.rightOverlay
   else prefs.right = !prefs.right
+}
+function mobileReturn() {
+  if (mobileBack()) return
+  view.screen = returnTo.value === 'view' && view.screen === 'view' ? 'projects' : returnTo.value
 }
 function chooseHost(id: string) {
   switchHost(id)
@@ -182,7 +189,7 @@ function notification(event: MessageEvent) { if (event.data?.type === 'notificat
 function hash() {
   if (location.hash === '#inbox') {
     openInbox()
-    history.replaceState(null, '', location.pathname)
+    history.replaceState(history.state, '', location.pathname + location.search)
   }
 }
 onMounted(() => {
@@ -209,7 +216,7 @@ onUnmounted(() => {
   <main class="bench">
     <header class="top row">
       <template v-if="mobile">
-        <button v-if="view.screen === 'view' || view.screen === 'files'" class="icon" aria-label="返回" @click="view.screen = returnTo === 'view' && view.screen === 'view' ? 'projects' : returnTo"><ArrowLeft /></button>
+        <button v-if="view.screen === 'view' || view.screen === 'files'" class="icon" aria-label="返回" @click="mobileReturn"><ArrowLeft /></button>
         <img v-else :alt="state.site.name" src="/icon-192.png" />
         <strong class="ellipsis mobile-title">{{ title }}</strong>
       </template>
@@ -290,8 +297,8 @@ onUnmounted(() => {
     <nav class="mobile-nav" aria-label="主导航" v-else-if="mobile && view.screen !== 'view' && view.screen !== 'files'">
       <button :class="{ selected: view.screen === 'activity' }" @click="show('activity')"><Bell />动态<span class="badge" v-if="unread">{{ unread }}</span></button>
       <button :class="{ selected: view.screen === 'projects' }" @click="view.screen = 'projects'"><FolderKanban />项目</button>
-      <button @click="create()"><CirclePlus />新建</button>
       <button :class="{ selected: view.screen === 'devices' }" @click="show('devices')"><MonitorSmartphone />设备管理<span class="badge" v-if="pending">{{ pending }}</span></button>
+      <button :class="{ selected: view.dialog === 'settings' }" @click="show('settings')"><Settings2 />设置</button>
     </nav>
   </main>
   <Modal v-if="view.dialog === 'devices'" title="设备管理" :width="570" @close="show('')"><Devices /></Modal>

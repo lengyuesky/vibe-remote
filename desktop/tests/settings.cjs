@@ -361,7 +361,7 @@ async function account({ web, browser, origin, host, step }) {
   const duration = devices.getByLabel('有效期')
   assert.equal(await duration.inputValue(), '7')
   assert.equal(await duration.locator('option[value="0"]').count(), 0)
-  await devices.getByLabel(host.name).check()
+  await devices.getByRole('checkbox', { name: host.name }).check()
   const beforeGrant = Date.now()
   await button(devices, '确认授权').click()
   await web.getByText('授权已提交，等待主机同步').waitFor()

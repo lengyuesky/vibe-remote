@@ -40,6 +40,14 @@ impl Session {
                     self.dispatch(Action::Interrupt)?;
                 }
             }
+            // 独立方法让旧接入端安全拒绝，不能退回到无条件结束进程的 session.end。
+            "session.releaseIdle" => {
+                ensure!(
+                    ctx.supports(&self.agent, "resume") && !self.archived && self.releasable(0),
+                    "会话已不再是可停止的空闲对话"
+                );
+                self.release();
+            }
             "session.end" => {
                 if let Some(Process::Terminal(term)) = &mut self.process {
                     term.stop()?;

@@ -101,6 +101,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | session.send | {id,epoch,text,attachments?:string[],mode?:'steer'或'queue'或'interrupt'} | Session，默认 steer，附件传已上传到主机的路径 |
 | session.stop | {id,epoch} | Session，停止当前回合 |
 | session.end | {id,epoch} | Session，结束进程 |
+| session.releaseIdle | {id,epoch} | Session，需 `releaseIdle` 能力。仅释放仍可续聊的空闲聊天进程；常驻、归档、审批、队列、后台任务或复制中的会话不处理。不可降级为 `session.end` |
 | session.mode | {id,epoch,mode,cols?,rows?} | Session，空闲聊天可切终端，终端先 end 再切回 chat |
 | session.update | {id,epoch,title?,pinned?,archived?,options?} | Session，传入 options 会替换整组选项。Codex 可在运行中单独调整模型与思考强度 |
 | session.answer | {id,epoch,approvalId,allow:boolean,answers?:Record<string,string[]>} | Session，answers 为问题 ID 到答案的映射 |

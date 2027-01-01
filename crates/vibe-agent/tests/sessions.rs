@@ -294,6 +294,11 @@ async fn shell_trust_takeover_and_persistent_state() -> Result<()> {
     let granted = m.handle("phone", "session.take", json!({"id":id})).await?;
     assert_eq!(granted["epoch"], 2);
     assert_eq!(granted["revision"], 2);
+    let err = m
+        .handle("phone", "session.releaseIdle", json!({"id":id,"epoch":2}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("空闲对话"));
     assert!(m.handle("pc", "terminal.input", data).await.is_err());
     let late_resize = json!({"id":id,"epoch":1,"cols":30,"rows":25});
     assert!(

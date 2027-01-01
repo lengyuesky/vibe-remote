@@ -2,6 +2,10 @@ import { reactive } from 'vue'
 import { Tunnel, cache, cached, cacheKeys, channel, clearCache, credentials, decode, fingerprint, forgetHostKey, initializeKeys, localKey, sign, pinnedKey, pinHostKey } from './secure'
 export { cache, cached }
 
+// iPadOS 请求桌面网站时使用 Mac 的 UA，仍然需要从主屏幕启动才能接收推送。
+export const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+
 export interface Host {
   id: string; name: string; key: string; fingerprint: string; version: string
   pending: boolean; online: boolean; ready: boolean; expires: number; error?: string; latency?: number
@@ -38,7 +42,7 @@ export const state = reactive({
   site: { name: 'Vibe Remote', welcome: '', announcement: '' }, accountId: '',
   preferences: {} as Record<string, unknown>,
   pushQuiet: null as QuietHours | null, pushSilent: undefined as boolean | undefined,
-  pushSupported: false, pushKinds: [] as string[], serverUpdate: null as Update | null,
+  pushSupported: false, pushReason: '', pushKinds: [] as string[], serverUpdate: null as Update | null,
 })
 
 export class TwoFactorRequired extends Error {}
@@ -101,7 +105,7 @@ function transmit(host: string, data: string, hello = false) {
 // Store only operation names and IDs. On reconnect query their outcome, never replay input.
 const operations = new Map(Object.entries({
   'session.send': '发送消息', 'session.answer': '提交答复', 'session.create': '新建会话',
-  'session.stop': '停止任务', 'session.end': '结束进程', 'session.mode': '切换会话模式',
+  'session.releaseIdle': '停止空闲对话', 'session.stop': '停止任务', 'session.end': '结束进程', 'session.mode': '切换会话模式',
   'session.fork': '复制会话', 'session.rollback': '回退会话', 'session.queue': '修改队列',
   'session.delete': '删除会话记录', 'session.compact': '压缩上下文', 'history.delete': '删除原生历史',
   'history.attach': '接入终端', 'fs.upload': '保存文件', 'fs.mkdir': '创建目录',
@@ -335,10 +339,22 @@ export async function init() {
   state.setupToken = hash.get('setup') || ''
   if (state.setupToken) history.replaceState(null, '', location.pathname)
   state.fingerprint = await initializeKeys()
+  const standalone = window.matchMedia('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true
+  if (ios && !standalone) {
+    state.pushReason = 'iPhone/iPad 的 Safari 网页（包括“请求桌面网站”）不支持后台推送。请用“添加到主屏幕”安装 Web App，再从主屏幕图标打开。'
+  } else if (!window.isSecureContext) {
+    state.pushReason = '通知需要 HTTPS（或 localhost）安全环境。'
+  } else if (!('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window)) {
+    state.pushReason = '当前浏览器不支持 Web Push 或 Service Worker。'
+  }
   if ('serviceWorker' in navigator && import.meta.env.PROD) {
-    state.pushSupported = 'PushManager' in window && 'Notification' in window
+    state.pushSupported = !state.pushReason
     const build = new URL(import.meta.url).pathname.split('/').pop()!
-    navigator.serviceWorker.register('/sw.js?build=' + encodeURIComponent(build)).catch(() => { state.pushSupported = false })
+    navigator.serviceWorker.register('/sw.js?build=' + encodeURIComponent(build)).catch(() => {
+      state.pushSupported = false
+      state.pushReason ||= 'Service Worker 注册失败，请确认站点使用 HTTPS 并重新加载。'
+    })
   }
   window.addEventListener('online', () => refresh().catch(schedule))
   window.addEventListener('offline', disconnect)

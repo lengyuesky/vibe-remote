@@ -229,6 +229,11 @@ async function test(dir) {
     const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
     mobile.setDefaultTimeout(15000)
     try {
+      // 模拟 iPadOS 请求桌面网站的普通标签页；不使用系统推送权限。
+      if (!settings) await mobile.addInitScript(() => {
+        Object.defineProperty(navigator, 'platform', { value: 'MacIntel' })
+        Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 })
+      })
       await mobile.goto(origin)
       await mobile.getByPlaceholder('例如，个人 Mac').fill('Mobile')
       await mobile.getByPlaceholder('输入登录密码').fill(passphrase)
@@ -242,7 +247,47 @@ async function test(dir) {
         await settings({ web, mobile, browser, origin, host, api, step: text => { step = text } })
         return
       }
-      await mobile.getByRole('navigation').getByRole('button', { name: '设备管理' }).click()
+      step = '手机底栏、设备拓扑和 iOS 桌面网站通知提示，返回不重复打开设置'
+      const nav = mobile.getByRole('navigation', { name: '主导航' })
+      await nav.waitFor()
+      assert.deepEqual(await nav.getByRole('button').allInnerTexts(), ['动态', '项目', '设备管理', '设置'])
+      await nav.getByRole('button', { name: '项目' }).tap()
+      await nav.getByRole('button', { name: '设备管理' }).tap()
+      const topology = mobile.locator('.topology')
+      await topology.getByRole('button', { name: /Mobile，当前在线/ }).waitFor()
+      assert(await topology.evaluate(el => el.scrollWidth <= el.clientWidth))
+      await nav.getByRole('button', { name: '设置' }).tap()
+      const dialog = mobile.getByRole('dialog')
+      await dialog.getByRole('button', { name: '通知', exact: true }).tap()
+      await dialog.getByText(/请求桌面网站.*添加到主屏幕/).waitFor()
+      await mobile.goBack()
+      await dialog.waitFor({ state: 'hidden' })
+      await topology.waitFor()
+      step = '系统返回时取消放弃未保存设置，保留当前输入和历史位置'
+      await nav.getByRole('button', { name: '设置' }).tap()
+      await dialog.getByRole('button', { name: '主机管理', exact: true }).tap()
+      const draft = dialog.getByLabel('空闲回收时间（分钟）')
+      await draft.fill('43')
+      const position = await mobile.evaluate(() => history.state.vibeRemoteRoute.index)
+      const cancel = mobile.waitForEvent('dialog').then(prompt => prompt.dismiss())
+      await mobile.goBack()
+      await cancel
+      await mobile.waitForFunction(i => history.state.vibeRemoteRoute.index === i, position)
+      assert.equal(await draft.inputValue(), '43')
+      mobile.once('dialog', prompt => prompt.accept())
+      await mobile.goBack()
+      await dialog.waitFor({ state: 'hidden' })
+      step = '左侧边缘右滑返回项目页'
+      await topology.evaluate(el => {
+        for (const [type, x] of [['touchstart', 8], ['touchend', 132]]) {
+          const event = new Event(type, { bubbles: true })
+          const points = [{ clientX: x, clientY: 110 }]
+          Object.assign(event, { touches: type === 'touchstart' ? points : [], changedTouches: points })
+          el.dispatchEvent(event)
+        }
+      })
+      await mobile.locator('.mobile-title').filter({ hasText: '项目' }).waitFor()
+      await nav.getByRole('button', { name: '设备管理' }).tap()
 
       step = '手机管理员看到撤销入口，能重命名原浏览器'
       const devices = mobile.locator('.devices')
@@ -250,14 +295,14 @@ async function test(dir) {
       await original.getByTitle('撤销浏览器').waitFor()
       mobile.once('dialog', prompt => prompt.accept('Desktop'))
       await original.getByTitle('重命名').click()
-      await devices.getByText('Desktop', { exact: true }).waitFor()
+      await topology.getByRole('button', { name: /^Desktop，/ }).waitFor()
       const state = await api('state')
       assert(state.admin && state.browsers.some(b => b.id === state.id && b.name === 'Desktop'))
       const phone = state.browsers.find(b => b.name === 'Mobile')
       assert(phone?.admin && phone.id !== state.id)
 
       step = '手机管理员可通过加密通道修改原浏览器配对的主机设置'
-      const machine = devices.getByRole('button', { name: host.name })
+      const machine = topology.getByRole('button', { name: host.name })
       await machine.click()
       await devices.getByText(host.fingerprint, { exact: true }).waitFor()
       const minutes = devices.getByLabel('空闲回收时间（分钟）')
@@ -486,6 +531,27 @@ async function test(dir) {
     if (web) await web.getByText('端到端加密', { exact: true }).waitFor()
     if (copy) await copy.test(web, env, text => { step = text })
     if (touch && copy) await touch.workbench(web, text => { step = text })
+    if (copy && !touch) {
+      step = '一键停止只释放可续聊的空闲进程，排除常驻和空白会话，取消不生效'
+      const pane = web.locator('.pane.focused')
+      await pane.getByLabel('会话操作').click()
+      await pane.getByText('保持常驻', { exact: true }).click()
+      await pane.getByLabel('会话操作').click()
+      await pane.getByText('取消常驻', { exact: true }).waitFor()
+      await pane.getByLabel('会话操作').click()
+      await web.getByLabel('收件箱', { exact: true }).click()
+      const inbox = web.getByRole('dialog', { name: '任务收件箱' })
+      const stop = inbox.getByRole('button', { name: '一键停止空闲对话（1）' })
+      web.once('dialog', prompt => prompt.dismiss())
+      await stop.click()
+      await stop.waitFor()
+      web.once('dialog', prompt => prompt.accept())
+      await stop.click()
+      await web.getByText('已停止 1 个空闲对话', { exact: true }).waitFor()
+      await stop.waitFor({ state: 'hidden' })
+      await inbox.getByText('原会话', { exact: true }).click()
+      await pane.getByText('原文回复 主线', { exact: true }).waitFor()
+    }
     await hostState(true, host)
     await client.stop()
     await hostState(false, host)
@@ -498,8 +564,9 @@ async function test(dir) {
     await launchBrowser()
     await require('./ui.cjs')(browser, first, text => { step = text })
     console.log('通过桌面接入管道配对、指纹核对、权限保存与撤销、CLI 互斥、自动重连、更新前安全断开与原绑定恢复、退出后离线' +
-      (web ? '、管理员双重验证与手机跨设备管理、工作台终端跨重连保持同一进程' : '') +
+      (web ? '、管理员双重验证与手机跨设备管理、拓扑和手势返回、工作台终端跨重连保持同一进程' : '') +
       (copy ? '、工作台复制会话与独立续聊（临时 Codex 夹具）' : '') +
+      (copy && !touch ? '、停止空闲对话与常驻保护' : '') +
       (touch ? '、宽屏触控与可视视口适配' : '') +
       '、桌面界面配对与软件更新交互（模拟 WebView 消息）')
   } finally {

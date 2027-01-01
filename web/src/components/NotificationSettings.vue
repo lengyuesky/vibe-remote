@@ -67,7 +67,7 @@ async function save(reset = false) {
   <form class="stack" @submit.prevent="save()">
     <div class="row spread"><strong>浏览器推送</strong><span class="chip">当前设备</span></div>
     <p class="small muted">通知只显示通用提醒，点开后进入任务收件箱。</p>
-    <p v-if="!state.pushSupported" class="note warning">当前环境不支持 Web Push。请使用 HTTPS。iPhone 需从主屏幕打开已添加的 Web App。</p>
+    <p v-if="!state.pushSupported" class="note warning">{{ state.pushReason || '当前环境不支持 Web Push。' }}</p>
     <fieldset class="box stack" :disabled="!state.pushSupported || busy">
       <div class="form-grid">
         <label class="check" v-for="(label, key) of kinds" :key="key"><input type="checkbox" v-model="selected" :value="key" />{{ label }}</label>
