@@ -1,24 +1,26 @@
 import { reactive } from 'vue'
-import { Tunnel, cache, cached, cacheKeys, channel, clearCache, credentials, decode, fingerprint, initializeKeys, localKey, sign, pinnedKey, rememberKey } from './secure'
+import { Tunnel, cache, cached, cacheKeys, channel, clearCache, credentials, decode, fingerprint, forgetHostKey, initializeKeys, localKey, sign, pinnedKey, pinHostKey } from './secure'
 export { cache, cached }
 
 export interface Host {
   id: string; name: string; key: string; fingerprint: string; version: string
   pending: boolean; online: boolean; ready: boolean; expires: number; error?: string; latency?: number
+  upgradeRequired?: boolean
 }
 export interface Browser {
-  id: string; name: string; username?: string; key: string; signer: string; fingerprint: string; status: 'pending' | 'trusted'
+  id: string; name: string; username?: string; admin?: boolean; key: string; signer: string; fingerprint: string
+  status: 'pending' | 'trusted' | 'unverified'
   hosts: string[]; expires: number; created: number
 }
 export interface Update {
   current: string; available: boolean; version?: string; source?: string; note?: string
   docker?: boolean; command?: string; auto?: boolean
 }
-type Phase = 'loading' | 'setup' | 'login' | 'pending' | 'ready'
+type Phase = 'loading' | 'setup' | 'login' | 'twoFactorSetup' | 'pending' | 'ready'
 export const state = reactive({
   phase: 'loading' as Phase, setupToken: '', error: '', id: '', peer: '', fingerprint: '', version: '',
   hosts: [] as Host[], browsers: [] as Browser[], connected: false, admin: false, offlineAt: 0,
-  username: '', twoFactor: undefined as boolean | undefined,
+  username: '', adminAccount: false, twoFactor: undefined as boolean | undefined,
   pushSupported: false, pushKinds: [] as string[], serverUpdate: null as Update | null,
 })
 
@@ -53,7 +55,9 @@ const links = new Map<string, Link>()
 const pending = new Map<string, Pending>()
 let ws: WebSocket | undefined
 let lastMessage = 0
+const protocol = 2
 let refreshGeneration = 0
+let savingCodesFor = ''
 let reconnectDelay = 1000
 let reconnectTimer = 0
 
@@ -81,7 +85,7 @@ function transmit(host: string, data: string, hello = false) {
 const operations = new Map(Object.entries({
   'session.send': '发送消息', 'session.answer': '提交答复', 'session.create': '新建会话',
   'session.stop': '停止任务', 'session.end': '结束进程', 'session.mode': '切换会话模式',
-  'session.fork': '分叉会话', 'session.rollback': '回退会话', 'session.queue': '修改队列',
+  'session.fork': '复制会话', 'session.rollback': '回退会话', 'session.queue': '修改队列',
   'session.delete': '删除会话记录', 'session.compact': '压缩上下文', 'history.delete': '删除原生历史',
   'history.attach': '接入终端', 'fs.upload': '保存文件', 'fs.mkdir': '创建目录',
   'git.stage': '暂存文件', 'git.unstage': '撤回暂存', 'git.switch': '切换分支',
@@ -148,14 +152,7 @@ export async function rpc<T = any>(host: string, method: string, params: Record<
 
 async function connectHost(host: Host) {
   const { id, key } = host
-  if (!state.connected || host.pending || !host.online || links.has(id)) return
-  const pinned = await pinnedKey(id)
-  if ((pinned && pinned !== key) || (state.admin && !pinned)) {
-    host.error = '主机身份未通过本地核对，请重新配对'
-    return
-  }
-  if (!pinned) await rememberKey(id, key)
-  if (links.has(id) || !state.connected || hostById(id)?.key !== key || !hostById(id)?.online) return
+  if (!state.connected || host.pending || host.upgradeRequired || host.error || !host.online || links.has(id)) return
   const tunnel = channel(state.peer, id, key)
   links.set(id, { tunnel, start: performance.now(), established: false })
   transmit(id, tunnel.step(''), true)
@@ -212,7 +209,7 @@ function disconnect() {
 }
 function connect() {
   if (ws || state.phase !== 'ready') return
-  const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?min=1&max=1')
+  const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + `/ws?min=${protocol}&max=${protocol}`)
   ws = socket
   lastMessage = Date.now()
   socket.onclose = () => {
@@ -247,24 +244,33 @@ export async function refresh() {
   const generation = ++refreshGeneration
   const data = await api('state')
   if (generation !== refreshGeneration) return
-  if (data.protocol && (data.protocol.min > 1 || data.protocol.max < 1)) {
+  if (data.protocol && (data.protocol.min > protocol || data.protocol.max < protocol)) {
     disconnect()
     state.phase = 'loading'
-    state.error = '网页协议 1 与服务端 ' + data.version + '（协议 ' + data.protocol.min + '–' + data.protocol.max +
-      '）不兼容。' + (data.protocol.min > 1 ? '请刷新以加载新网页。' : '请升级服务端。')
+    state.error = '网页协议 ' + protocol + ' 与服务端 ' + data.version + '（协议 ' + data.protocol.min + '–' + data.protocol.max +
+      '）不兼容。' + (data.protocol.min > protocol ? '请刷新以加载新网页。' : '请升级服务端。')
     return
   }
-  const hosts: Host[] = data.hosts || []
-  await Promise.all(hosts.map(async host => { host.fingerprint = await fingerprint(host.key) }))
-  if (generation !== refreshGeneration) return
+  // 在手机切到验证器或密码管理器再返回时，自动刷新不能跳过保存恢复码这一步。
+  if (savingCodesFor && data.id === savingCodesFor && data.phase === 'ready') return
+  if (data.id !== savingCodesFor) savingCodesFor = ''
   const own = (data.browsers || []).find((b: Browser) => b.id === data.id)
   if (own && own.key !== localKey()) throw new Error('站点身份不同，请重新登录')
+  const hosts: Host[] = data.phase === 'ready' ? data.hosts || [] : []
+  await Promise.all(hosts.map(async host => {
+    host.fingerprint = await fingerprint(host.key)
+    // 新浏览器也要能管理离线主机。首次见到已配对主机时记录身份，后续变化必须阻止连接和授权。
+    if (host.pending || generation !== refreshGeneration) return
+    if (!await pinHostKey(host.id, host.key)) host.error = '主机身份未通过本地核对，请重新配对'
+  }))
+  if (generation !== refreshGeneration) return
   state.error = ''
   clearTimeout(reconnectTimer)
   if (state.version !== data.version) state.serverUpdate = null
   state.version = data.version
   state.id = data.id || ''
-  state.admin = !!data.admin
+  state.adminAccount = !!data.adminAccount
+  state.admin = data.phase === 'ready' && !!data.admin
   state.username = data.username || ''
   state.twoFactor = data.twoFactor
   state.browsers = data.browsers || []
@@ -273,13 +279,14 @@ export async function refresh() {
     disconnect()
     state.hosts = []
     state.phase = data.phase
-    if (data.phase === 'pending') schedule()
-    else await cache('offline', null)
+    // 绑定前没有 WebSocket。另一台设备完成绑定后，这里的旧登录会失效。
+    if (data.phase === 'pending' || data.phase === 'twoFactorSetup') schedule()
+    await cache('offline', null)
     return
   }
   for (const id of links.keys()) {
     const h = hosts.find(item => item.id === id)
-    if (!h?.online || h.pending || h.key !== hostById(id)?.key) drop(id)
+    if (!h?.online || h.pending || h.upgradeRequired || h.error || h.key !== hostById(id)?.key) drop(id)
   }
   for (const host of hosts) {
     host.ready = !!links.get(host.id)?.established
@@ -293,7 +300,7 @@ export async function refresh() {
     connectHost(host).catch(err => { host.error = String(err) })
   }
   state.offlineAt = Date.now()
-  await cache('offline', { id: state.id, hosts, offlineAt: state.offlineAt, version: state.version })
+  await cache('offline', { format: 2, id: state.id, hosts, offlineAt: state.offlineAt, version: state.version })
 }
 
 export async function init() {
@@ -337,9 +344,11 @@ export async function init() {
     schedule()
     if (!(error instanceof TypeError || error instanceof DOMException)) throw error
     const previous = await cached('offline')
-    if (!previous) throw error
-    for (const host of previous.hosts) { host.online = false; host.ready = false }
-    Object.assign(state, previous, { phase: 'ready', connected: false })
+    // 旧快照可能在管理员绑定双重验证前生成。离线时只恢复新版只读目录，权限总是由服务端确认。
+    if (previous?.format !== 2 || state.phase !== 'loading') throw error
+    const { id, hosts, offlineAt, version } = previous
+    for (const host of hosts) { host.online = false; host.ready = false }
+    Object.assign(state, { id, hosts, offlineAt, version, phase: 'ready', connected: false })
   }
 }
 async function authenticate(action: 'login' | 'setup', password: string, name: string, extra: { username: string; token?: string; code?: string }) {
@@ -364,10 +373,23 @@ export async function createUser(username: string, password: string) {
 export function startTwoFactor(password: string): Promise<{ secret: string; uri: string; expires: number }> {
   return api('2fa-start', { password })
 }
+export function startReplacement(password: string, code: string): ReturnType<typeof startTwoFactor> {
+  return api('2fa-replace-start', { password, code })
+}
 export async function enableTwoFactor(code: string): Promise<string[]> {
-  const { recoveryCodes } = await api('2fa-enable', { code })
-  state.twoFactor = true
-  return recoveryCodes
+  if (state.phase === 'twoFactorSetup') savingCodesFor = state.id
+  try {
+    const { recoveryCodes } = await api('2fa-enable', { code })
+    state.twoFactor = true
+    return recoveryCodes
+  } catch (error) {
+    savingCodesFor = ''
+    throw error
+  }
+}
+export async function finishTwoFactor() {
+  savingCodesFor = ''
+  if (state.phase === 'twoFactorSetup') await refresh()
 }
 export async function disableTwoFactor(password: string, code: string) {
   await api('2fa-disable', { password, code })
@@ -376,24 +398,33 @@ export async function disableTwoFactor(password: string, code: string) {
 export async function logout() {
   await api('logout')
   disconnect()
+  savingCodesFor = ''
+  state.admin = state.adminAccount = false
+  state.twoFactor = undefined
+  state.id = state.username = ''
+  state.hosts = []
+  state.browsers = []
   state.phase = 'login'
   await clearCache()
   await refresh()
 }
-export async function pair(): Promise<{ code: string; command: string; expires: number }> {
+export async function pair(): Promise<{ code: string; command: string; expires: number; siteFingerprint: string }> {
   const pair = await api('pair')
-  return { ...pair, command: 'vibe-client connect ' + location.origin + ' --code ' + pair.code + ' --verify ' + state.fingerprint }
+  if (!pair.authority) throw new Error('缺少站点公钥，请升级服务端')
+  const siteFingerprint = await fingerprint(pair.authority)
+  const command = 'vibe-client connect ' + location.origin + ' --code ' + pair.code + ' --verify ' + siteFingerprint
+  return { ...pair, command, siteFingerprint }
 }
 export async function confirmHost(id: string) {
   const key = hostById(id)?.key
   if (!key) throw new Error('找不到待配对主机')
-  await rememberKey(id, key)
+  if (!await pinHostKey(id, key)) throw new Error('主机身份已改变，请重新配对')
   await api('confirm', { id, key })
   await refresh()
 }
 export async function approve(id: string, hostIds: string[], hours = 0, replace = false) {
   const browser = state.browsers.find(b => b.id === id)
-  if (!browser || await fingerprint(browser.key + '.' + browser.signer) !== browser.fingerprint) throw new Error('浏览器指纹无效')
+  if (!browser || browser.admin || browser.status === 'unverified' || await fingerprint(browser.key + '.' + browser.signer) !== browser.fingerprint) throw new Error('浏览器指纹无效')
   const expires = hours === -1 ? browser.expires : hours ? Date.now() + hours * 3600000 : 0
   const grants = await Promise.all(hostIds.map(async host => {
     const key = hostById(host)?.key
@@ -406,7 +437,7 @@ export async function approve(id: string, hostIds: string[], hours = 0, replace 
 }
 export async function revoke(id: string) {
   await api('revoke', { id })
-  await rememberKey(id, null)
+  if (hostById(id)) await forgetHostKey(id)
   await refresh()
 }
 export async function rename(id: string, name: string) {

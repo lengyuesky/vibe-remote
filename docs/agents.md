@@ -11,6 +11,7 @@
 | 结构化聊天 | 每个活动聊天独立启动一个 `codex app-server`，通过标准输入输出交换 JSONL | `claude -p` 双向 `stream-json`，权限回调走 `--permission-prompt-tool stdio` |
 | 运行中发消息 | 可用时用 `turn/steer` 指定当前回合，原生回合变化则转入队列 | 排入下一轮。停止并发送会先请求中断，等待原生结果 |
 | 调整模型与思考强度 | 在下一轮 `turn/start` 传入新选项，当前回合继续执行 | 空闲时释放进程，下次发送时通过 `--resume` 沿用原生会话 |
+| 复制会话 | 调用 `thread/fork`，收到独立线程 ID 后才能续聊 | 记录原生会话和末条消息的编号。首次发送时通过 `--resume`、`--fork-session`、`--resume-session-at` 和新的 `--session-id` 建立副本 |
 | 原生历史 | 按授权目录过滤 `thread/list`，打开时分页读取最近回合，按线程 ID 恢复 | 只读检索 `CLAUDE_CONFIG_DIR/projects` 或默认用户目录下的 `.claude/projects`，按会话 ID 恢复 |
 | 外部会话 | 核对目录、线程状态、最近回合和可访问的原生守护进程。独立前台进程的空闲状态可能对其它进程不可见，续聊前应先退出原前台会话 | 通过 `claude agents --json` 检查写入归属。可识别的后台实例提供 `claude attach` 终端。活动前台会话可查看历史，发送需先结束原进程 |
 | 切换终端 | 已有原生 ID 时通过 `codex resume` 继续。直接启动的新 TUI 由 CLI 生成 ID，结束终端后从历史中选择该记录 | 已有原生 ID 时用 `--resume`。检测到会话恢复能力后，新建终端使用 `--session-id`，完成一轮并产生持久记录后可切回聊天。仅支持终端的旧版由 CLI 自行分配 ID |
@@ -50,6 +51,7 @@ type Approval = { id: string, title: string, detail: string, questions: Question
 type Session = {
   id: string, title: string, cwd: string, agent: string, mode: 'chat'|'terminal',
   nativeId: string|null, updatedAt: number, archived: boolean, pinned: boolean,
+  forkPending?: boolean, claudeFork?: [string, string],
   unread: boolean, controller: string|null, epoch: number, revision: number, seq: number, options: Options,
   status: 'idle'|'running'|'approval'|'question'|'error'|'interrupted'|'ended',
   approvals: Approval[], queue: {id:string,text:string,attachments:string[]}[],
@@ -90,7 +92,7 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | session.queue | {id,epoch,queueId,text?:string,remove?:boolean} | Session |
 | session.delete | {id,epoch} | {ok:true}，清理已结束的网页记录，关联的原生历史在本接入端隐藏 |
 | session.compact | {id,epoch} | Session，支持时压缩当前上下文 |
-| session.fork | {id,epoch} | Session，支持时分叉为新会话 |
+| session.fork | {id,epoch} | Session，复制已信任目录中的空闲聊天和选项。副本有独立的控制权、消息记录和队列，保留原工作目录 |
 | session.rollback | {id,epoch,turns:number} | Session，支持时回退指定会话轮数 |
 | terminal.input | {id,epoch,data:string} | {ok:true}，原始终端字符串 |
 | terminal.resize | {id,epoch,rows:number,cols:number} | {ok:true} |

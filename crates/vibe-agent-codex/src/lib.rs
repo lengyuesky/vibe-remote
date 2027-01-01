@@ -150,15 +150,16 @@ impl Codex {
                     .as_str()
                     .context("Codex 未返回线程 ID")?
                     .to_owned();
-                ensure!(
-                    self.launch.fork
-                        || self
-                            .launch
-                            .native_id
-                            .as_ref()
-                            .is_none_or(|id| id == &self.thread_id),
-                    "恢复线程 ID 不匹配"
-                );
+                if let Some(source) = &self.launch.native_id {
+                    if self.launch.fork {
+                        ensure!(
+                            !self.thread_id.is_empty() && source != &self.thread_id,
+                            "复制失败，Codex 未返回独立的线程 ID"
+                        );
+                    } else {
+                        ensure!(source == &self.thread_id, "恢复线程 ID 不匹配");
+                    }
+                }
                 ensure!(
                     thread["status"]["type"] != "active",
                     "该线程由其他进程运行中，请先结束原会话"
@@ -451,6 +452,29 @@ impl Adapter for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_requires_an_independent_thread() -> Result<()> {
+        let mut codex = Codex::new(Launch {
+            program: "codex".into(),
+            cwd: ".".into(),
+            options: Options::default(),
+            native_id: Some("source".into()),
+            fork: true,
+            stream: false,
+        });
+        assert_eq!(codex.open()["method"], "thread/fork");
+        assert_eq!(codex.open()["params"]["threadId"], "source");
+        let reply = |id: &str| json!({"id":"open","result":{"thread":{"id":id}}});
+        let mut out = Output::default();
+        for id in ["source", ""] {
+            assert!(codex.response(&reply(id), &mut out).is_err());
+            assert!(out.events.is_empty());
+        }
+        codex.response(&reply("copy"), &mut out)?;
+        assert!(matches!(&out.events[..], [Event::Ready(id)] if id == "copy"));
+        Ok(())
+    }
 
     #[test]
     fn initialize_uses_the_native_tui_and_cli_build() -> Result<()> {

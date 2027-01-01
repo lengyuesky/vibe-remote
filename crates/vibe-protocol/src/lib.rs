@@ -13,8 +13,8 @@ use uuid::Uuid;
 pub mod update;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const MIN_PROTOCOL: u32 = 1;
-pub const PROTOCOL: u32 = 1;
+pub const MIN_PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 2;
 pub const MAX_FRAME: usize = 6 * 1024 * 1024;
 pub const B64: base64::engine::GeneralPurpose = URL_SAFE_NO_PAD;
 
@@ -131,8 +131,32 @@ impl Grant {
 #[derive(Deserialize, Serialize)]
 pub struct Enrollment {
     pub id: String,
-    pub owner: Grant,
+    pub authority: String,
     pub token: String,
+}
+
+/// The site attests to the current role. A member additionally needs a
+/// browser signature over the specific host, device identities and expiry.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AccessGrant {
+    pub grant: Grant,
+    pub admin: bool,
+    pub issuer: String,
+}
+
+pub fn access_payload(
+    host: &str,
+    host_key: &str,
+    challenge: &str,
+    grants: &[AccessGrant],
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "vibe-access-v1",
+        host,
+        host_key,
+        challenge,
+        grants,
+    ))?)
 }
 
 /// Only routing data is sent in the clear inside TLS. Each frame contains a
@@ -145,7 +169,9 @@ pub enum Wire {
         protocol: u32,
     },
     Sync {
-        grants: Vec<Grant>,
+        grants: Vec<AccessGrant>,
+        authority: String,
+        signature: String,
     },
     Changed,
     Frame {

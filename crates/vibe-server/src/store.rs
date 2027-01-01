@@ -1,12 +1,18 @@
 use crate::{relay::Peer, two_factor::TwoFactor};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use base64::Engine;
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
 };
-use vibe_protocol::{Grant, VERSION, Wire, db, digest, fingerprint, now, token};
+use vibe_protocol::{
+    AccessGrant, B64, Grant, VERSION, Wire, access_payload, db, digest, fingerprint, now,
+    save_private, token,
+};
+use zeroize::Zeroizing;
 
 mod schema;
 
@@ -15,6 +21,8 @@ pub struct Store {
     pub peers: HashMap<String, Peer>,
     pub challenges: HashMap<String, i64>,
     pub two_factor: TwoFactor,
+    signing: SigningKey,
+    pub authority: String,
     attempts: HashMap<String, VecDeque<i64>>,
 }
 
@@ -24,22 +32,78 @@ pub struct User {
     pub id: String,
     pub account_id: String,
     pub username: String,
+    pub admin_account: bool,
     pub admin: bool,
     pub trusted: bool,
 }
 impl User {
     pub fn require_admin(&self) -> Result<()> {
-        ensure!(self.admin, "需要管理员设备确认");
+        ensure!(self.admin, "需要通过双重验证的管理员账号");
         Ok(())
     }
+}
+
+/// Never promote a password-only session on another browser of the same account.
+pub fn activate_admin(tx: &Transaction, browser: &str, login: &str) -> Result<()> {
+    let updated = tx.execute(
+        "UPDATE devices SET trusted=1,expires=0 WHERE id=? AND kind='browser'
+         AND user_id IN (SELECT id FROM users WHERE admin=1 AND two_factor IS NOT NULL)",
+        [browser],
+    )?;
+    ensure!(updated == 1, "管理员尚未完成双重验证");
+    let updated = tx.execute(
+        "UPDATE logins SET verified=1 WHERE hash=? AND browser=? AND expires>?",
+        params![login, browser, now()],
+    )?;
+    ensure!(updated == 1, "请重新登录");
+    Ok(())
+}
+
+fn site_identity(db: &Connection, dir: &Path) -> Result<(SigningKey, String)> {
+    let path = dir.join("site-signing.key");
+    let expected: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE name='authority'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let signing = if path.try_exists()? {
+        SigningKey::from_slice(&Zeroizing::new(std::fs::read(&path)?))
+            .context("站点签名密钥格式错误")?
+    } else {
+        ensure!(
+            expected.is_none(),
+            "缺少站点签名密钥，请从备份恢复 site-signing.key"
+        );
+        let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        save_private(&path, &Zeroizing::new(key.to_bytes())[..])?;
+        key
+    };
+    let authority = B64.encode(signing.verifying_key().to_encoded_point(false).as_bytes());
+    if let Some(expected) = expected {
+        ensure!(
+            authority == expected,
+            "站点签名密钥与数据库不匹配，请从备份恢复"
+        );
+    } else {
+        db.execute(
+            "INSERT INTO settings(name,value) VALUES('authority',?)",
+            [&authority],
+        )?;
+    }
+    Ok((signing, authority))
 }
 
 impl Store {
     pub fn new(dir: &Path) -> Result<(Self, Option<String>)> {
         let mut db = db(&dir.join("server.sqlite3"))?;
         schema::migrate(&mut db)?;
+        let (signing, authority) = site_identity(&db, dir)?;
         let store = Self {
             db,
+            signing,
+            authority,
             peers: HashMap::new(),
             challenges: HashMap::new(),
             two_factor: TwoFactor::new(dir),
@@ -83,15 +147,18 @@ impl Store {
     pub fn user(&self, hash: &str) -> Result<User> {
         self.db
             .query_row(
-                "SELECT d.id,d.admin,d.trusted,u.id,u.username FROM logins l
+                "SELECT d.id,u.admin,d.trusted,u.id,u.username,l.verified AND u.two_factor IS NOT NULL FROM logins l
                  JOIN devices d ON d.id=l.browser JOIN users u ON u.id=d.user_id
                  WHERE d.kind='browser' AND l.hash=?1 AND l.expires>?2 AND (d.expires=0 OR d.expires>?2)",
                 params![hash, now()],
                 |r| {
+                    let admin_account: bool = r.get(1)?;
+                    let trusted = r.get::<_,bool>(2)? && (!admin_account || r.get::<_,bool>(5)?);
                     Ok(User {
                         id: r.get(0)?,
-                        admin: r.get(1)?,
-                        trusted: r.get(2)?,
+                        admin_account,
+                        admin: admin_account && trusted,
+                        trusted,
                         account_id: r.get(3)?,
                         username: r.get(4)?,
                     })
@@ -109,7 +176,7 @@ impl Store {
             .context("主机身份已失效")
     }
     pub fn authorized(&self, host: &str, browser: &str) -> bool {
-        self.db.query_row("SELECT 1 FROM grants g JOIN devices b ON b.id=g.browser JOIN devices h ON h.id=g.host
+        self.db.query_row("SELECT 1 FROM host_access g JOIN devices b ON b.id=g.browser JOIN devices h ON h.id=g.host
              WHERE h.id=?1 AND b.id=?2 AND h.trusted AND b.trusted AND (b.expires=0 OR b.expires>?3)",params![host,browser,now()],|_|Ok(())).is_ok()
     }
     pub fn grant(&self, browser: &str) -> Result<Grant> {
@@ -129,23 +196,49 @@ impl Store {
             )
             .context("找不到浏览器")
     }
-    pub fn grants(&self, host: &str) -> Result<Vec<Grant>> {
-        let mut stmt=self.db.prepare("SELECT b.id,b.key,b.signer,b.expires,g.signature FROM grants g JOIN devices b ON g.browser=b.id JOIN devices h ON g.host=h.id WHERE h.id=?1 AND h.trusted AND b.trusted AND (b.expires=0 OR b.expires>?2)")?;
+    pub fn grants(&self, host: &str) -> Result<Vec<AccessGrant>> {
+        let mut stmt = self.db.prepare(
+            "SELECT b.id,b.key,b.signer,b.expires,g.signature,g.issuer,g.admin
+            FROM host_access g JOIN devices b ON g.browser=b.id JOIN devices h ON g.host=h.id
+            WHERE h.id=?1 AND h.trusted AND b.trusted AND (b.expires=0 OR b.expires>?2)
+            ORDER BY b.id",
+        )?;
         Ok(stmt
             .query_map(params![host, now()], |r| {
-                Ok(Grant {
-                    browser: r.get(0)?,
-                    key: r.get(1)?,
-                    signer: r.get(2)?,
-                    expires: r.get(3)?,
-                    signature: r.get(4)?,
+                Ok(AccessGrant {
+                    grant: Grant {
+                        browser: r.get(0)?,
+                        key: r.get(1)?,
+                        signer: r.get(2)?,
+                        expires: r.get(3)?,
+                        signature: r.get(4)?,
+                    },
+                    issuer: r.get(5)?,
+                    admin: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub fn sync(&self, host: &str, challenge: &str) -> Result<Wire> {
+        let key: String = self.db.query_row(
+            "SELECT key FROM devices WHERE id=? AND kind='host'",
+            [host],
+            |r| r.get(0),
+        )?;
+        let grants = self.grants(host)?;
+        let signature: Signature = self
+            .signing
+            .sign(&access_payload(host, &key, challenge, &grants)?);
+        Ok(Wire::Sync {
+            grants,
+            authority: self.authority.clone(),
+            signature: B64.encode(signature.to_bytes()),
+        })
+    }
     pub fn state(&self, user: &User) -> Result<Value> {
         let mut devices = self.db.prepare(
-            "SELECT d.id,d.name,d.kind,d.key,d.signer,d.created,d.trusted,d.expires,d.version,u.username
+            "SELECT d.id,d.name,d.kind,d.key,d.signer,d.created,d.trusted,d.expires,d.version,u.username,
+                u.admin,d.account_access,d.id IN (SELECT id FROM verified_admins)
              FROM devices d LEFT JOIN users u ON d.user_id=u.id ORDER BY d.created",
         )?;
         let mut hosts = vec![];
@@ -164,16 +257,25 @@ impl Store {
                 if !user.admin && !self.authorized(&id, &user.id) {
                     continue;
                 }
-                let online = self.peers.values().any(|p| p.host && p.device == id);
+                let online = self.peers.values().any(|p| p.is_host() && p.device == id);
                 let version: String = row.get(8)?;
-                hosts.push(json!({"id":id,"name":name,"key":key,"fingerprint":fingerprint(&key),"online":online,"version":version,"pending":!trusted,"ready":false,"expires":0}));
+                let upgrade_required = !row.get::<_, bool>(11)?;
+                hosts.push(json!({"id":id,"name":name,"key":key,"fingerprint":fingerprint(&key),"online":online,"version":version,"pending":!trusted,"ready":false,"expires":0,"upgradeRequired":upgrade_required}));
             } else if user.admin || id == user.id {
                 let username: String = row.get(9)?;
+                let admin: bool = row.get(10)?;
+                let status = if admin && !row.get::<_, bool>(12)? {
+                    "unverified"
+                } else if trusted {
+                    "trusted"
+                } else {
+                    "pending"
+                };
                 let mut links = self.db.prepare("SELECT host FROM grants WHERE browser=?")?;
                 let scope = links
                     .query_map([&id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                browsers.push(json!({"id":id,"name":name,"username":username,"key":key,"signer":signer,"fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,"expires":expires,"status":if trusted{"trusted"}else{"pending"}}));
+                browsers.push(json!({"id":id,"name":name,"username":username,"admin":admin,"key":key,"signer":signer,"fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,"expires":expires,"status":status}));
             }
         }
         let kinds: Option<String> = self
@@ -186,20 +288,15 @@ impl Store {
             .optional()?;
         let kinds: Vec<String> = serde_json::from_str(kinds.as_deref().unwrap_or("[]"))?;
         Ok(json!({
-            "phase":if user.trusted{"ready"}else{"pending"}, "admin":user.admin,
+            "phase":if user.trusted{"ready"}else if user.admin_account{"twoFactorSetup"}else{"pending"},
+            "admin":user.admin, "adminAccount":user.admin_account,
             "id":user.id, "username":user.username, "twoFactor":self.has_two_factor(&user.account_id)?,
             "version":VERSION, "hosts":hosts, "browsers":browsers, "pushKinds":kinds
         }))
     }
     pub fn changed(&self) {
         for peer in self.peers.values() {
-            if peer.host {
-                if let Ok(grants) = self.grants(&peer.device) {
-                    peer.send(Wire::Sync { grants });
-                }
-            } else {
-                peer.send(Wire::Changed);
-            }
+            peer.changed(self);
         }
     }
     pub fn expire(&mut self) {
@@ -209,7 +306,10 @@ impl Store {
         let _ = self
             .db
             .execute("DELETE FROM pairings WHERE expires<=?", [ts]);
-        let count=self.db.execute("DELETE FROM devices WHERE (expires!=0 AND expires<=?1) OR (trusted=0 AND created<?2)",params![ts,ts-86_400_000]).unwrap_or_default();
+        let count=self.db.execute("DELETE FROM devices WHERE (expires!=0 AND expires<=?1)
+            OR (trusted=0 AND created<?2 AND (kind='host' OR user_id IN (SELECT id FROM users WHERE admin=0)
+                OR NOT EXISTS(SELECT 1 FROM logins l WHERE l.browser=devices.id AND l.expires>?1)))",
+            params![ts,ts-86_400_000]).unwrap_or_default();
         let sessions = self
             .db
             .execute("DELETE FROM logins WHERE expires<=?", [ts])
@@ -221,7 +321,7 @@ impl Store {
     }
     pub fn close_invalid(&self) {
         for peer in self.peers.values() {
-            if peer.host {
+            if peer.is_host() {
                 if !self
                     .db
                     .query_row("SELECT 1 FROM devices WHERE id=?", [&peer.device], |_| {

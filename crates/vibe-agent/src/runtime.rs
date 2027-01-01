@@ -133,9 +133,15 @@ impl Driver {
                     .context("原生进程输入超时，请核查结果")??;
             }
             if !self.output.events.is_empty() {
+                let mut input_ready = false;
                 if !ready {
                     for event in &self.output.events {
                         match event {
+                            Event::Ready(_) => {
+                                ready = true;
+                                input_ready = true;
+                            }
+                            Event::InputReady => input_ready = true,
                             Event::Request(approval) => {
                                 approvals.insert(request_id(&approval.request));
                             }
@@ -146,26 +152,18 @@ impl Driver {
                         }
                     }
                 }
-                let startup = self
-                    .output
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, Event::Ready(_)));
-                let initial = startup && self.first.is_some();
                 self.target
                     .apply(|session, ctx| {
                         for event in self.output.events.drain(..) {
-                            session.apply_event(ctx, event, initial)?;
+                            session.apply_event(ctx, event)?;
                         }
                         Ok(())
                     })
                     .await?;
-                if startup {
-                    ready = true;
-                    if let Some(action) = self.first.take() {
-                        self.adapter.input(action, &mut self.output)?;
-                        continue;
-                    }
+                // Claude 复制须先发送首条消息，再等待独立 ID，期间保留初始化超时。
+                if input_ready && let Some(action) = self.first.take() {
+                    self.adapter.input(action, &mut self.output)?;
+                    continue;
                 }
             }
             if ready && let Some(action) = pending.pop_front() {
@@ -231,7 +229,7 @@ impl Session {
         };
         let adapter: Box<dyn Adapter> = match self.agent.as_str() {
             "codex" => Box::new(Codex::new(launch.clone())),
-            "claude" => Box::new(Claude::new(&launch)),
+            "claude" => Box::new(Claude::new(&launch, self.claude_fork.clone())),
             _ => bail!("未安装此适配器"),
         };
         let mut command = adapter.start(&launch)?;
@@ -369,13 +367,16 @@ impl Session {
         }
         Ok(())
     }
-    fn apply_event(&mut self, ctx: &Context, event: Event, initial: bool) -> Result<()> {
+    fn apply_event(&mut self, ctx: &Context, event: Event) -> Result<()> {
         self.updated_at = now();
         match event {
+            Event::InputReady => return Ok(()),
             Event::Ready(id) => {
                 self.native_id = Some(id);
-                if !initial {
-                    self.status = "idle".into();
+                self.claude_fork = None;
+                self.copying_from = None;
+                if self.fork_pending {
+                    self.set_status();
                 }
             }
             Event::Features(key, values) => {
@@ -468,10 +469,62 @@ pub(crate) fn validate_attachments(ctx: &Context, input: &mut Input) -> Result<(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fork_waits_for_both_thread_id_and_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = crate::Manager::new(
+            dir.path(),
+            vibe_workspace::Workspace::new(dir.path(), vec![])?,
+            false,
+            Default::default(),
+            tokio::sync::broadcast::channel(8).0,
+        )?;
+        let store = manager.state.lock().await;
+        for ready_first in [true, false] {
+            let mut copy = Session::new(
+                "pc",
+                ".".into(),
+                "codex",
+                "chat",
+                "副本",
+                Options::default(),
+            );
+            copy.fork_pending = true;
+            copy.copying_from = Some(id());
+            copy.status = "running".into();
+            let request = Approval {
+                id: id(),
+                title: "复制审批".into(),
+                detail: String::new(),
+                questions: vec![],
+                request: serde_json::json!({"id": 1}),
+            };
+            copy.apply_event(&store.ctx, Event::Request(request))?;
+            let ready = Event::Ready(id());
+            let resolved = Event::Resolved(1.into());
+            let (first, last) = if ready_first {
+                (ready, resolved)
+            } else {
+                (resolved, ready)
+            };
+            copy.apply_event(&store.ctx, first)?;
+            assert!(copy.fork_pending);
+            assert_eq!(
+                copy.status,
+                if ready_first { "approval" } else { "running" }
+            );
+            copy.apply_event(&store.ctx, last)?;
+            assert!(!copy.fork_pending && copy.copying_from.is_none());
+            assert_eq!(copy.status, "idle");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_release_resumable_idle_chat() -> Result<()> {
         let mut session = Session::new(

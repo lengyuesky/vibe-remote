@@ -1,54 +1,62 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
-
-const art = ref<HTMLCanvasElement>()
-function draw() {
-  const canvas = art.value
-  const ctx = canvas?.getContext('2d')
-  if (!canvas || !ctx || !canvas.clientWidth) return
-  const w = canvas.clientWidth
-  const h = canvas.clientHeight
-  const scale = Math.min(window.devicePixelRatio, 2)
-  canvas.width = w * scale
-  canvas.height = h * scale
-  ctx.scale(scale, scale)
-  ctx.fillStyle = '#0c1523'
-  ctx.fillRect(0, 0, w, h)
-  const glow = ctx.createRadialGradient(w * .6, h * .65, 0, w * .6, h * .65, Math.max(w, h) * .65)
-  glow.addColorStop(0, '#154d79aa')
-  glow.addColorStop(1, '#10233700')
-  ctx.fillStyle = glow
-  ctx.fillRect(0, 0, w, h)
-  ctx.fillStyle = '#a9e8ff28'
-  for (let x = w / 2 % 22; x < w; x += 22) {
-    for (let y = 0; y < h; y += 22) ctx.fillRect(x, y, 1.2, 1.2)
-  }
-  ctx.globalCompositeOperation = 'screen'
-  const waveHeight = Math.min(w * .41, h * .32)
-  for (let j = 0; j < 92; j++) {
-    const t = j / 91
-    const gradient = ctx.createLinearGradient(0, 0, w, 0)
-    gradient.addColorStop(0, '#4070fa72')
-    gradient.addColorStop(.26, '#4ab6fa95')
-    gradient.addColorStop(.55, '#57fcdda0')
-    gradient.addColorStop(.84, '#4b8affe0')
-    gradient.addColorStop(1, '#537bff54')
-    ctx.strokeStyle = gradient
-    ctx.globalAlpha = .25 + .66 * (1 - t) ** 2 + .07 * Math.sin(t * 5)
-    ctx.lineWidth = j % 13 === 0 ? 1.15 : .75
-    ctx.beginPath()
-    for (let x = -2; x <= w + 2; x += 2) {
-      const u = x / w
-      const envelope = Math.exp(-(((u - .62) / .42) ** 2))
-      const y = h * .56 + waveHeight * (t * .9 - .4 + .32 * Math.sin(u * 6 + t * 2) + envelope * (.79 * Math.sin(u * 9.2 + t * 3.3 - 1.2) - .24 * Math.cos(u * 13 + t * 7)))
-      ctx.lineTo(x, y)
-    }
-    ctx.stroke()
-  }
-}
-const observer = new ResizeObserver(draw)
-onMounted(() => { if (art.value) observer.observe(art.value) })
-onUnmounted(() => observer.disconnect())
+import { LockKeyhole } from 'lucide-vue-next'
+import RemoteLandscape from './RemoteLandscape.vue'
 </script>
-<template><canvas ref="art" aria-hidden="true" /></template>
-<style scoped>canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }</style>
+
+<template>
+  <section class="art">
+    <div class="wordmark row"><img alt="" src="/icon-192.png" />Vibe Remote</div>
+    <div class="intro">
+      <strong>远程开发工作台</strong>
+      <span class="row"><LockKeyhole />端到端加密</span>
+    </div>
+    <RemoteLandscape />
+  </section>
+</template>
+
+<style scoped>
+.art {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  color: #172d55;
+  background: linear-gradient(165deg, #f1f7ff 6%, #dfecff 58%, #bbd8ff);
+  padding: clamp(32px, 4.8vw, 96px);
+}
+:root[data-theme="dark"] .art {
+  color: #eef5ff;
+  background: linear-gradient(160deg, #121e32 8%, #1a3157 62%, #2e5390);
+}
+.wordmark { font-size: 22px; font-weight: 640; letter-spacing: -.8px; gap: 11px; }
+.wordmark img { width: 38px; height: 38px; border-radius: 11px; }
+.intro { position: absolute; top: 32%; }
+.intro strong { font-size: clamp(29px, 3vw, 52px); font-weight: 600; line-height: 1.35; letter-spacing: .015em; }
+.intro span { margin-top: 16px; opacity: .77; font-size: 14px; }
+.landscape { position: absolute; right: -7%; bottom: 0; width: max(118%, 93vh); height: auto; z-index: -1; }
+@media (min-width: 851px) and (max-aspect-ratio: 5/4) {
+  .landscape { right: -25%; width: 165%; }
+}
+@media (min-width: 851px) and (min-aspect-ratio: 2/1) {
+  .intro { top: 27%; }
+  .landscape { width: 105%; bottom: -6%; }
+}
+@media (min-width: 851px) and (max-height: 510px) {
+  .intro { display: none; }
+  .art { padding-top: 28px; }
+}
+@media (max-width: 850px) {
+  .art { flex: none; padding: max(21px, env(safe-area-inset-top)) 7vw; height: clamp(112px, 19dvh, 185px); }
+  .wordmark { font-size: 20px; gap: 9px; }
+  .wordmark img { width: 32px; height: 32px; border-radius: 9px; }
+  .intro strong { display: none; }
+  .intro { position: static; }
+  .intro span { font-size: 12px; margin-top: 9px; gap: 6px; }
+  .intro svg { width: 14px; }
+  .landscape { width: clamp(345px, 94vw, 590px); right: -7%; bottom: -14%; mask-image: linear-gradient(90deg,transparent,#000 47%); }
+}
+@media (max-width: 850px) and (max-height: 600px) {
+  .art { height: auto; padding-block: max(14px, env(safe-area-inset-top)) 14px; }
+  .intro { display: none; }
+  .landscape { width: 285px; bottom: -29px; }
+}
+</style>

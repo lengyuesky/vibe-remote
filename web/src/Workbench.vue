@@ -10,7 +10,7 @@ import {
   activate, addMention, close as closeTab, create, currentHost, currentMachine, currentProject, focused,
   openDocument, projectAdded, removeProject, show, switchHost, useLayout, view,
 } from './bench'
-import { date, mobile, narrow, prefs } from './ui'
+import { date, keyboardOpen, mobile, narrow, prefs, touch } from './ui'
 import TabBar from './components/TabBar.vue'
 import Projects from './components/Projects.vue'
 import Modal from './components/Modal.vue'
@@ -31,20 +31,40 @@ const WorkspaceEditor = defineAsyncComponent(() => import('./workspace/Workspace
 useCatalog()
 useLayout()
 const hostMenu = ref(false)
-const width = ref(window.innerWidth)
-const narrowPanel = computed(() => narrow.value || width.value * 100 / prefs.zoom - (prefs.left ? prefs.leftSize : 0) - prefs.rightSize < 395)
-const right = computed(() => mobile.value ? view.screen === 'files' : !view.maximized && (narrowPanel.value ? view.rightOverlay : prefs.right))
-const left = computed(() => mobile.value ? view.screen === 'projects' : !view.maximized && prefs.left)
+const firstHost = computed(() => !mobile.value && !hosts.value.length && !view.tabs.length)
+const layout = ref<HTMLElement>()
+const panels = ref<HTMLElement>()
+const width = ref(window.innerWidth * 100 / prefs.zoom)
+const panelHeight = ref(0)
+const measure = new ResizeObserver(entries => {
+  for (const entry of entries) {
+    if (entry.target === layout.value) width.value = entry.contentRect.width
+    if (entry.target === panels.value) panelHeight.value = entry.contentRect.height
+  }
+})
+// 分屏时按实际可用宽度收起侧栏，保留用户原来的单栏偏好。
+const minCenter = computed(() => touch.value && view.secondary && view.split === 'horizontal' ? 660 : 395)
+const floatLeft = computed(() => touch.value && !mobile.value && width.value - prefs.leftSize < minCenter.value)
+const leftOverlay = ref(false)
+const narrowPanel = computed(() => narrow.value || floatLeft.value || width.value - (prefs.left ? prefs.leftSize : 0) - prefs.rightSize < minCenter.value)
+const right = computed(() => mobile.value ? view.screen === 'files' : !firstHost.value && !view.maximized && (narrowPanel.value ? view.rightOverlay : prefs.right))
+const left = computed(() => mobile.value ? view.screen === 'projects' : !firstHost.value && !view.maximized && (floatLeft.value ? leftOverlay.value : prefs.left))
 const shellsAllowed = computed(() => currentMachine.value?.agents.some(a => a.id === 'shell' && a.available))
 const hasShell = computed(() => !mobile.value && !view.maximized && view.showShell && shellsAllowed.value)
 const showCenter = computed(() => !mobile.value || view.screen === 'view')
-const split = computed(() => !mobile.value && !!view.secondary && !view.maximized)
+const split = computed(() => {
+  if (mobile.value || !view.secondary || view.maximized) return false
+  if (!touch.value) return true
+  // 上下分屏每栏至少留出标题、输入区和一条消息的空间。保留分屏选择，旋转或收键盘后自动恢复。
+  if (view.split === 'vertical') return !keyboardOpen.value && panelHeight.value >= 420
+  return !keyboardOpen.value || panelHeight.value >= 220
+})
 const title = computed(() => {
   if (view.screen === 'view' && focused.value) {
     const t = focused.value
     return t.id ? session(t.hostId, t.id)?.title || t.title : t.title
   }
-  return { activity: '动态', projects: '项目', view: '工作台', files: currentProject.value?.name || '项目工具', devices: '设备' }[view.screen]
+  return { activity: '动态', projects: '项目', view: '工作台', files: currentProject.value?.name || '项目工具', devices: '设备管理' }[view.screen]
 })
 const mobileTabs = ref(false)
 const returnTo = ref<'activity' | 'projects' | 'view'>('activity')
@@ -59,9 +79,23 @@ watch(() => view.screen, (next, prior) => {
   if (next === 'view' && prior !== 'files') returnTo.value = prior === 'projects' ? 'projects' : 'activity'
   mobileTabs.value = false
 })
-watch(() => view.dialog, () => { hostMenu.value = false })
-function onResize() { width.value = window.innerWidth }
+function dismissPanels() {
+  leftOverlay.value = false
+  view.rightOverlay = false
+}
+watch([mobile, floatLeft, narrowPanel], () => {
+  dismissPanels()
+  hostMenu.value = mobileTabs.value = false
+})
+watch(() => view.dialog, () => { hostMenu.value = false; leftOverlay.value = false })
+function switchLeft() {
+  if (floatLeft.value) {
+    view.rightOverlay = false
+    leftOverlay.value = !leftOverlay.value
+  } else prefs.left = !prefs.left
+}
 function switchRight() {
+  leftOverlay.value = false
   if (mobile.value) view.screen = 'files'
   else if (narrowPanel.value) view.rightOverlay = !view.rightOverlay
   else prefs.right = !prefs.right
@@ -94,7 +128,7 @@ function resize(e: PointerEvent, side: 'leftSize' | 'rightSize' | 'shellSize') {
 function shortcut(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing || document.querySelector('[role="dialog"]')) return
   if (e.key === 'Escape') {
-    view.rightOverlay = false
+    dismissPanels()
     view.maximized = false
     hostMenu.value = false
     return
@@ -104,10 +138,10 @@ function shortcut(e: KeyboardEvent) {
   if (key === 'k') show('search')
   else if (key === ',' ) show('settings')
   else if (key === 'n') create()
-  else if (key === 'b') prefs.left = !prefs.left
+  else if (key === 'b' && !firstHost.value) switchLeft()
   else if (key === 'j' && shellsAllowed.value) view.showShell = !view.showShell
   else if (key === 'i' && e.shiftKey) show('activity')
-  else if (e.altKey && e.key === 'ArrowRight') switchRight()
+  else if (e.altKey && e.key === 'ArrowRight' && !firstHost.value) switchRight()
   else if (/^[1-9]$/.test(key) && view.tabs[Number(key) - 1]) activate(view.tabs[Number(key) - 1])
   else return
   e.preventDefault()
@@ -124,7 +158,8 @@ function hash() {
 }
 onMounted(() => {
   document.addEventListener('click', onClick)
-  window.addEventListener('resize', onResize)
+  if (layout.value) measure.observe(layout.value)
+  if (panels.value) measure.observe(panels.value)
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener('hashchange', hash)
@@ -134,7 +169,7 @@ onMounted(() => {
 onUnmounted(() => {
   document.title = 'Vibe Remote'
   document.removeEventListener('click', onClick)
-  window.removeEventListener('resize', onResize)
+  measure.disconnect()
   window.removeEventListener('keydown', shortcut)
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener('hashchange', hash)
@@ -151,10 +186,10 @@ onUnmounted(() => {
         <strong class="ellipsis mobile-title">{{ title }}</strong>
       </template>
       <template v-else>
-        <div class="brand row"><img alt="" src="/icon-192.png" />Vibe Remote</div>
-        <button class="icon" aria-label="切换左栏" title="切换左栏" @click="prefs.left = !prefs.left"><PanelLeft /></button>
+        <div class="brand row" :class="{ welcome: firstHost }"><img alt="" src="/icon-192.png" />Vibe Remote</div>
+        <button v-if="!firstHost" class="icon" aria-label="切换左栏" title="切换左栏" :aria-expanded="left" @click="switchLeft"><PanelLeft /></button>
       </template>
-      <div class="host-select" v-if="!mobile || view.screen === 'projects'">
+      <div class="host-select" v-if="!firstHost && (!mobile || view.screen === 'projects')">
         <button class="row host-btn" aria-label="切换主机" @click.stop="hostMenu = !hostMenu">
           <Laptop v-if="!mobile" /><i class="dot" v-if="currentHost" :class="{ online: online(view.hostId) }" />
           <span class="ellipsis">{{ currentHost?.name || '选择主机' }}</span><ChevronDown />
@@ -162,16 +197,16 @@ onUnmounted(() => {
         <div class="menu" v-if="hostMenu">
           <button v-for="h of hosts" :key="h.id" @click="chooseHost(h.id)"><i class="dot" :class="{ online: h.ready }" /><span class="ellipsis grow">{{ h.name }}</span><span class="muted small">{{ h.ready ? '在线' : h.online ? '连接中' : '离线' }}</span></button>
           <button v-if="state.admin" @click="show('pair')"><Plus />添加主机</button>
-          <button @click="show('devices')"><MonitorSmartphone />管理设备</button>
+          <button @click="show('devices')"><MonitorSmartphone />设备管理</button>
         </div>
       </div>
       <span class="grow" />
-      <button v-if="!mobile" class="command row" title="命令面板" @click="show('search')"><Search />搜索或输入命令<span class="grow" /><kbd>⌘ K</kbd></button>
+      <button v-if="!mobile" class="command row" title="命令面板" aria-label="命令面板" @click="show('search')"><Search /><span class="ellipsis">搜索或输入命令</span><span class="grow" /><kbd>⌘ K</kbd></button>
       <span class="grow" />
       <template v-if="!mobile">
         <button class="icon" v-if="shellsAllowed" title="普通终端" aria-label="普通终端" :class="{ on: hasShell }" @click="view.showShell = !hasShell; view.maximized = false"><SquareTerminal /></button>
-        <button class="icon" aria-label="切换右栏" title="切换右栏" :class="{ on: right }" @click="switchRight"><PanelRight /></button>
-        <span class="divider" />
+        <button v-if="!firstHost" class="icon" aria-label="切换右栏" title="切换右栏" :aria-expanded="right" :class="{ on: right }" @click="switchRight"><PanelRight /></button>
+        <span v-if="!firstHost" class="divider" />
         <button class="icon flag" aria-label="收件箱" title="收件箱" @click="show('activity')"><Bell /><span class="badge" v-if="unread">{{ unread }}</span></button>
         <button class="icon flag" aria-label="设备管理" title="设备管理" @click="show('devices')"><MonitorSmartphone /><span class="badge" v-if="pending">{{ pending }}</span></button>
       </template>
@@ -184,17 +219,17 @@ onUnmounted(() => {
     </header>
     <div class="note warning offline" v-if="!state.connected"><WifiOff />连接中断，正在重连。{{ state.offlineAt ? '最近同步于 ' + date(state.offlineAt) : '' }}</div>
     <div class="note error offline" v-else-if="state.error">{{ state.error }}</div>
-    <div class="layout">
+    <div class="layout" ref="layout">
       <section class="mobile-page" v-if="mobile" v-show="view.screen === 'activity'">
         <Activity v-if="hosts.length || pending" /><StartView v-else />
       </section>
       <section class="mobile-page" v-if="mobile && view.screen === 'devices'"><Devices /></section>
-      <aside class="left" v-show="left" :style="{ width: mobile ? '100%' : prefs.leftSize + 'px' }">
-        <Projects /><div class="grip" v-if="!mobile" @pointerdown="resize($event,'leftSize')" />
+      <aside class="left" :class="{ overlay: floatLeft }" v-show="left" :style="{ width: mobile ? '100%' : prefs.leftSize + 'px' }">
+        <Projects @opened="leftOverlay = false" /><div class="grip" v-if="!mobile" @pointerdown="resize($event,'leftSize')" />
       </aside>
       <div class="center" v-show="showCenter">
-        <TabBar v-if="!mobile" />
-        <div class="panels" :class="{ split, vertical: view.split === 'vertical' }">
+        <TabBar v-if="!mobile && !firstHost" />
+        <div class="panels" ref="panels" :class="{ split, vertical: view.split === 'vertical' }">
           <StartView v-if="!view.tabs.length" />
           <section class="pane" :class="{ second: t.key === view.secondary, focused: view.focus === t.key }" v-for="t in view.tabs" :key="t.key"
             v-show="split ? [view.primary,view.secondary].includes(t.key) : view.focus === t.key" @pointerdown.capture="view.focus !== t.key && activate(t)">
@@ -207,24 +242,24 @@ onUnmounted(() => {
           <ShellBar :key="view.hostId" />
         </div>
       </div>
-      <div v-if="right && narrowPanel && !mobile" class="dismiss" @click="view.rightOverlay = false" />
+      <div v-if="!mobile && ((right && narrowPanel) || (left && floatLeft))" class="dismiss" @click="dismissPanels" />
       <aside v-if="right" class="right" :class="{ overlay: narrowPanel && !mobile }" :style="{ width: mobile ? '100%' : prefs.rightSize + 'px' }">
         <div v-if="!mobile" class="grip" @pointerdown="resize($event,'rightSize')" />
         <WorkspacePanel :key="JSON.stringify([view.hostId,view.cwd])" :host-id="view.hostId" :path="view.cwd" @open="openDocument" @mention="addMention" @added="projectAdded" @removed="removeProject($event, true)" />
       </aside>
     </div>
-    <footer class="status-line row" v-if="!mobile">
+    <footer class="status-line row" v-if="!mobile && !firstHost">
       <span class="row" :class="{ success: currentHost?.ready }"><LockKeyhole v-if="currentHost?.ready" /><i v-else class="dot" />{{ currentHost?.ready ? '端到端加密' : currentHost?.online ? '连接中' : '未连接主机' }}</span>
       <span class="muted" v-if="currentHost?.ready && currentHost.latency != null">{{ currentHost.latency }} ms</span>
       <span class="ellipsis grow mono" :title="view.cwd">{{ view.cwd }}</span>
       <span class="row" v-if="currentMachine?.agents.length"><span v-for="a of currentMachine.agents.filter(a => a.available && a.id !== 'shell')" :key="a.id" :title="a.version">{{ a.name }}</span></span>
       <span v-if="state.version">v{{ state.version }}</span>
     </footer>
-    <nav class="mobile-nav" aria-label="主导航" v-else-if="view.screen !== 'view' && view.screen !== 'files'">
+    <nav class="mobile-nav" aria-label="主导航" v-else-if="mobile && view.screen !== 'view' && view.screen !== 'files'">
       <button :class="{ selected: view.screen === 'activity' }" @click="show('activity')"><Bell />动态<span class="badge" v-if="unread">{{ unread }}</span></button>
       <button :class="{ selected: view.screen === 'projects' }" @click="view.screen = 'projects'"><FolderKanban />项目</button>
       <button @click="create()"><CirclePlus />新建</button>
-      <button :class="{ selected: view.screen === 'devices' }" @click="show('devices')"><MonitorSmartphone />设备<span class="badge" v-if="pending">{{ pending }}</span></button>
+      <button :class="{ selected: view.screen === 'devices' }" @click="show('devices')"><MonitorSmartphone />设备管理<span class="badge" v-if="pending">{{ pending }}</span></button>
     </nav>
   </main>
   <Modal v-if="view.dialog === 'devices'" title="设备管理" :width="570" @close="show('')"><Devices /></Modal>
@@ -244,17 +279,20 @@ onUnmounted(() => {
 </template>
 <style scoped>
 .bench { display: flex; height: 100%; min-height: 0; flex-direction: column; background: var(--surface); overflow: hidden; }
-.top { position: relative; z-index: 62; min-height: 48px; padding: 6px 12px; flex: none; gap: 6px; background: var(--titlebar); border-bottom: 1px solid var(--border); }
-.brand { margin-right: 14px; font-weight: 600; font-size: 15px; letter-spacing: -.45px; flex: none; }
-.top img { width: 29px; height: 29px; border-radius: 8px; }
+.top { position: relative; z-index: 62; min-height: 52px; padding: 8px 15px; flex: none; gap: 5px; background: var(--titlebar); border-bottom: 1px solid var(--border); }
+.brand { margin-right: 12px; padding-right: 17px; border-right: 1px solid var(--border); font-weight: 640; font-size: 16px; letter-spacing: -.48px; flex: none; }
+.brand.welcome { border: 0; }
+.top .icon { width: 32px; height: 32px; }
+.top img { width: 30px; height: 30px; border-radius: 9px; }
 .host-select { position: relative; min-width: 0; max-width: min(200px,24vw); }
-.host-btn { padding: 5px 8px; width: 100%; font-size: 12px; font-weight: 500; }
+.host-btn { padding: 7px 9px; width: 100%; font-size: 13px; font-weight: 520; gap: 7px; }
+.host-btn svg:last-child { color: var(--subtle); width: 14px; }
 .host-btn:hover { background: var(--hover); }
 .host-select .menu { left: 0; width: 230px; top: calc(100% + 7px); }
-.command { border: 1px solid var(--border); font-size: 12px; color: var(--muted); background: var(--surface); padding: 5px 8px; width: min(23vw,360px); gap: 7px; }
+.command { border: 1px solid var(--border); font-size: 12px; color: var(--muted); background: var(--panel); padding: 6px 9px 6px 12px; border-radius: 10px; width: min(27vw,390px); gap: 9px; }
 .command svg { width: 14px; height: 14px; }
-.command kbd { font: 11px var(--font); padding: 0 4px; }
-.command:hover { border-color: var(--subtle); }
+.command kbd { font: 11px/1.6 var(--font); padding: 0 5px; background: var(--surface); }
+.command:hover { border-color: var(--outline); background: var(--surface); box-shadow: var(--raised); }
 .divider { background: var(--border); height: 18px; width: 1px; margin: 0 2px; }
 .flag,.mobile-nav button { position: relative; }
 .flag .badge { position: absolute; top: -4px; right: -6px; }
@@ -263,7 +301,9 @@ onUnmounted(() => {
 .left,.right,.bottom-shell { position: relative; min-height: 0; min-width: 0; background: var(--panel); flex-shrink: 0; }
 .left { border-right: 1px solid var(--border); }
 .right { border-left: 1px solid var(--border); }
-.right.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 58; box-shadow: var(--shadow); max-width: 82%; }
+.overlay { position: absolute; top: 0; bottom: 0; z-index: 58; box-shadow: var(--shadow); max-width: 82%; }
+.right.overlay { right: 0; }
+.left.overlay { left: 0; }
 .dismiss { position: absolute; inset: 0; z-index: 57; background: #09162829; }
 .grip { position: absolute; z-index: 55; touch-action: none; }
 .grip:hover, .grip:active { background: var(--accent); opacity: .58; }
@@ -283,20 +323,47 @@ onUnmounted(() => {
 .status-line { flex: none; background: var(--titlebar); border-top: 1px solid var(--border); color: var(--muted); padding: 4px 13px; font-size: 11px; gap: 14px; }
 .status-line svg { height: 12px; width: 12px; }
 .mobile-page { overflow: auto; width: 100%; padding: 14px; }
-.mobile-nav { display: flex; padding-bottom: env(safe-area-inset-bottom); background: var(--panel); border-top: 1px solid var(--border); }
+.mobile-nav { display: flex; padding: 4px 6px calc(4px + var(--safe-bottom)); background: var(--titlebar); border-top: 1px solid var(--border); }
 .mobile-nav button { display: flex; align-items: center; justify-content: center; flex: 1; gap: 3px; padding: 9px 0 6px; flex-direction: column; color: var(--muted); font-size: 11px; }
-.mobile-nav button.selected { color: var(--accent); }
+.mobile-nav button.selected { color: var(--accent); background: var(--accent-soft); font-weight: 550; border-radius: 12px; }
 .mobile-nav button svg { height: 21px; width: 21px; }
 .mobile-nav .badge { position: absolute; top: 4px; left: 54%; }
 @media(max-width:760px) {
-  .bench { height: 100dvh; padding-top: env(safe-area-inset-top); }
+  .bench { padding-top: env(safe-area-inset-top); }
   .top { height: 50px; padding: 6px 10px; gap: 3px; }
   .top img { margin-right: 7px; width: 27px; height: 27px; }
   .mobile-title { font-size: 16px; }
   .host-select { max-width: 39vw; }
   .host-select .menu { left: -77px; }
   .tab-count { border: 1.5px solid currentColor; width: 20px; height: 20px; font-weight: 600; margin: 0 6px; border-radius: 6px; font-size: 12px; }
-  .mobile-page, .center, .right { padding-bottom: env(safe-area-inset-bottom); }
+  .center, .right { padding-bottom: var(--safe-bottom); }
   .left, .right { border: none; }
 }
+@media (min-width: 761px) {
+  html[data-touch] .bench { padding-block: env(safe-area-inset-top) var(--safe-bottom); }
+}
+html[data-touch] .top { padding: 2px 8px; gap: 3px; min-height: 48px; }
+html[data-touch] .top .icon, html[data-touch] .host-btn, html[data-touch] .command { min-height: 44px; min-width: 44px; }
+html[data-touch] .top .badge { top: 0; right: 0; }
+html[data-touch] .tab-count { width: auto; margin: 0; border: 0; font-size: 15px; background: var(--hover); }
+html[data-touch] .command { min-height: 40px; }
+html[data-touch] .host-select .menu { top: 100%; }
+html[data-touch] .left .grip, html[data-touch] .right .grip { width: 14px; }
+html[data-touch] .left .grip { right: -7px; }
+html[data-touch] .right .grip { left: -7px; }
+html[data-touch] .bottom-shell .grip { top: -6px; height: 12px; }
+html[data-touch] .grip:not(:active) { background: transparent; }
+html[data-touch] .center { position: relative; }
+html[data-touch] .command kbd, html[data-compact] .status-line, html[data-keyboard] .status-line { display: none; }
+@media (max-width: 1024px) {
+  html[data-touch] .brand:not(.welcome) { display: none; }
+}
+/* 横屏空间不足时，普通终端盖在会话上方。收起时保留原来的分屏与草稿。 */
+html[data-compact] .bottom-shell, html[data-keyboard] .bottom-shell:focus-within {
+  position: absolute; inset: 0; z-index: 56; height: auto !important; max-height: none;
+}
+html[data-compact] .bottom-shell .grip,
+html[data-keyboard] .center:has(.panels :focus) .bottom-shell,
+html[data-keyboard][data-compact] .bench:has(.center :focus) .top,
+html[data-keyboard][data-compact] .center:focus-within > :deep(.tabs) { display: none; }
 </style>

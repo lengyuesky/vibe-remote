@@ -17,7 +17,7 @@ interface Machine {
 export const machines = reactive<Record<string, Machine>>({})
 export const hosts = computed(() => state.hosts.filter(h => !h.pending))
 export const activeHosts = computed(() => hosts.value.filter(h => h.ready && state.connected))
-export const requests = computed(() => state.browsers.filter(b => b.status === 'pending'))
+export const requests = computed(() => state.browsers.filter(b => b.status === 'pending' && !b.admin))
 export const pendingHosts = computed(() => state.hosts.filter(h => h.pending))
 export function host(id: string) { return hosts.value.find(h => h.id === id) }
 export function online(id: string) { return !!host(id)?.ready && state.connected }

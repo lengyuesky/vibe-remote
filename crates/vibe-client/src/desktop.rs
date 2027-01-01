@@ -1,4 +1,4 @@
-//! Electron 主进程用独占的标准输入输出管道管理一个接入端进程。
+//! 桌面主进程用独占的标准输入输出管道管理一个接入端进程。
 //! 首行发起操作，连接期间收到 stop 或父进程关闭管道即退出。
 use crate::{Access, Action, Config, Mode, read_config, run, runtime::Runtime};
 use anyhow::{Context, Result, bail, ensure};
@@ -137,7 +137,7 @@ fn access(roots: Vec<PathBuf>, shell: bool) -> Result<Access> {
     })
 }
 
-fn hex_groups(text: &str, count: usize, width: usize) -> bool {
+pub(super) fn hex_groups(text: &str, count: usize, width: usize) -> bool {
     text.len() == count * (width + 1) - 1
         && text
             .split('-')
@@ -185,7 +185,7 @@ impl Request {
             } => {
                 ensure!(
                     hex_groups(&code, 2, 5) && hex_groups(&verify, 4, 4),
-                    "配对码或浏览器指纹格式有误"
+                    "配对码或站点指纹格式有误"
                 );
                 let name = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 if let Some(name) = &name {

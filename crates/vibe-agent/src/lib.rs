@@ -298,6 +298,9 @@ impl Manager {
         ) {
             self.preflight(peer, &params).await?;
         }
+        if method == "session.fork" {
+            return self.copy_session(peer, &params).await;
+        }
         let catalog = if method == "session.update" && params["options"].is_object() {
             // 重启后可能先接管旧会话，恢复默认值和原生续聊都依赖本机能力。
             self.detect(false).await;
@@ -330,9 +333,88 @@ impl Manager {
             _ => store.control(peer, method, &params, catalog),
         }
     }
+
+    async fn copy_session(&self, peer: &str, params: &Value) -> Result<Value> {
+        let mut store = self.state.lock().await;
+        let source = store.copy_source(peer, params)?;
+        let native = source.native_id.clone().context("还没有原生会话")?;
+        let mut copy = Session::new(
+            peer,
+            source.cwd.clone(),
+            &source.agent,
+            "chat",
+            &format!("副本 · {}", source.title),
+            source.options.clone(),
+        );
+        copy.default_model = source.default_model.clone();
+        copy.default_effort = source.default_effort.clone();
+        let id = source.id.clone();
+        if source.agent == "claude" {
+            let revision = source.revision;
+            let cwd = source.cwd.clone();
+            drop(store);
+            let point = tokio::task::spawn_blocking(move || {
+                vibe_agent_claude::history::fork_point(&cwd, &native, None)
+                    .map(|point| (native, point))
+            })
+            .await??;
+            store = self.state.lock().await;
+            ensure!(
+                store.copy_source(peer, params)?.revision == revision,
+                "原会话已变化，请重新复制"
+            );
+            copy.claude_fork = Some(point);
+        } else {
+            copy.fork_pending = true;
+            copy.copying_from = Some(id.clone());
+            copy.start_chat(&store.ctx, None, Some(native))?;
+        }
+        let tx = store.ctx.db.transaction()?;
+        tx.execute("INSERT INTO messages(session_id,id,data) SELECT ?1,id,data FROM messages WHERE session_id=?2 ORDER BY rowid", [&copy.id, &id])?;
+        copy.persist(&tx)?;
+        tx.commit()?;
+        store.insert(copy)
+    }
 }
 
 impl Store {
+    fn copy_source(&self, peer: &str, params: &Value) -> Result<&Session> {
+        let id = required(params, "id")?;
+        let session = self.sessions.get(id).context("会话不存在或已移除")?;
+        session.authorize(peer, params)?;
+        self.ctx.workspace.trusted_dir(&session.cwd)?;
+        self.check_copying(id)?;
+        ensure!(
+            session.mode == "chat" && self.ctx.supports(&session.agent, "fork"),
+            "当前会话不支持复制"
+        );
+        ensure!(
+            !session.fork_pending
+                && !session.running()
+                && session.background.is_empty()
+                && session.approvals.is_empty()
+                && session.queue.is_empty(),
+            "复制前请先结束当前任务、后台任务和消息队列"
+        );
+        ensure!(
+            session.agent == "claude" || self.room(),
+            "已达最大并行任务数"
+        );
+        Ok(session)
+    }
+
+    // 在原生 CLI 完成复制前，不能向原会话插入新回合或回退。
+    fn check_copying(&self, id: &str) -> Result<()> {
+        ensure!(
+            !self
+                .sessions
+                .values()
+                .any(|s| s.copying_from.as_deref() == Some(id)),
+            "正在复制此会话，请稍后重试"
+        );
+        Ok(())
+    }
+
     fn room(&self) -> bool {
         self.sessions.values().filter(|s| s.running()).count() < self.ctx.settings.max_parallel
     }
@@ -397,6 +479,16 @@ impl Store {
     ) -> Result<Value> {
         let id = required(params, "id")?;
         let room = self.room();
+        if matches!(
+            method,
+            "session.send"
+                | "session.mode"
+                | "session.compact"
+                | "session.rollback"
+                | "session.delete"
+        ) {
+            self.check_copying(id)?;
+        }
         let session = self.sessions.get_mut(id).context("会话不存在或已移除")?;
         let ctx = &self.ctx;
         if !matches!(method, "session.end" | "session.delete") {
@@ -408,31 +500,13 @@ impl Store {
             "session.read" => session.unread = false,
             _ => {
                 session.authorize(peer, params)?;
+                ensure!(
+                    !session.fork_pending
+                        || matches!(method, "session.end" | "session.delete" | "session.answer"),
+                    "会话复制尚未完成"
+                );
                 if method == "session.delete" {
                     return self.delete(id);
-                }
-                if method == "session.fork" {
-                    ensure!(
-                        room && !session.running() && ctx.supports(&session.agent, "fork"),
-                        "当前会话无法分叉，请确认会话空闲且支持分叉"
-                    );
-                    let source = session.native_id.clone().context("还没有原生会话")?;
-                    let mut fork = Session::new(
-                        peer,
-                        session.cwd.clone(),
-                        &session.agent,
-                        "chat",
-                        &format!("{} · 分支", session.title),
-                        session.options.clone(),
-                    );
-                    fork.default_model = session.default_model.clone();
-                    fork.default_effort = session.default_effort.clone();
-                    fork.start_chat(ctx, None, Some(source))?;
-                    let tx = ctx.db.unchecked_transaction()?;
-                    tx.execute("INSERT INTO messages(session_id,id,data) SELECT ?1,id,data FROM messages WHERE session_id=?2 ORDER BY rowid",[&fork.id,id])?;
-                    fork.persist(&tx)?;
-                    tx.commit()?;
-                    return self.insert(fork);
                 }
                 if method.starts_with("terminal.") {
                     ctx.workspace.trusted_dir(&session.cwd)?;
@@ -449,4 +523,70 @@ impl Store {
         session.publish(ctx)?;
         Ok(json!(session))
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_fork_unblocks_source_and_keeps_copy_read_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().canonicalize()?.join("repo");
+    std::fs::create_dir(&cwd)?;
+    let data = dir.path().join("client");
+    let workspace = Workspace::new(&data, vec![cwd.clone()])?;
+    workspace
+        .handle("project.trust", json!({"path":cwd}))
+        .await?;
+    let manager = Manager::new(
+        &data,
+        workspace,
+        false,
+        BTreeMap::from([("codex".into(), "false".into())]),
+        broadcast::channel(16).0,
+    )?;
+    let mut store = manager.state.lock().await;
+    store.ctx.agents = vec![json!({"id":"codex","available":true,"capabilities":["chat","fork"]})];
+    let mut source = Session::new(
+        "pc",
+        cwd.display().to_string(),
+        "codex",
+        "chat",
+        "原会话",
+        Options::default(),
+    );
+    source.native_id = Some(vibe_agent_api::id());
+    let params = json!({"id":source.id, "epoch":1,"text":"新消息"});
+    store.insert(source)?;
+    drop(store);
+
+    // 单线程运行时中先核对复制锁，随后让启动失败的进程释放锁。
+    let copy = manager.copy_session("pc", &params).await?;
+    let copy_params = json!({"id":copy["id"], "epoch":1,"text":"新消息"});
+    let mut store = manager.state.lock().await;
+    assert!(store.copy_source("pc", &params).is_err());
+    for method in ["session.send", "session.rollback", "session.delete"] {
+        let err = store.control("pc", method, &params, None).unwrap_err();
+        assert!(err.to_string().contains("正在复制"));
+    }
+    drop(store);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut store = manager.state.lock().await;
+            let snapshot = store.control("pc", "session.get", &copy_params, None)?;
+            if snapshot["session"]["status"] == "error" {
+                assert_eq!(snapshot["session"]["forkPending"], true);
+                assert!(snapshot["session"]["nativeId"].is_null());
+                assert!(
+                    store
+                        .control("pc", "session.send", &copy_params, None)
+                        .is_err()
+                );
+                store.copy_source("pc", &params)?;
+                store.control("pc", "session.delete", &copy_params, None)?;
+                return Ok(());
+            }
+            drop(store);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
 }

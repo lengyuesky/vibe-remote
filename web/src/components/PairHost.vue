@@ -56,6 +56,7 @@ onMounted(() => { if (!pendingHosts.value.length) generate() })
     <div v-else-if="code && expiresIn" class="stack">
       <p>复制下方命令，在开发主机的 Vibe Remote 桌面版中粘贴并选择项目目录。使用命令行版时，进入项目目录执行该命令。</p>
       <div class="command row"><code class="grow">{{ code.command }}</code><button title="复制接入命令" aria-label="复制接入命令" class="icon" @click="copyText(code.command)"><Copy /></button></div>
+      <div v-if="code.siteFingerprint" class="row spread wrap"><span class="muted">站点指纹</span><code class="fingerprint">{{ code.siteFingerprint }}</code></div>
       <div class="row spread"><span class="muted">一次性配对码</span><strong class="pair mono">{{ code.code }}</strong></div>
       <div class="note"><LoaderCircle class="spin" />等待接入端连接，还剩 {{ expiresIn }} 秒</div>
     </div>

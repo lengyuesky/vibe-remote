@@ -56,7 +56,7 @@ function confirmBrowser(id: string) {
     <template v-if="state.admin">
       <strong v-if="authorizing && editing" class="row">调整主机授权</strong>
       <strong v-else-if="requests.length" class="row warning"><ShieldAlert />等待授权的浏览器</strong>
-      <div class="box stack" v-for="b in state.browsers.filter(b => b.status === 'pending' || b.id === authorizing)" :key="b.id">
+      <div class="box stack" v-for="b in state.browsers.filter(b => !b.admin && (b.status === 'pending' || b.id === authorizing))" :key="b.id">
         <div class="row"><Globe /><strong class="grow ellipsis">{{ b.name }}</strong><button v-if="b.status === 'pending'" class="btn small danger" :disabled="busy" @click="remove(b.id,b.name)">拒绝</button><button class="btn small" @click="beginApproval(b.id)">{{ authorizing === b.id ? '收起' : '核对指纹' }}</button></div>
         <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}</span>
         <template v-if="authorizing === b.id">
@@ -79,7 +79,7 @@ function confirmBrowser(id: string) {
       <div class="row">
         <button class="row grow expand" @click="expand(h.id)">
           <Laptop /><strong class="ellipsis">{{ h.name }}</strong><i class="dot" :class="{ online: h.ready }" />
-          <span class="small muted">{{ h.ready ? (h.latency != null ? h.latency + ' ms' : '在线') : h.online ? '连接中' : '离线' }}</span>
+          <span class="small muted">{{ h.upgradeRequired ? '需升级' : h.ready ? (h.latency != null ? h.latency + ' ms' : '在线') : h.online ? '连接中' : '离线' }}</span>
           <ChevronDown v-if="expanded === h.id" /><ChevronRight v-else />
         </button>
         <template v-if="state.admin">
@@ -87,6 +87,7 @@ function confirmBrowser(id: string) {
           <button class="icon danger" :disabled="!state.connected" title="移除主机" @click="remove(h.id,h.name)"><Trash2 /></button>
         </template>
       </div>
+      <div v-if="h.upgradeRequired" class="note warning">请升级此主机的 Vibe Remote 接入端并重新连接，以支持多设备管理。</div>
       <div v-if="h.error" class="note error">{{ h.error }}</div>
       <template v-if="expanded === h.id">
         <div class="row"><code class="grow muted small">{{ h.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(h.fingerprint)"><Copy /></button></div>
@@ -94,8 +95,8 @@ function confirmBrowser(id: string) {
         <HostInfo :id="h.id" />
       </template>
     </div>
-    <strong>可信浏览器</strong>
-    <div class="box stack" v-for="b in state.browsers.filter(item => item.status === 'trusted')" :key="b.id">
+    <strong>浏览器设备</strong>
+    <div class="box stack" v-for="b in state.browsers.filter(item => item.status === 'trusted' || (state.admin && item.status === 'unverified'))" :key="b.id">
       <div class="row">
         <button class="row grow expand" @click="expand(b.id)"><Globe /><strong class="ellipsis">{{ b.name }}</strong><span v-if="state.id === b.id" class="chip">当前浏览器</span><ChevronDown v-if="expanded === b.id" /><ChevronRight v-else /></button>
         <template v-if="state.admin">
@@ -103,12 +104,14 @@ function confirmBrowser(id: string) {
           <button v-if="state.id !== b.id" class="icon danger" :disabled="!state.connected" title="撤销浏览器" @click="remove(b.id,b.name)"><Trash2 /></button>
         </template>
       </div>
-      <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}</span>
+      <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}{{ b.admin ? ' · 管理员' : '' }}</span>
+      <span v-if="b.status === 'unverified'" class="small warning">尚未完成双重验证，请在该浏览器重新登录。</span>
       <div v-if="expanded === b.id" class="stack small muted">
         <div class="row"><code class="grow">{{ b.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(b.fingerprint)"><Copy /></button></div>
-        <span v-if="b.hosts?.length">已授权 {{ b.hosts.map(id => hosts.find(h => h.id === id)?.name || id).join('、') }}</span>
-        <span>{{ date(b.created) }} 添加 · {{ b.expires ? '授权至 ' + date(b.expires) : '长期有效' }}</span>
-        <button v-if="state.admin && b.id !== state.id" class="btn small" :disabled="busy || !state.connected" @click="beginApproval(b.id)">调整主机授权</button>
+        <span v-if="b.admin && b.status === 'trusted'">可管理所有主机</span>
+        <span v-else-if="!b.admin && b.hosts?.length">已授权 {{ b.hosts.map(id => hosts.find(h => h.id === id)?.name || id).join('、') }}</span>
+        <span>{{ date(b.created) }} 添加<template v-if="!b.admin"> · {{ b.expires ? '授权至 ' + date(b.expires) : '长期有效' }}</template></span>
+        <button v-if="state.admin && !b.admin && b.status === 'trusted' && b.id !== state.id" class="btn small" :disabled="busy || !state.connected" @click="beginApproval(b.id)">调整主机授权</button>
       </div>
     </div>
     <div v-if="!state.browsers.some(b => b.id === state.id)" class="box stack"><span class="row"><Globe />当前浏览器</span><code>{{ state.fingerprint }}</code></div>

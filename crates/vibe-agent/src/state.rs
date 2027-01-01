@@ -79,6 +79,14 @@ pub(crate) struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
     pub native_id: Option<String>,
+    // 即使接入端在收到新原生 ID 前退出，也不能把未完成的副本当作空白会话续聊。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_pending: bool,
+    #[serde(skip)]
+    pub copying_from: Option<String>,
+    // Claude 在副本收到第一条消息后才写入原生历史。接入端重启前后均从此位置复制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_fork: Option<(String, String)>,
     pub archived: bool,
     pub pinned: bool,
     pub unread: bool,
@@ -122,6 +130,9 @@ impl Session {
             default_model: None,
             default_effort: None,
             native_id: None,
+            fork_pending: false,
+            copying_from: None,
+            claude_fork: None,
             archived: false,
             pinned: false,
             unread: false,
@@ -174,6 +185,7 @@ impl Session {
     }
     pub fn release(&mut self) {
         self.run.clear();
+        self.copying_from = None;
         self.process = None;
         self.pid = None;
         self.approvals.clear();
@@ -200,6 +212,10 @@ impl Session {
             "approval"
         } else if !self.approvals.is_empty() {
             "question"
+        } else if self.fork_pending && self.native_id.is_some() {
+            // Codex 复制没有首轮输入，独立 ID 到达且审批处理完毕后即可续聊。
+            self.fork_pending = false;
+            "idle"
         } else {
             "running"
         }
@@ -348,4 +364,30 @@ impl Store {
         self.ctx.emit(json!({"type":"removed","id":id}));
         Ok(json!({"ok":true}))
     }
+}
+
+#[test]
+fn interrupted_fork_remains_read_only_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, _, _) = open(dir.path())?;
+    let mut copy = Session::new(
+        "pc",
+        ".".into(),
+        "codex",
+        "chat",
+        "副本",
+        Options::default(),
+    );
+    copy.fork_pending = true;
+    copy.copying_from = Some(id());
+    copy.status = "running".into();
+    copy.persist(&db)?;
+    drop(db);
+    let (_, _, sessions) = open(dir.path())?;
+    let restored = &sessions[&copy.id];
+    assert_eq!(restored.status, "interrupted");
+    assert!(restored.fork_pending);
+    assert!(restored.copying_from.is_none());
+    assert!(restored.native_id.is_none());
+    Ok(())
 }

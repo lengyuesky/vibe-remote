@@ -1,4 +1,4 @@
-use crate::{Config, Mode, desktop, runtime::Runtime};
+use crate::{Config, Mode, Site, desktop, runtime::Runtime, validate_authority};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel as ProxyTunnel};
@@ -11,21 +11,29 @@ use tokio_tungstenite::{
 };
 use tower_service::Service;
 use vibe_crypto::Tunnel;
-use vibe_protocol::{Command, Grant, MAX_FRAME, MIN_PROTOCOL, PROTOCOL, Wire, check_url, digest};
+use vibe_protocol::{
+    AccessGrant, Command, Grant, MAX_FRAME, MIN_PROTOCOL, PROTOCOL, Wire, access_payload,
+    check_url, digest, id, save_private, verify,
+};
+
+#[cfg(test)]
+mod tests;
 
 type Responses = mpsc::Sender<(String, Value)>;
 struct Client {
     channel: Tunnel,
-    grant: Grant,
+    access: AccessGrant,
     queue: mpsc::Sender<Command>,
 }
 
-fn trusted(dir: &Path, cfg: &Config, g: &Grant) -> bool {
+// Called only after the site's signature over the entire list has been verified.
+fn trusted(dir: &Path, cfg: &Config, access: &AccessGrant) -> bool {
+    let g = &access.grant;
     if !g.valid() {
         return false;
     }
-    if g.browser == cfg.owner.browser {
-        return g.key == cfg.owner.key && g.signer == cfg.owner.signer;
+    if access.admin {
+        return true;
     }
     if g.signature == "local" {
         let file = dir.join(format!("trust-{}.json", digest(&g.browser)));
@@ -39,10 +47,68 @@ fn trusted(dir: &Path, cfg: &Config, g: &Grant) -> bool {
                     && local.expires == g.expires
             });
     }
-    g.verify(&cfg.owner.signer, &cfg.id, &cfg.key).is_ok()
+    g.verify(&access.issuer, &cfg.id, &cfg.key).is_ok()
 }
 
-fn start_queue(peer: String, rt: Arc<Runtime>, responses: Responses) -> mpsc::Sender<Command> {
+struct AccessSync {
+    challenge: String,
+    sequence: u64,
+}
+
+impl AccessSync {
+    fn new() -> Self {
+        Self {
+            challenge: id(),
+            sequence: 0,
+        }
+    }
+
+    fn accept(
+        &mut self,
+        dir: &Path,
+        cfg: &mut Config,
+        authority: String,
+        signature: &str,
+        grants: Vec<AccessGrant>,
+    ) -> Result<HashMap<String, AccessGrant>> {
+        match &cfg.site {
+            Site::Authority(key) => ensure!(key == &authority, "站点身份已改变，请核对后重新配对"),
+            Site::Legacy(_) => validate_authority(&authority)?,
+        }
+        let next = self
+            .sequence
+            .checked_add(1)
+            .context("授权列表序号超出范围")?;
+        let challenge = format!("{}:{next}", self.challenge);
+        let payload = access_payload(&cfg.id, &cfg.key, &challenge, &grants)?;
+        verify(&authority, &payload, signature).context("站点授权签名无效")?;
+
+        // Legacy bindings have no site key. Pin it once, over the existing
+        // authenticated connection, before allowing any browser to connect.
+        if matches!(cfg.site, Site::Legacy(_)) {
+            let legacy = std::mem::replace(&mut cfg.site, Site::Authority(authority));
+            let persist =
+                || save_private(&dir.join("client.json"), &serde_json::to_vec_pretty(cfg)?);
+            if let Err(e) = persist() {
+                cfg.site = legacy;
+                return Err(e.context("无法保存站点身份，请检查接入端数据目录"));
+            }
+        }
+        self.sequence = next;
+        Ok(grants
+            .into_iter()
+            .filter(|a| trusted(dir, cfg, a))
+            .map(|a| (a.grant.browser.clone(), a))
+            .collect())
+    }
+}
+
+fn start_queue(
+    peer: String,
+    admin: bool,
+    rt: Arc<Runtime>,
+    responses: Responses,
+) -> mpsc::Sender<Command> {
     let (tx, mut rx) = mpsc::channel::<Command>(128);
     tokio::spawn(async move {
         let slots = Arc::new(tokio::sync::Semaphore::new(8));
@@ -65,20 +131,20 @@ fn start_queue(peer: String, rt: Arc<Runtime>, responses: Responses) -> mpsc::Se
                 let (rt, peer, out) = (rt.clone(), peer.clone(), responses.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    execute(&rt, &peer, cmd, &out).await;
+                    execute(&rt, &peer, admin, cmd, &out).await;
                 });
             } else {
-                execute(&rt, &peer, cmd, &responses).await;
+                execute(&rt, &peer, admin, cmd, &responses).await;
             }
         }
         rt.agents.disconnect(&peer).await;
     });
     tx
 }
-async fn execute(rt: &Runtime, peer: &str, cmd: Command, out: &Responses) {
+async fn execute(rt: &Runtime, peer: &str, admin: bool, cmd: Command, out: &Responses) {
     let id = cmd.id.clone();
     let response = rt
-        .handle(peer, cmd)
+        .handle(peer, admin, cmd)
         .await
         .unwrap_or_else(|e| json!({"id":id,"type":"reply","error":e.to_string()}));
     let _ = out.send((peer.to_string(), response)).await;
@@ -86,11 +152,12 @@ async fn execute(rt: &Runtime, peer: &str, cmd: Command, out: &Responses) {
 
 struct Router<'a> {
     dir: &'a Path,
-    cfg: &'a Config,
+    cfg: &'a mut Config,
+    sync: AccessSync,
     mode: Mode<'a>,
     rt: Arc<Runtime>,
     peers: HashMap<String, Client>,
-    grants: HashMap<String, Grant>,
+    grants: HashMap<String, AccessGrant>,
     responses: Responses,
     wire: mpsc::Sender<Wire>,
 }
@@ -102,7 +169,7 @@ impl Router<'_> {
         let Some(client) = self.peers.get_mut(peer) else {
             return Ok(());
         };
-        if !client.grant.valid() {
+        if !client.access.grant.valid() {
             self.peers.remove(peer);
             return Ok(());
         }
@@ -127,20 +194,24 @@ impl Router<'_> {
                     (MIN_PROTOCOL..=PROTOCOL).contains(&protocol),
                     "服务端需要其他协议版本"
                 );
-                self.rt.log("已连接服务端");
-                tracing::info!(protocol, "已连接服务端");
-                if self.mode != Mode::Cli {
-                    desktop::emit(json!({"event":"online"}))?;
-                }
             }
-            Wire::Sync { grants } => {
-                self.grants = grants
-                    .into_iter()
-                    .filter(|g| trusted(self.dir, self.cfg, g))
-                    .map(|g| (g.browser.clone(), g))
-                    .collect();
+            Wire::Sync {
+                grants,
+                authority,
+                signature,
+            } => {
+                self.grants = self
+                    .sync
+                    .accept(self.dir, self.cfg, authority, &signature, grants)?;
                 self.peers
-                    .retain(|_, c| self.grants.get(&c.grant.browser) == Some(&c.grant));
+                    .retain(|_, c| self.grants.get(&c.access.grant.browser) == Some(&c.access));
+                if self.sync.sequence == 1 {
+                    self.rt.log("已连接服务端");
+                    tracing::info!("已连接服务端");
+                    if self.mode != Mode::Cli {
+                        desktop::emit(json!({"event":"online"}))?;
+                    }
+                }
             }
             Wire::Leave { peer } => {
                 self.peers.remove(&peer);
@@ -154,7 +225,8 @@ impl Router<'_> {
                 let Some((id, _)) = peer.split_once('.') else {
                     return Ok(());
                 };
-                let Some(grant) = self.grants.get(id).filter(|g| g.valid()).cloned() else {
+                let Some(access) = self.grants.get(id).filter(|a| a.grant.valid()) else {
+                    self.peers.remove(&peer);
                     return Ok(());
                 };
                 if hello {
@@ -163,19 +235,24 @@ impl Router<'_> {
                     }
                     let context = format!("vibe-v1|{peer}|{host}");
                     let Ok(mut channel) =
-                        Tunnel::new(&self.cfg.secret, &grant.key, &context, false)
+                        Tunnel::new(&self.cfg.secret, &access.grant.key, &context, false)
                     else {
                         return Ok(());
                     };
                     let Ok(answer) = channel.step(&data) else {
                         return Ok(());
                     };
-                    let queue = start_queue(peer.clone(), self.rt.clone(), self.responses.clone());
+                    let queue = start_queue(
+                        peer.clone(),
+                        access.admin,
+                        self.rt.clone(),
+                        self.responses.clone(),
+                    );
                     self.peers.insert(
                         peer.clone(),
                         Client {
                             channel,
-                            grant,
+                            access: access.clone(),
                             queue,
                         },
                     );
@@ -221,15 +298,23 @@ impl Router<'_> {
     }
 }
 
-async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
+async fn connection(dir: &Path, cfg: &mut Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
     let mut url = url::Url::parse(&cfg.url)?;
     check_url(&url)?;
+    ensure!(
+        url.origin().ascii_serialization() == cfg.url,
+        "本机绑定的服务端地址无效"
+    );
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|_| anyhow::anyhow!("无效的连接协议"))?;
     url.set_path("/ws");
     url.set_query(Some(&format!("min={MIN_PROTOCOL}&max={PROTOCOL}")));
     let mut request = url.as_str().into_client_request()?;
+    let sync = AccessSync::new();
+    request
+        .headers_mut()
+        .insert("x-vibe-challenge", sync.challenge.parse()?);
     request
         .headers_mut()
         .insert("x-vibe-version", vibe_protocol::VERSION.parse()?);
@@ -288,6 +373,7 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) 
     let mut router = Router {
         dir,
         cfg,
+        sync,
         mode,
         rt,
         peers: HashMap::new(),
@@ -308,7 +394,8 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) 
     };
     let reader = async {
         let mut beat = tokio::time::interval(Duration::from_secs(12));
-        let mut last = tokio::time::Instant::now();
+        let opened = tokio::time::Instant::now();
+        let mut last = opened;
         loop {
             tokio::select! {
                 item=stream.next()=>{
@@ -324,12 +411,13 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) 
                     }
                 },
                 Some((peer,response))=replies.recv()=>router.reply(&peer,&response).await?,
-                event=events.recv()=>match event {
+                event=events.recv(), if router.sync.sequence > 0 =>match event {
                     Ok(data)=>router.broadcast(&data).await?,
                     Err(broadcast::error::RecvError::Lagged(_))=>router.broadcast(&json!({"type":"resync"})).await?,
                     Err(_)=>bail!("事件通道关闭"),
                 },
                 _=beat.tick()=>{
+                    ensure!(router.sync.sequence > 0 || opened.elapsed()<Duration::from_secs(20),"等待站点签名超时，请检查服务端版本");
                     ensure!(last.elapsed()<Duration::from_secs(45),"心跳超时");
                     router.send(Wire::Ping).await?;
                 }
@@ -339,11 +427,11 @@ async fn connection(dir: &Path, cfg: &Config, rt: Arc<Runtime>, mode: Mode<'_>) 
     tokio::select! {r=reader=>r,r=writer=>r}
 }
 
-pub async fn run(dir: &Path, cfg: Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
+pub async fn run(dir: &Path, mut cfg: Config, rt: Arc<Runtime>, mode: Mode<'_>) -> Result<()> {
     let mut delay = 1;
     loop {
         let start = tokio::time::Instant::now();
-        if let Err(err) = connection(dir, &cfg, rt.clone(), mode).await {
+        if let Err(err) = connection(dir, &mut cfg, rt.clone(), mode).await {
             tracing::warn!("连接中断，{delay} 秒后重连 · {err}");
             rt.log("中继断线，等待重连");
             if mode != Mode::Cli {

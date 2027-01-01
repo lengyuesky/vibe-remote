@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { Bell, LoaderCircle, LogOut, Monitor, Moon, Sun } from 'lucide-vue-next'
 import { logout, push, state } from '../bridge'
 import { show, view } from '../bench'
-import { mobile, prefs, alertUser, report } from '../ui'
+import { mobile, prefs, alertUser, report, touch } from '../ui'
 import Modal from './Modal.vue'
 import AccountSettings from './AccountSettings.vue'
 import UpdatePanel from './UpdatePanel.vue'
@@ -40,7 +40,7 @@ function signOut() {
         <label class="field">终端字号 {{ prefs.terminal }} px<input type="range" min="10" max="24" v-model.number="prefs.terminal" /></label>
       </div>
       <label class="field">终端字体<input class="control" v-model="prefs.terminalFamily" placeholder="系统等宽字体" /></label>
-      <label class="check" v-if="!mobile"><input type="checkbox" v-model="prefs.sendWithEnter" />Enter 发送消息，Shift + Enter 换行</label>
+      <label class="check" v-if="!mobile"><input type="checkbox" v-model="prefs.sendWithEnter" />{{ touch ? '外接键盘 ' : '' }}Enter 发送消息，Shift + Enter 换行</label>
       <template v-if="(state.username || state.admin) && state.twoFactor !== undefined">
         <hr class="line" />
         <AccountSettings />

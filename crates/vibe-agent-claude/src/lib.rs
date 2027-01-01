@@ -11,17 +11,17 @@ use vibe_agent_api::*;
 
 pub struct Claude {
     session: String,
-    fresh: bool,
+    fork: Option<(String, String)>,
     partials: HashMap<String, String>,
     text_seen: bool,
     running: bool,
 }
 
 impl Claude {
-    pub fn new(launch: &Launch) -> Self {
+    pub fn new(launch: &Launch, fork: Option<(String, String)>) -> Self {
         Self {
             session: launch.native_id.clone().unwrap_or_else(id),
-            fresh: launch.native_id.is_none(),
+            fork,
             partials: HashMap::new(),
             text_seen: false,
             running: false,
@@ -188,8 +188,18 @@ impl Adapter for Claude {
         if launch.stream {
             command.arg("--include-partial-messages");
         }
+        if let Some((source, point)) = &self.fork {
+            ensure!(launch.native_id.is_none(), "副本已有原生会话编号");
+            command.args([
+                "--resume",
+                source,
+                "--fork-session",
+                "--resume-session-at",
+                point,
+            ]);
+        }
         command
-            .arg(if self.fresh {
+            .arg(if launch.native_id.is_none() {
                 "--session-id"
             } else {
                 "--resume"
@@ -256,7 +266,12 @@ impl Adapter for Claude {
                         "commands",
                         names(&meta["commands"], "name"),
                     ));
-                    out.emit(Event::Ready(self.session.clone()));
+                    // 复制时初始化握手只表示管道可用，首次输入后才会确认独立会话。
+                    if self.fork.is_some() {
+                        out.emit(Event::InputReady);
+                    } else {
+                        out.emit(Event::Ready(self.session.clone()));
+                    }
                 } else if response["request_id"] == "stop" && response["subtype"] != "success" {
                     out.message(Message::new(
                         "system",
@@ -268,9 +283,12 @@ impl Adapter for Claude {
                 ensure!(
                     frame["session_id"]
                         .as_str()
-                        .is_none_or(|sid| sid == self.session),
+                        .map_or(self.fork.is_none(), |sid| sid == self.session),
                     "Claude Code 返回的会话编号已变化，请核实原生历史"
                 );
+                if self.fork.take().is_some() {
+                    out.emit(Event::Ready(self.session.clone()));
+                }
                 out.emit(Event::Features("mcp", names(&frame["mcp_servers"], "name")));
                 out.emit(Event::Features("skills", names(&frame["skills"], "name")));
                 if frame["slash_commands"].is_array() {
@@ -323,7 +341,13 @@ impl Adapter for Claude {
                     }
                 }
             }
-            "result" => self.result(&frame, out),
+            "result" => {
+                ensure!(
+                    self.fork.is_none(),
+                    "Claude Code 未确认副本，请核实原生历史后重试"
+                );
+                self.result(&frame, out)
+            }
             _ => {}
         }
         Ok(())
@@ -384,6 +408,47 @@ fn messages(frame: &Value) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_requires_native_confirmation_after_handshake() -> Result<()> {
+        let launch = Launch {
+            program: "claude".into(),
+            cwd: ".".into(),
+            options: Options::default(),
+            native_id: None,
+            fork: false,
+            stream: false,
+        };
+        let source = id();
+        let mut claude = Claude::new(&launch, Some((source.clone(), id())));
+        let mut out = Output::default();
+        claude.frame(
+            json!({"type":"control_response","response":{"request_id":"init","subtype":"success"}}),
+            &mut out,
+        )?;
+        assert!(matches!(out.events.last(), Some(Event::InputReady)));
+        assert!(
+            !out.events
+                .iter()
+                .any(|event| matches!(event, Event::Ready(_)))
+        );
+        out.events.clear();
+        for invalid in [
+            json!({"type":"result","is_error":true}),
+            json!({"type":"system","subtype":"init"}),
+            json!({"type":"system","subtype":"init","session_id":source}),
+        ] {
+            assert!(claude.frame(invalid, &mut out).is_err());
+            assert!(out.events.is_empty());
+        }
+        claude.frame(
+            json!({"type":"system","subtype":"init","session_id":claude.session}),
+            &mut out,
+        )?;
+        assert!(matches!(out.events.first(), Some(Event::Ready(id)) if id == &claude.session));
+        Ok(())
+    }
+
     #[test]
     fn resume_applies_effort_to_this_launch_only() {
         let mut launch = Launch {
@@ -399,7 +464,7 @@ mod tests {
             stream: false,
         };
         let args = |launch: &Launch| {
-            Claude::new(launch)
+            Claude::new(launch, None)
                 .start(launch)
                 .unwrap()
                 .as_std()

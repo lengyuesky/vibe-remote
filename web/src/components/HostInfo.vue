@@ -15,7 +15,7 @@ const busy = ref(false)
 const levels = ['当前不可用', '原生终端', '部分兼容', '完整兼容']
 const labels: Record<string, string> = {
   chat: '聊天', terminal: '原生终端', stream: '流式输出', resume: '续聊', history: '历史', images: '图片',
-  approval: '审批', queue: '消息队列', steer: '插入消息', compact: '压缩', fork: '分叉', rollback: '回退',
+  approval: '审批', queue: '消息队列', steer: '插入消息', compact: '压缩', fork: '复制会话', rollback: '回退',
   delete: '删除历史', attach: '附着进程',
 }
 let sequence = 0

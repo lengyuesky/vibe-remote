@@ -2,7 +2,7 @@
 import { onActivated, onBeforeUnmount, ref, watch } from 'vue'
 import { AtSign, FileText, LoaderCircle, Search as SearchIcon } from 'lucide-vue-next'
 import { rpc } from '../bridge'
-import { errorText } from '../ui'
+import { errorText, touch } from '../ui'
 import type { Search, WorkspaceDoc } from './types'
 
 const props = defineProps<{ hostId: string; path: string }>()
@@ -36,7 +36,7 @@ watch([term, mode], () => {
   clearTimeout(timer)
   timer = window.setTimeout(search, 450)
 })
-onActivated(() => { entry.value?.focus() })
+onActivated(() => { if (!touch.value) entry.value?.focus() })
 onBeforeUnmount(() => { ++request; clearTimeout(timer) })
 </script>
 
@@ -48,7 +48,7 @@ onBeforeUnmount(() => { ++request; clearTimeout(timer) })
         <button :class="{ active: mode === 'name' }" @click="mode = 'name'">文件名</button>
       </div>
       <form class="row" @submit.prevent="search">
-        <input ref="entry" class="control" type="search" aria-label="搜索项目" :placeholder="mode === 'name' ? '输入文件或路径' : '搜索项目中的文本'" v-model="term" spellcheck="false" />
+        <input ref="entry" class="control" type="search" aria-label="搜索项目" :placeholder="mode === 'name' ? '输入文件或路径' : '搜索项目中的文本'" v-model="term" autocapitalize="off" autocorrect="off" spellcheck="false" />
         <button class="icon" aria-label="搜索" :disabled="loading || !term.trim()"><LoaderCircle v-if="loading" class="spin" /><SearchIcon v-else /></button>
       </form>
     </div>
@@ -78,4 +78,6 @@ onBeforeUnmount(() => { ++request; clearTimeout(timer) })
 .hit { text-align:left; padding:10px 0; }
 .hit code { margin:5px 0; white-space:pre; font-size:12px; }
 .hit span + span { margin-top:3px; }
+html[data-keyboard] .find { overflow:auto; }
+html[data-keyboard] .hits { flex:none; }
 </style>

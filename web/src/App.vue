@@ -28,7 +28,8 @@ onMounted(() => init().catch(error => { state.error = errorText(error) }))
 </template>
 <style scoped>
 .notice { position: fixed; bottom: max(24px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); border: 1px solid var(--border); background: var(--elevated); box-shadow: var(--shadow); padding: 7px 7px 7px 14px; border-radius: 10px; max-width: min(92vw, 570px); width: max-content; z-index: 350; overflow-wrap: anywhere; }
+html[data-touch] .notice { position: absolute; bottom: max(8px, var(--safe-bottom)); }
 .notice > svg { color: var(--success); }
 .notice.fail > svg { color: var(--danger); }
-.notice span { max-height: 28dvh; overflow: auto; }
+.notice span { max-height: calc(var(--app-height) * .28); overflow: auto; }
 </style>

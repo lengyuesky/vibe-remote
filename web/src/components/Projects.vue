@@ -8,6 +8,7 @@ import { basename, relative, mobile } from '../ui'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
+const emit = defineEmits<{ opened: [] }>()
 const filter = ref('')
 const archive = ref(false)
 const collapsed = ref<string[]>([])
@@ -72,7 +73,7 @@ function openFiles() {
           <button v-if="!archive && !p.history" class="icon" :disabled="!enabled || p.missing" title="在项目中新建会话" aria-label="在项目中新建会话" @click="create(view.hostId, p.path)"><Plus /></button>
         </div>
         <template v-if="!collapsed.includes(p.path) || filter">
-          <button class="entry row" v-for="s in p.items" :key="s.id" :class="{ selected: view.focus === view.hostId + ':' + s.id }" :title="s.title" @click="openSession(view.hostId, s)">
+          <button class="entry row" v-for="s in p.items" :key="s.id" :class="{ selected: view.focus === view.hostId + ':' + s.id }" :title="s.title" @click="openSession(view.hostId, s); emit('opened')">
             <AgentIcon :id="s.agent" />
             <span class="grow ellipsis">{{ s.title }}</span>
             <Pin v-if="s.pinned" class="pin" />
@@ -104,32 +105,41 @@ function openFiles() {
 </template>
 <style scoped>
 .projects { width: 100%; display: flex; flex-direction: column; min-height: 0; height: 100%; min-width: 0; background: var(--panel); }
-.new { margin: 13px 12px 5px; justify-content: flex-start; padding: 8px 12px; }
+.new { margin: 15px 13px 6px; justify-content: flex-start; padding: 9px 12px; gap: 9px; }
+html[data-touch] .new kbd { display: none; }
 .new kbd { margin-left: auto; background: #0002; border: none; color: inherit; font-size: 10px; opacity: .9; }
-.finder { margin: 7px 12px 4px; background: var(--surface); padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; color: var(--subtle); }
-.finder:focus-within { border-color: var(--accent); }
+.finder { margin: 6px 13px; background: var(--surface); padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; color: var(--subtle); }
+.finder:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .finder input { outline: none; background: none; padding: 0; border: 0; min-width: 0; width: 100%; font-size: 12px; color: var(--text); }
 .finder svg { width: 14px; height: 14px; }
-.caption { margin: 8px 10px 4px 15px; color: var(--muted); font-size: 12px; gap: 2px; }
-.project-list { min-height: 0; flex: 1; overflow: auto; padding: 0 7px; }
+.caption { margin: 9px 10px 5px 17px; color: var(--subtle); font-size: 12px; gap: 2px; }
+.project-list { min-height: 0; flex: 1; overflow: auto; padding: 0 9px; }
 .sync-error { margin: 4px 3px 10px; gap: 6px; }
 .group { margin-bottom: 9px; }
 .project { border-radius: 6px; padding-right: 3px; gap: 0; }
 .project > button.grow { text-align: left; padding: 8px 0 8px 5px; gap: 6px; }
 .project .arrow { width: 13px; height: 13px; color: var(--muted); }
-.project.selected > button.grow { color: var(--accent); }
+.project.selected > button.grow > svg:not(.arrow) { color: var(--accent); }
 .project:hover, .entry:enabled:hover { background: var(--hover); }
 .project .icon { width: 25px; height: 25px; }
-.entry { text-align: left; padding: 7px 9px 7px 24px; border-radius: 6px; width: 100%; gap: 7px; color: var(--muted); }
-.entry.selected, .entry.selected:hover { background: var(--active); color: var(--text); }
+.entry { text-align: left; padding: 8px 9px 8px 23px; border-radius: 8px; width: 100%; gap: 8px; color: var(--muted); }
+.entry.selected, .entry.selected:hover { background: var(--active); color: var(--accent); font-weight: 550; }
+.entry .stamp { font-weight: 400; }
 .entry .pin { width: 12px; height: 12px; }
-.stamp { font-size: 10px; color: var(--subtle); }
+.stamp { font-size: 11px; color: var(--subtle); }
 .no-sessions { margin-left: 40px; padding: 5px; }
 .bottom { padding: 8px 13px; border-top: 1px solid var(--border); }
 .bottom button { padding: 4px; font-size: 12px; }
 .bottom button:hover, .bottom button.archived { color: var(--accent); }
 .path { overflow-wrap: anywhere; }
-@media(hover:hover) { .project:not(:hover):not(:focus-within) .options { opacity: 0; } }
+@media(hover:hover) { html:not([data-touch]) .project:not(:hover):not(:focus-within) .options { opacity: 0; } }
+html[data-touch] .project > button, html[data-touch] .entry, html[data-touch] .bottom button { min-height: 44px; }
+html[data-touch] .project .icon { width: 40px; }
+html[data-touch] .bottom { padding-block: 0; }
+html[data-touch] .entry { font-size: 14px; padding-left: 12px; }
+html[data-touch] .project-list { overscroll-behavior: contain; }
+html[data-compact] .new, html[data-keyboard][data-compact] .bottom { display: none; }
+html[data-keyboard][data-compact] .caption { margin-block: 0; }
 @media(max-width:760px) {
   .finder { margin-top: 14px; padding-block: 8px; }
   .finder input { font-size: 16px; }

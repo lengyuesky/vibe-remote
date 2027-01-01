@@ -3,11 +3,30 @@ name = "vibe-client"
 version.workspace = true
 edition.workspace = true
 
+[features]
+gui = [
+    "dep:tao", "dep:wry", "dep:tray-icon", "dep:rfd", "dep:png", "dep:proxyres",
+    "dep:rustix", "dep:rust-embed", "dep:semver", "dep:tempfile", "dep:sha2", "dep:self-replace",
+]
+
 [dependencies]
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+tray-icon = { version = "0.29", optional = true }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"], optional = true }
+png = { version = "0.18", optional = true }
+proxyres = { version = "1.5.7", optional = true }
+rust-embed = { version = "8", optional = true, features = ["debug-embed"] }
+semver = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+sha2 = { workspace = true, optional = true }
+self-replace = { version = "1", optional = true }
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hyper-util = { version = "0.1.23", features = ["client-legacy", "tokio"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -28,3 +47,6 @@ directories = "6"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"], optional = true }

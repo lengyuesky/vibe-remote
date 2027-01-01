@@ -272,6 +272,20 @@ impl Manager {
             if session.process.is_some() {
                 return Ok(());
             }
+            if let Some((source, point)) = session.claude_fork.clone() {
+                ensure!(
+                    store.ctx.supports("claude", "fork"),
+                    "当前 Claude Code 不支持复制会话"
+                );
+                let cwd = session.cwd.clone();
+                drop(store);
+                tokio::task::spawn_blocking(move || {
+                    claude::fork_point(&cwd, &source, Some(&point))
+                })
+                .await?
+                .context("未找到复制时的 Claude Code 对话，请先恢复原生历史再重试")?;
+                return Ok(());
+            }
             let Some(native_id) = &session.native_id else {
                 return Ok(());
             };

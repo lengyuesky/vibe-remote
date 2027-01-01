@@ -72,6 +72,7 @@ impl Session {
                 }
             }
             "session.mode" => {
+                ensure!(self.claude_fork.is_none(), "请先在副本中完成一轮对话");
                 ensure!(
                     self.background.is_empty() && !self.running() && self.queue.is_empty(),
                     "请先结束当前任务、后台任务和消息队列"
@@ -157,7 +158,7 @@ impl Session {
         Ok(())
     }
     pub fn needs_defaults(&self, next: &Options) -> bool {
-        if self.native_id.is_none() && self.process.is_none() {
+        if self.native_id.is_none() && self.process.is_none() && self.claude_fork.is_none() {
             return false;
         }
         let reset_model = next.model.is_empty() && !self.options.model.is_empty();

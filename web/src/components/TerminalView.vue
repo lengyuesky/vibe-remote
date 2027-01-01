@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Keyboard } from 'lucide-vue-next'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { rpc } from '../bridge'
 import { online } from '../catalog'
 import type { Session } from '../groups'
-import { controls, mobile, prefs, report, theme } from '../ui'
+import { controls, mobile, prefs, report, theme, touch } from '../ui'
 
 const props = defineProps<{
   hostId: string; session: Session; content: string; offset: number; reset: number; active: boolean; loaded: boolean
 }>()
 const container = ref<HTMLElement>()
+const touchKeys = computed(() => mobile.value || touch.value)
 const canWrite = computed(() => online(props.hostId) && props.loaded && controls(props.session) && !['ended', 'interrupted', 'error'].includes(props.session.status))
 const font = computed(() => prefs.terminalFamily.trim() || 'SFMono-Regular, Consolas, Menlo, monospace')
 const palette = computed(() => theme.value === 'dark'
@@ -29,6 +31,12 @@ let replaying = false
 let writing = false
 let buffered = ''
 let disposed = false
+
+function toggleKeyboard() {
+  if (!term || !canWrite.value) return
+  if (document.activeElement === term.textarea) term.blur()
+  else term.focus()
+}
 
 async function input(data: string) {
   if (!canWrite.value || replaying || disposed) return
@@ -88,7 +96,7 @@ onMounted(() => {
   term.onData(input)
   observer.observe(container.value)
   replay()
-  if (props.active && canWrite.value && !mobile.value) term.focus()
+  if (props.active && canWrite.value && !touchKeys.value) term.focus()
 })
 watch([() => props.content, () => props.offset, () => props.reset], ([content, offset, id], [prior, oldOffset, oldId]) => {
   if (!term) return
@@ -101,7 +109,8 @@ watch([canWrite, () => props.active], () => {
   if (!term) return
   term.options.disableStdin = !canWrite.value
   if (!canWrite.value) { lastSize = ''; buffered = '' }
-  else if (props.active && !mobile.value) term.focus()
+  if (!canWrite.value || !props.active) term.blur()
+  else if (!touchKeys.value) term.focus()
   scheduleFit()
 })
 watch([font, () => prefs.terminal, palette], () => {
@@ -122,12 +131,20 @@ onBeforeUnmount(() => {
 <template>
   <div class="terminal-area" :style="{ background: palette.background }">
     <div ref="container" class="terminal-container" />
-    <div class="terminal-keys" v-if="mobile && canWrite"><button v-for="key in keys" :key="key.key" @pointerdown.prevent @click="input(key.data)">{{ key.key }}</button></div>
+    <!-- 保留终端焦点。阻止 pointerdown 会让 WebKit 跳过轻点后的 click。 -->
+    <div class="terminal-keys" v-if="touchKeys && canWrite" role="group" aria-label="终端辅助键" @mousedown.prevent>
+      <button class="icon" aria-label="终端键盘" title="显示或收起键盘" @click="toggleKeyboard"><Keyboard /></button>
+      <button v-for="key in keys" :key="key.key" @click="input(key.data)">{{ key.key }}</button>
+    </div>
   </div>
 </template>
 <style scoped>
 .terminal-area { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
 .terminal-container { margin: 8px 5px 6px 9px; min-height: 0; flex: 1; overflow: hidden; }
-.terminal-keys { display: flex; flex: none; background: var(--panel); gap: 4px; padding: 5px; }
-.terminal-keys button { flex: 1; min-width: max-content; background: var(--hover); padding: 7px 4px; }
+html[data-touch] .terminal-container :deep(.xterm-helper-textarea) { font-size: max(16px, calc(16px / var(--zoom))); }
+.terminal-keys { display: flex; flex: none; overflow-x: auto; overscroll-behavior-x: contain; background: var(--panel); gap: 3px; padding: 3px; }
+.terminal-keys button { flex: 1 0 auto; min-width: 44px; height: 44px; background: var(--hover); padding: 0 5px; white-space: nowrap; user-select: none; -webkit-touch-callout: none; }
+.terminal-keys button:active { background: var(--active); }
+html[data-compact] .terminal-container { margin-block: 2px; }
+html[data-compact] .terminal-keys button { height: 36px; }
 </style>

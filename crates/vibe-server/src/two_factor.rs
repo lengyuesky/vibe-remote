@@ -33,6 +33,7 @@ pub struct TwoFactor {
 
 struct Pending {
     account_id: String,
+    replacing: bool,
     expires: i64,
     totp: Totp,
 }
@@ -92,6 +93,7 @@ impl TwoFactor {
         account_id: &str,
         username: &str,
         origin: &str,
+        replacing: bool,
     ) -> Result<Value> {
         let site = url::Url::parse(origin)?;
         let host = site.host_str().context("站点地址无效")?.replace(':', "-");
@@ -112,6 +114,7 @@ impl TwoFactor {
             login.into(),
             Pending {
                 account_id: account_id.into(),
+                replacing,
                 expires,
                 totp,
             },
@@ -139,14 +142,14 @@ impl TwoFactor {
             .check(code, now() as u64 / 1000)
             .context("动态验证码错误，请核对时间后再试")?;
         let nonce = random::<24>();
-        // Don't replace a missing shared key while another account still needs it.
-        let first: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM users WHERE two_factor IS NOT NULL)",
-            [],
+        // Recovery can recreate a lost key only if no other account still needs it.
+        let can_create_key: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM users WHERE id<>? AND two_factor IS NOT NULL)",
+            [account_id],
             |r| r.get(0),
         )?;
         let encrypted_secret = self
-            .cipher(first)
+            .cipher(can_create_key)
             .context("无法保存双重验证密钥，请检查服务端数据目录")?
             .encrypt(&nonce.into(), pending.totp.secret().as_bytes())?;
         let codes: Vec<_> = (0..8).map(|_| recovery_code()).collect();
@@ -157,10 +160,14 @@ impl TwoFactor {
             recovery_hashes: codes.iter().map(|c| recovery_hash(c)).collect(),
         };
         let changed = tx.execute(
-            "UPDATE users SET two_factor=? WHERE id=? AND two_factor IS NULL",
-            [serde_json::to_string(&factor)?.as_str(), account_id],
+            "UPDATE users SET two_factor=? WHERE id=? AND (two_factor IS NOT NULL)=?",
+            rusqlite::params![
+                serde_json::to_string(&factor)?,
+                account_id,
+                pending.replacing
+            ],
         )?;
-        ensure!(changed == 1, "双重验证已开启");
+        ensure!(changed == 1, "双重验证设置已更改，请重新开始绑定");
         Ok(json!({"recoveryCodes":codes}))
     }
 
@@ -227,12 +234,32 @@ impl Store {
             ensure!(!self.has_two_factor(account_id)?, "双重验证已开启");
             return self
                 .two_factor
-                .start(login, account_id, &user.username, origin);
+                .start(login, account_id, &user.username, origin, false);
         }
         let tx = self.db.transaction()?;
         let response = match action {
-            "2fa-enable" => self.two_factor.enable(&tx, login, account_id, code)?,
+            "2fa-replace-start" => {
+                user.require_admin()?;
+                ensure!(
+                    self.two_factor.verify(&tx, account_id, code)?,
+                    "双重验证未开启"
+                );
+                // Consume the old code now, keeping the current authenticator active
+                // until this login confirms the new one in 2fa-enable.
+                tx.commit()?;
+                return self
+                    .two_factor
+                    .start(login, account_id, &user.username, origin, true);
+            }
+            "2fa-enable" => {
+                let result = self.two_factor.enable(&tx, login, account_id, code)?;
+                if user.admin_account && !user.admin {
+                    crate::store::activate_admin(&tx, &user.id, login)?;
+                }
+                result
+            }
             "2fa-disable" => {
+                ensure!(!user.admin_account, "管理员必须使用双重验证，请更换验证器");
                 ensure!(
                     self.two_factor.verify(&tx, account_id, code)?,
                     "双重验证未开启"

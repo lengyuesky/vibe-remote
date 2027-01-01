@@ -128,10 +128,20 @@ export async function credentials(nonce: string) {
 }
 export function localKey() { return keys.key }
 export async function pinnedKey(id: string) { return read<string>('pin/' + id) }
-export async function rememberKey(id: string, value: string | null) {
+// 同一站点的多个标签页可能同时首次看到这台主机，只有第一个值能写入。
+export async function pinHostKey(id: string, value: string) {
   const table = store('readwrite')
-  if (value) table.put(value, 'pin/' + id)
-  else table.delete('pin/' + id)
+  const key = 'pin/' + id
+  const current = table.get(key)
+  current.onsuccess = () => {
+    if (current.result === undefined) table.add(value, key)
+  }
+  await committed(table.transaction)
+  return current.result === undefined || current.result === value
+}
+export async function forgetHostKey(id: string) {
+  const table = store('readwrite')
+  table.delete('pin/' + id)
   await committed(table.transaction)
 }
 export function channel(peer: string, host: string, key: string) {

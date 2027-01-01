@@ -6,7 +6,7 @@ import {
 } from 'lucide-vue-next'
 import { rpc } from '../bridge'
 import Modal from '../components/Modal.vue'
-import { alertUser, basename, bytes, copyText, errorText, report } from '../ui'
+import { alertUser, basename, bytes, copyText, errorText, report, touch } from '../ui'
 import { childPath, download, receive, upload } from './files'
 import type { Entry, Listing, WorkspaceDoc } from './types'
 
@@ -76,12 +76,13 @@ function open(row: Row) {
 async function context(event: MouseEvent, row: Entry) {
   menu.value = { row, left: event.clientX, top: event.clientY }
   await nextTick()
-  const rect = popup.value?.getBoundingClientRect()
-  if (menu.value && rect) {
+  if (!menu.value || !popup.value) return
+  if (!touch.value) {
+    const rect = popup.value.getBoundingClientRect()
     menu.value.left = Math.max(4, Math.min(innerWidth - rect.width - 6, event.clientX))
     menu.value.top = Math.max(4, Math.min(innerHeight - rect.height - 6, event.clientY))
-    popup.value?.focus()
   }
+  popup.value.focus({ preventScroll: true })
 }
 
 function startCreate(type: 'file' | 'folder', folder: string) {
@@ -186,8 +187,8 @@ onBeforeUnmount(() => lifetime.abort())
     <div v-else-if="!error && !pending.size" class="empty"><FolderOpen /><p>目录为空</p><button class="btn small" @click="startCreate('file', path)">新建文件</button></div>
   </section>
   <Teleport to="body">
-    <div v-if="menu" class="backdrop" @click="menu = undefined" @contextmenu.prevent="menu = undefined" @keydown.esc="menu = undefined">
-      <div class="menu" tabindex="-1" ref="popup" :style="{ left: menu.left + 'px', top: menu.top + 'px' }">
+    <div v-if="menu" class="backdrop" :class="{ veil: touch }" @click="menu = undefined" @contextmenu.prevent="menu = undefined" @keydown.esc.stop="menu = undefined">
+      <div class="menu" tabindex="-1" ref="popup" :style="touch ? undefined : { left: menu.left + 'px', top: menu.top + 'px' }">
         <div class="menu-caption ellipsis">{{ menu.row.name }}</div>
         <template v-if="menu.row.dir">
           <button @click="startCreate('file', menu.row.path)"><FilePlus2 />新建文件</button>
@@ -205,7 +206,8 @@ onBeforeUnmount(() => lifetime.abort())
   <Modal v-if="create" :title="create === 'file' ? '新建文件' : '新建文件夹'" :busy="creating" @close="create = undefined">
     <div class="stack">
       <div class="row"><Folder class="accent" /><code class="destination">{{ destination }}</code></div>
-      <input class="control" v-model="name" autofocus aria-label="名称" :placeholder="create === 'file' ? 'example.txt' : '文件夹名称'" @keydown.enter="add" />
+      <input class="control" v-model="name" autofocus aria-label="名称" :placeholder="create === 'file' ? 'example.txt' : '文件夹名称'"
+        autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && add()" />
       <p class="note error" v-if="createError">{{ createError }}</p>
     </div>
     <template #actions><button class="btn primary" :disabled="creating || !name.trim()" @click="add">创建</button></template>
@@ -217,16 +219,21 @@ onBeforeUnmount(() => lifetime.abort())
 header { padding:7px 6px 6px 13px; gap:0; font-size:12px; }
 header strong { padding-right:5px; }
 .tree { min-height:0; overflow:auto; padding:0 5px 20px; }
-.item { gap:0; border-radius:6px; }
+.item { gap:0; border-radius:7px; }
 .item:hover { background:var(--hover); }
-.item.selected { background:var(--active); }
-.entry { height:29px; gap:6px; text-align:left; }
+.item.selected { background:var(--active); color:var(--accent); }
+.entry { height:32px; gap:7px; text-align:left; }
 .arrow { width:12px; display:flex; align-items:center; color:var(--muted); flex:none; }
 .arrow svg.lucide { width:12px; height:12px; }
-.backdrop { position:fixed; inset:0; z-index:170; }
+.backdrop { z-index:170; }
+.backdrop:not(.veil) { position:fixed; inset:0; }
 .backdrop .menu { max-width:min(300px,90vw); outline:none; }
+.backdrop.veil { grid-template-rows:minmax(0,1fr); align-items:center; }
+.veil .menu { position:static; width:100%; max-height:100%; overscroll-behavior:contain; }
 .destination { overflow-wrap:anywhere; }
 .transferring { color:var(--accent); font-size:12px; padding:4px 12px; }
-@media(hover:hover) { .item:not(:hover):not(:focus-within) .more { opacity:0; } }
+@media(hover:hover) { html:not([data-touch]) .item:not(:hover):not(:focus-within) .more { opacity:0; } }
 @media(max-width:760px) { .entry { height:39px; } }
+html[data-touch] .entry, html[data-touch] .more { height:44px; font-size:14px; }
+html[data-touch] .more { width:44px; }
 </style>

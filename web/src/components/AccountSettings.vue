@@ -30,14 +30,15 @@ async function create() {
 
 <template>
   <div v-if="state.username" class="row spread wrap">
-    <strong class="account">当前账号 · {{ state.username }}</strong>
+    <strong class="account">当前账号 · {{ state.username }} <span v-if="state.adminAccount" class="chip">管理员</span></strong>
     <button v-if="state.admin" class="btn small" :disabled="!state.connected" @click="creating = true"><UserPlus />创建账号</button>
   </div>
   <div class="row spread wrap">
     <strong class="row"><ShieldCheck />双重验证 <span class="chip" :class="{ success: state.twoFactor }">{{ state.twoFactor ? '已开启' : '未开启' }}</span></strong>
-    <button class="btn small" :disabled="state.phase !== 'pending' && !state.connected" @click="showTwoFactor = true">{{ state.twoFactor ? '关闭双重验证' : '开启双重验证' }}</button>
+    <button class="btn small" :disabled="state.phase !== 'pending' && !state.connected" @click="showTwoFactor = true">{{ !state.twoFactor ? '开启双重验证' : state.adminAccount ? '更换验证器' : '关闭双重验证' }}</button>
   </div>
-  <p class="small muted">开启后，登录此账号还需提供动态验证码或一次性恢复码。</p>
+  <p v-if="state.adminAccount" class="small muted">管理员必须开启双重验证。在新设备上使用密码和动态验证码或一次性恢复码登录，即可管理所有主机。</p>
+  <p v-else class="small muted">开启后，登录此账号还需提供动态验证码或一次性恢复码。</p>
   <Modal v-if="creating" title="创建账号" :busy="busy" @close="close">
     <form id="create-user" class="stack" @submit.prevent="create">
       <p>普通账号需使用独立的浏览器配置登录。新浏览器需经管理员授权才能访问主机。</p>

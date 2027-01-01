@@ -44,6 +44,16 @@ async fn respond(
     reader.read_exact(&mut body).await?;
     let payload: Value = serde_json::from_slice(&body)?;
     let messages = payload["messages"].to_string();
+    if messages.contains("VR-RETURN") {
+        assert!(messages.contains("VR-COPY"), "重启后丢失副本的续聊");
+    }
+    if messages.contains("VR-COPY") || messages.contains("VR-ORIGINAL") {
+        assert!(messages.contains("VR-SEED"), "缺少原会话上下文");
+        assert!(
+            !messages.contains("VR-COPY") || !messages.contains("VR-ORIGINAL"),
+            "原会话混入副本的续聊"
+        );
+    }
     if messages.contains("VR-RESET") {
         assert!(messages.contains("VR-SWITCH"), "恢复默认时丢失上一轮上下文");
         assert_eq!(payload["model"], "claude-sonnet-4-6");
@@ -102,6 +112,12 @@ async fn real_claude_control() -> Result<()> {
 #[ignore = "需要本机 Claude Code，隔离配置下查模型并切换模型和思考强度"]
 async fn real_claude_options() -> Result<()> {
     run_fixture(&["options"]).await
+}
+
+#[tokio::test]
+#[ignore = "使用本机 Claude Code 和隔离的环回模型服务验证会话复制"]
+async fn real_claude_copy() -> Result<()> {
+    run_fixture(&["copy"]).await
 }
 
 #[tokio::test]
@@ -215,6 +231,9 @@ async fn exercise() -> Result<()> {
     if fixture == "options" {
         return change_options(&host).await;
     }
+    if fixture == "copy" {
+        return host.copy_session("claude", BTreeMap::new()).await;
+    }
     let m = &host.manager;
     let s = m
         .handle(
@@ -319,6 +338,30 @@ async fn exercise() -> Result<()> {
             .is_some_and(|v| v["text"] == "VR-DONE")
     );
     host.round_trip(&resumed["session"], "VR-DONE").await?;
+    Ok(())
+}
+
+// 仅在环回夹具的临时目录中，模拟创建副本后原生历史不可用。
+pub(super) async fn missing_source(host: &Host, copy: &Value, before: &Value) -> Result<()> {
+    let dir = host.dir.parent().unwrap().join("config/projects");
+    let source = before["session"]["nativeId"].as_str().unwrap();
+    let file = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path().join(format!("{source}.jsonl")))
+        .find(|file| file.is_file())
+        .context("未找到夹具中的 Claude 原生记录")?;
+    let backup = file.with_extension("backup");
+    std::fs::rename(&file, &backup)?;
+    let request = json!({"id":copy["id"],"epoch":copy["epoch"],"text":"VR-MISSING"});
+    let result = host.manager.handle("pc", "session.send", request).await;
+    std::fs::rename(backup, file)?;
+    ensure!(result.is_err(), "原生历史缺失时不应发送消息");
+    let snapshot = host
+        .manager
+        .handle("pc", "session.get", json!({"id":copy["id"]}))
+        .await?;
+    assert_eq!(snapshot["messages"], before["messages"]);
+    assert_eq!(snapshot["session"]["claudeFork"], copy["claudeFork"]);
     Ok(())
 }
 

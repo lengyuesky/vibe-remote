@@ -170,16 +170,50 @@ pub async fn list(
     Ok(entries)
 }
 
-pub fn read(entry: &History) -> Result<Vec<Message>> {
+fn open(entry: &History) -> Result<BufReader<File>> {
     let file = entry.file.as_ref().context("缺少原生会话路径")?;
     let projects = root().context("找不到原生会话目录")?.canonicalize()?;
     ensure!(
         file.canonicalize()?.starts_with(projects) && !file.is_symlink(),
         "历史路径已变化"
     );
+    Ok(BufReader::new(File::open(file)?))
+}
+
+/// 复制时取最后一条消息，首次发送前核对原位置仍在，不修改 CLI 历史文件。
+pub fn fork_point(cwd: &str, id: &str, expected: Option<&str>) -> Result<String> {
+    let entry = files(&[PathBuf::from(cwd)], Some(id))
+        .into_iter()
+        .find(|entry| entry.cwd == cwd && entry.native_id == id)
+        .context("未找到 Claude Code 原生会话，请等待首轮对话保存后重试")?;
+    let expected = expected.map(Uuid::parse_str).transpose()?;
+    let mut last = None;
+    for line in open(&entry)?.lines() {
+        let Ok(frame) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if frame["sessionId"] == id
+            && frame["cwd"] == cwd
+            && frame["isSidechain"] != true
+            && matches!(str_at(&frame, "type"), "assistant" | "user")
+        {
+            last = Uuid::parse_str(str_at(&frame, "uuid")).ok();
+            if expected.is_some() && last == expected {
+                break;
+            }
+        }
+    }
+    ensure!(
+        expected.is_none() || last == expected,
+        "原生历史中已找不到复制位置"
+    );
+    Ok(last.context("无法确定 Claude Code 的复制位置")?.to_string())
+}
+
+pub fn read(entry: &History) -> Result<Vec<Message>> {
     let mut rows = std::collections::VecDeque::new();
     let mut bytes = 0;
-    for line in BufReader::new(File::open(file)?).lines() {
+    for line in open(entry)?.lines() {
         let Ok(frame) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };

@@ -20,7 +20,6 @@ pub struct Runtime {
     store: Mutex<Connection>,
     metrics: Arc<Mutex<sysinfo::System>>,
     since: Instant,
-    owner: String,
     shell: bool,
     updates: Option<Updater>,
     history: Mutex<VecDeque<String>>,
@@ -68,7 +67,6 @@ impl Runtime {
             metrics: Arc::new(Mutex::new(system)),
             since: Instant::now(),
             shell: config.shell,
-            owner: config.owner.browser.clone(),
             updates,
             history: Mutex::default(),
             lifecycle: RwLock::default(),
@@ -101,13 +99,19 @@ impl Runtime {
         }
         log.push_back(format!("+{}s · {detail}", self.since.elapsed().as_secs()));
     }
-    pub async fn handle(&self, peer: &str, cmd: Command) -> Result<Value> {
+    pub async fn handle(&self, peer: &str, admin: bool, cmd: Command) -> Result<Value> {
         let browser = peer.split_once('.').context("无效的连接标识")?.0;
         let method = cmd.method.as_str();
         ensure!(
             !cmd.id.is_empty() && cmd.id.len() <= 80 && method.len() <= 80,
             "指令格式不正确"
         );
+        if matches!(
+            method,
+            "agent.configure" | "agent.clearCache" | "host.update"
+        ) {
+            ensure!(admin, "请使用已通过双重验证的管理员账号");
+        }
         if method == "command.status" {
             let db = self.store.lock().unwrap();
             let result: Option<Option<String>> = db
@@ -162,9 +166,7 @@ impl Runtime {
             return Ok(reply);
         }
         let started = Instant::now();
-        let result = self
-            .dispatch(browser == self.owner, peer, method, cmd.params)
-            .await;
+        let result = self.dispatch(peer, method, cmd.params).await;
         if result.is_ok()
             && matches!(
                 method,
@@ -200,22 +202,11 @@ impl Runtime {
         }
         Ok(reply)
     }
-    async fn dispatch(
-        &self,
-        owner: bool,
-        peer: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
+    async fn dispatch(&self, peer: &str, method: &str, params: Value) -> Result<Value> {
         match method {
             "host.ping" => Ok(json!({"time":now()})),
             "host.info" => self.info().await,
-            "agent.configure" | "agent.clearCache" => {
-                ensure!(owner, "请使用管理员浏览器管理主机设置");
-                self.agents.handle(peer, method, params).await
-            }
             "host.update" => {
-                ensure!(owner, "请使用管理员浏览器更新主机");
                 let op = params["op"].as_str().context("请指定操作")?;
                 let Some(updates) = &self.updates else {
                     let note = "请在本机更新 Vibe Remote 桌面应用";
@@ -277,7 +268,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_protocol::Grant;
+    use crate::Site;
 
     fn test_config(root: &Path) -> Config {
         Config {
@@ -287,13 +278,7 @@ mod tests {
             key: String::new(),
             secret: String::new(),
             token: String::new(),
-            owner: Grant {
-                browser: "desktop".into(),
-                key: String::new(),
-                signer: String::new(),
-                signature: String::new(),
-                expires: 0,
-            },
+            site: Site::Authority(String::new()),
             roots: vec![root.to_owned()],
             shell: false,
             programs: Default::default(),
@@ -310,10 +295,23 @@ mod tests {
             method: "host.update".into(),
             params: json!({"op":op}),
         };
-        let check = runtime.handle("desktop.first", update("check")).await?;
-        assert_eq!(check["value"]["current"], VERSION);
-        assert_eq!(check["value"]["available"], false);
-        let install = runtime.handle("desktop.first", update("install")).await?;
+        for peer in ["desktop.first", "phone.next"] {
+            let check = runtime.handle(peer, true, update("check")).await?;
+            assert_eq!(check["value"]["current"], VERSION);
+            assert_eq!(check["value"]["available"], false);
+            // A previous successful receipt must not confer administrator rights.
+            assert!(runtime.handle(peer, false, update("check")).await.is_err());
+            for method in ["agent.configure", "agent.clearCache"] {
+                let cmd = Command {
+                    method: method.into(),
+                    ..update(method)
+                };
+                assert!(runtime.handle(peer, false, cmd).await.is_err());
+            }
+        }
+        let install = runtime
+            .handle("desktop.first", true, update("install"))
+            .await?;
         assert_eq!(install["error"], "请在本机更新 Vibe Remote 桌面应用");
         Ok(())
     }
@@ -339,13 +337,13 @@ mod tests {
         };
         let initial = open()?;
         let reply = initial
-            .handle("desktop.first", mkdir("one", "项目"))
+            .handle("desktop.first", false, mkdir("one", "项目"))
             .await?;
         assert!(reply.get("error").is_none());
         assert!(root.path().join("项目").is_dir());
-        let lookup = initial.handle("desktop.next", status("one")).await?;
+        let lookup = initial.handle("desktop.next", false, status("one")).await?;
         assert_eq!(lookup["value"], reply);
-        let other = initial.handle("phone.first", status("one")).await?;
+        let other = initial.handle("phone.first", false, status("one")).await?;
         assert!(other["value"]["error"].is_string());
         // A crash after claiming a different command must leave its outcome uncertain.
         assert!(initial.claim("desktop", &mkdir("two", "未知"))?.is_none());
@@ -353,18 +351,18 @@ mod tests {
         let restarted = open()?;
         assert_eq!(
             restarted
-                .handle("desktop.new", mkdir("one", "项目"))
+                .handle("desktop.new", false, mkdir("one", "项目"))
                 .await?,
             reply
         );
         assert!(
             restarted
-                .handle("desktop.new", mkdir("one", "不同"))
+                .handle("desktop.new", false, mkdir("one", "不同"))
                 .await
                 .is_err()
         );
         let pending = restarted
-            .handle("desktop.new", mkdir("two", "未知"))
+            .handle("desktop.new", false, mkdir("two", "未知"))
             .await?;
         assert!(pending["error"].as_str().unwrap().contains("核对实际结果"));
         assert!(!root.path().join("不同").exists());

@@ -184,6 +184,9 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
                 caps.extend(["chat", "history", "images", "approval", "queue", "compact"]);
                 if help.contains("--resume") && help.contains("agents [options]") {
                     caps.push("resume");
+                    if help.contains("--fork-session") {
+                        caps.push("fork");
+                    }
                 }
                 if help.contains("--include-partial-messages") {
                     caps.push("stream");

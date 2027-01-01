@@ -77,7 +77,7 @@ async function submit() {
         <button :class="{ active: mode === 'clone' }" :disabled="busy" @click="mode = 'clone'"><GitFork />克隆仓库</button>
       </div>
       <label v-if="mode === 'clone'" class="field">仓库地址
-        <input class="control" v-model="url" placeholder="HTTPS、SSH 或主机上的仓库路径" :disabled="busy" spellcheck="false" />
+        <input class="control" v-model="url" placeholder="HTTPS、SSH 或主机上的仓库路径" :disabled="busy" autocapitalize="off" autocorrect="off" spellcheck="false" />
       </label>
       <div class="stack directory">
         <div class="row muted small"><HardDrive /> <span class="ellipsis">{{ host(hostId)?.name }} · {{ mode === 'open' ? '项目位置' : '保存到' }}</span></div>
@@ -86,7 +86,7 @@ async function submit() {
         </select>
         <div class="row location">
           <button class="icon" title="上一级" aria-label="上一级" :disabled="busy || !current?.parent" @click="current?.parent && browse(current.parent)"><ArrowUp /></button>
-          <input class="grow control mono" :disabled="busy" v-model="path" aria-label="完整路径" placeholder="输入完整路径" spellcheck="false" @keydown.enter="browse(path)" />
+          <input class="grow control mono" :disabled="busy" v-model="path" aria-label="完整路径" placeholder="输入完整路径" autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && browse(path)" />
           <button class="icon" :disabled="busy || !path" aria-label="前往路径" title="前往路径" @click="browse(path)"><ArrowRight /></button>
         </div>
         <section class="folders" :key="current?.path">
@@ -99,7 +99,7 @@ async function submit() {
         </section>
       </div>
       <label v-if="mode !== 'open'" class="field">新目录名称
-        <input v-model="name" class="control" placeholder="my-project" :disabled="busy" @keydown.enter="submit" />
+        <input v-model="name" class="control" placeholder="my-project" :disabled="busy" autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && submit()" />
       </label>
       <p v-if="error" role="alert" class="note error">{{ error }}</p>
     </div>
@@ -119,4 +119,5 @@ async function submit() {
 .folders .more { text-align: center; }
 .switches button { padding-inline: 4px; }
 @media(max-width: 360px) { .switches svg { display: none; } }
+html[data-touch] .folders button { min-height:44px; }
 </style>

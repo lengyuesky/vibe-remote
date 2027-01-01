@@ -247,11 +247,11 @@ onBeforeUnmount(stopSync)
       <label class="check" v-if="modal === 'branch'"><input type="checkbox" v-model="newBranch" @change="branch = newBranch ? '' : status?.branch || ''" />创建新分支</label>
       <label class="field">分支名称
         <select v-if="modal === 'branch' && !newBranch" class="control" v-model="branch" :disabled="running"><option v-for="item in branches" :key="item">{{ item }}</option></select>
-        <input v-else class="control" v-model.trim="branch" :disabled="running" placeholder="feature/example" spellcheck="false" />
+        <input v-else class="control" v-model.trim="branch" :disabled="running" placeholder="feature/example" autocapitalize="off" autocorrect="off" spellcheck="false" />
       </label>
       <template v-if="modal === 'worktree'">
-        <label class="field">起始提交或分支<input class="control" v-model.trim="base" :disabled="running" placeholder="HEAD" spellcheck="false" /></label>
-        <label class="field">工作树完整路径<input class="control" v-model.trim="target" :disabled="running" spellcheck="false" /></label>
+        <label class="field">起始提交或分支<input class="control" v-model.trim="base" :disabled="running" placeholder="HEAD" autocapitalize="off" autocorrect="off" spellcheck="false" /></label>
+        <label class="field">工作树完整路径<input class="control" v-model.trim="target" :disabled="running" autocapitalize="off" autocorrect="off" spellcheck="false" /></label>
         <p class="muted small">新目录须位于授权范围内。工作树从选定提交创建，当前目录的本地修改会留在原处。</p>
       </template>
       <p v-else-if="changes.length" class="note warning">当前工作区有 {{ changes.length }} 个文件发生变化，切换分支时 Git 可能会一并带入本地修改。</p>
@@ -283,4 +283,5 @@ header { gap:2px; padding:7px; }
 .tree button.grow { text-align:left; }
 .tree button.grow:disabled { opacity:1; cursor:default; }
 @media(max-width:760px) { .file { min-height:38px; font-size:14px; } }
+html[data-touch] :is(.file, .select-branch, .group-head button.grow) { min-height:44px; font-size:14px; }
 </style>

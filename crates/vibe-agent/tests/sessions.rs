@@ -68,6 +68,96 @@ impl Host {
         .await
         .context("等待会话状态超时")?
     }
+    async fn copy_session(mut self, agent: &str, programs: BTreeMap<String, String>) -> Result<()> {
+        let m = &self.manager;
+        let start = json!({"agent":agent,"mode":"chat","cwd":self.cwd,"title":"原会话","options":{"effort":"low"}});
+        let source = m.handle("pc", "session.create", start).await?;
+        let id = &source["id"];
+        let fork = json!({"id":id,"epoch":1});
+        assert!(m.handle("pc", "session.fork", fork.clone()).await.is_err());
+        m.handle(
+            "pc",
+            "session.send",
+            json!({"id":id,"epoch":1,"text":"VR-SEED"}),
+        )
+        .await?;
+        assert!(m.handle("pc", "session.fork", fork.clone()).await.is_err());
+        let before = self.wait(id, &["error", "idle"]).await?;
+        assert_eq!(before["session"]["status"], "idle");
+        assert!(
+            m.handle("phone", "session.fork", fork.clone())
+                .await
+                .is_err()
+        );
+        let copy = m.handle("pc", "session.fork", fork).await?;
+        let new_id = &copy["id"];
+        assert_ne!(new_id, id);
+        assert_eq!(copy["forkPending"] == true, agent == "codex");
+        assert!(copy["nativeId"].is_null());
+        let ready = self.wait(new_id, &["idle", "error"]).await?;
+        let new = &ready["session"];
+        assert_eq!(new["status"], "idle");
+        assert_ne!(new["forkPending"], true);
+        assert_eq!(new["nativeId"].is_string(), agent == "codex");
+        assert_ne!(new["nativeId"], before["session"]["nativeId"]);
+        assert_eq!(new["options"], source["options"]);
+        assert_eq!(new["title"], "副本 · 原会话");
+        assert_eq!(ready["messages"], before["messages"]);
+        // 先改变原会话，再重建接入端。Claude 副本尚未创建原生记录，也必须保留分叉位置。
+        // 副本首轮完成后再次重启，后续消息必须落在同一个独立原生会话里。
+        let mut native = new["nativeId"].clone();
+        for (sid, prompt) in [
+            (id, "VR-ORIGINAL"),
+            (new_id, "VR-COPY"),
+            (new_id, "VR-RETURN"),
+        ] {
+            if sid == new_id {
+                drop(self.manager);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                self.manager = Manager::new(
+                    &self.dir,
+                    self.workspace.clone(),
+                    false,
+                    programs.clone(),
+                    broadcast::channel(128).0,
+                )?;
+            }
+            let m = &self.manager;
+            let current = m.handle("pc", "session.take", json!({"id":sid})).await?;
+            if sid == new_id {
+                assert_eq!(current["nativeId"], native);
+                assert_eq!(current["claudeFork"].is_array(), native.is_null());
+                if native.is_null() {
+                    claude_fixture::missing_source(&self, &current, &before).await?;
+                }
+            }
+            m.handle(
+                "pc",
+                "session.send",
+                json!({"id":sid,"epoch":current["epoch"],"text":prompt}),
+            )
+            .await?;
+            let done = self.wait(sid, &["idle", "error"]).await?;
+            assert_eq!(done["session"]["status"], "idle");
+            let messages = done["messages"].to_string();
+            assert!(messages.contains(prompt) && messages.contains("VR-SEED"));
+            if sid == id {
+                assert_eq!(done["session"]["nativeId"], before["session"]["nativeId"]);
+                assert!(!messages.contains("VR-COPY"));
+            } else {
+                assert!(done["session"]["nativeId"].is_string());
+                assert_ne!(done["session"]["nativeId"], before["session"]["nativeId"]);
+                assert!(!messages.contains("VR-ORIGINAL"));
+                assert!(messages.contains("VR-COPY"));
+                if native.is_null() {
+                    native = done["session"]["nativeId"].clone();
+                }
+                assert_eq!(done["session"]["nativeId"], native);
+                assert!(done["session"]["claudeFork"].is_null());
+            }
+        }
+        Ok(())
+    }
     async fn round_trip(&self, session: &Value, expected: &str) -> Result<()> {
         let id = &session["id"];
         let native = &session["nativeId"];

@@ -8,9 +8,13 @@ import type { Session } from '../groups'
 import { report } from '../ui'
 import SessionPanel from './SessionPanel.vue'
 const busy = ref(false)
+const list = ref<HTMLElement>()
 const shells = computed(() => currentMachine.value?.sessions.filter(s => s.agent === 'shell' && !s.archived).sort(byRecent) || [])
 const shell = computed(() => shells.value.find(s => s.id === view.shell) || shells.value[0])
 watch(shell, value => { view.shell = value?.id || '' })
+watch([list, () => shell.value?.id], () => {
+  list.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
 async function start() {
   const hostId = view.hostId
   const cwd = view.cwd
@@ -32,11 +36,11 @@ async function start() {
   <div class="shell-bar">
     <div class="row controls">
       <strong class="row small"><SquareTerminal />终端</strong>
-      <div class="list row grow">
+      <div class="list row grow" ref="list">
         <button v-for="(item,i) of shells" :key="item.id" :title="item.cwd" class="small" :class="{ selected: item.id === shell?.id }" @click="view.shell = item.id">{{ item.title }} {{ i + 1 }}</button>
       </div>
       <button class="icon" title="新建普通终端" aria-label="新建普通终端" :disabled="busy || !online(view.hostId) || !currentProject" @click="start"><Plus /></button>
-      <button class="icon" title="折叠终端" @click="view.showShell = false"><Minus /></button>
+      <button class="icon" title="折叠终端" aria-label="折叠终端" @click="view.showShell = false"><Minus /></button>
     </div>
     <SessionPanel v-if="shell" :key="view.hostId + shell.id" :host-id="view.hostId" :id="shell.id" active shell />
     <div v-else class="empty"><button class="btn" :disabled="busy || !online(view.hostId) || !currentProject" @click="start"><Plus />在当前项目启动终端</button></div>
@@ -49,4 +53,10 @@ async function start() {
 .list { overflow: auto; scrollbar-width: none; }
 .list button { border-radius: 5px; padding: 4px 10px; color: var(--muted); white-space: nowrap; }
 .list .selected { background: var(--active); color: var(--text); }
+html[data-touch] .controls { padding: 2px 6px; gap: 4px; }
+html[data-touch] .list { overscroll-behavior-x: contain; gap: 3px; }
+html[data-touch] .list button { min-height: 40px; font-size: 13px; }
+html[data-compact] .controls { padding-block: 0; }
+html[data-compact] .controls strong { display: none; }
+html[data-compact] .list button, html[data-compact] .controls .icon { min-height: 34px; height: 34px; }
 </style>

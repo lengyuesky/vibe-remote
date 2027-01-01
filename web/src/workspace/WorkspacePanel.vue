@@ -42,10 +42,12 @@ watch(active, id => { try { localStorage.setItem('workspace/panel', id) } catch 
 
 <style scoped>
 .workspace { min-width:0; height:100%; width:100%; display:flex; flex-direction:column; overflow:hidden; background:var(--panel); }
-.tabs { display:flex; align-items:stretch; flex:none; height:38px; border-bottom:1px solid var(--border); background:var(--titlebar); padding:0 7px; }
+.tabs { display:flex; align-items:stretch; flex:none; height:42px; border-bottom:1px solid var(--border); background:var(--panel); padding:0 9px; }
 .tabs button { display:flex; align-items:center; justify-content:center; gap:6px; position:relative; flex:1; border-radius:0; font-size:12px; font-weight:500; color:var(--muted); }
 .tabs button:hover { color:var(--text); }
-.tabs button.selected { color:var(--accent); }
+.tabs button.selected { color:var(--accent); font-weight:600; }
 .tabs button.selected::after { position:absolute; content:''; inset:auto 6px -1px; height:2px; background:var(--accent); }
 @media(max-width:760px) { .tabs { height:44px; } .tabs button { font-size:14px; } }
+html[data-touch] .tabs { height:44px; }
+html[data-touch] .tabs button { font-size:14px; }
 </style>

@@ -70,7 +70,7 @@ function createEditor(text: string) {
     extensions: [
       basicSetup,
       EditorState.lineSeparator.of(separator),
-      EditorView.contentAttributes.of({ 'aria-label': '代码编辑器', spellcheck: 'false', autocapitalize: 'off' }),
+      EditorView.contentAttributes.of({ 'aria-label': '代码编辑器', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
       coloring.of(theme.value === 'dark' ? oneDark : []),
       wrapping.of(wrapped.value ? EditorView.lineWrapping : []),
       grammar.of([]),
@@ -292,4 +292,8 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 .diff .hunk { background:var(--accent-soft); color:var(--accent); }
 .diff .filename { color:var(--text); }
 @media(max-width:760px) { .panes { flex-direction:column; } .disk { border-top:1px solid var(--border); } }
+html[data-touch] header { overflow-x:auto; gap:0; padding:2px 5px; }
+html[data-touch] header .btn { min-height:40px; }
+html[data-touch] .code :deep(.cm-scroller) { font-size:max(16px, calc(16px / var(--zoom)), var(--reading)); }
+html[data-keyboard] footer { display:none; }
 </style>

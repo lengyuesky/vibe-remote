@@ -1,6 +1,6 @@
 use crate::{
     App,
-    store::{Store, User},
+    store::{Store, User, activate_admin},
     two_factor::TwoFactorRequired,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -150,7 +150,10 @@ async fn dispatch(
         ensure!(created == 1, "用户名已存在");
         return Ok((json!({"ok":true}), None));
     }
-    if matches!(action, "2fa-start" | "2fa-enable" | "2fa-disable") {
+    if matches!(
+        action,
+        "2fa-start" | "2fa-enable" | "2fa-disable" | "2fa-replace-start"
+    ) {
         let account_id = {
             let mut s = app.lock();
             let user = s.user(&hash)?;
@@ -210,22 +213,32 @@ async fn dispatch(
             json!({"nonce":nonce})
         }
         "logout" => {
-            s.db.execute("DELETE FROM logins WHERE hash=?", [&hash])?;
+            let removed = s.db.execute("DELETE FROM logins WHERE hash=?", [&hash])?;
             s.two_factor.cancel(&hash);
             s.close_invalid();
+            if removed > 0 {
+                s.changed();
+            }
             return Ok((json!({}), Some(String::new())));
         }
         "enroll" => enroll(&mut s, &input)?,
         "recovery" | "recover" => {
             let host = s.host(bearer(headers).context("需要已绑定的主机")?)?;
             let browser = field(&input, "id")?;
+            let member: bool = s.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON d.user_id=u.id
+                    WHERE d.id=? AND d.kind='browser' AND u.admin=0)",
+                [browser],
+                |row| row.get(0),
+            )?;
+            ensure!(member, "仅可为普通账号的浏览器恢复主机授权");
             let grant = s.grant(browser)?;
             if action == "recover" {
                 ensure!(grant.key == key(&input)?, "设备身份发生变化");
                 let tx = s.db.transaction()?;
                 tx.execute("UPDATE devices SET trusted=1 WHERE id=?", [browser])?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO grants VALUES(?,?,'local')",
+                    "INSERT OR REPLACE INTO grants(host,browser,signature) VALUES(?,?,'local')",
                     params![host, browser],
                 )?;
                 tx.commit()?;
@@ -243,7 +256,7 @@ async fn dispatch(
                 crate::push::subscribe(&s, &user.id, &input)?;
                 json!({"ok":true})
             } else {
-                manage(&mut s, &user, action, &input)?
+                manage(&mut s, &user, &hash, action, &input)?
             }
         }
     };
@@ -328,7 +341,7 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
     ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
     let Store { db, two_factor, .. } = &mut *s;
     let tx = db.transaction()?;
-    if setup {
+    let verified = if setup {
         ensure!(
             tx.execute(
                 "DELETE FROM settings WHERE name='setup' AND value=?",
@@ -337,17 +350,18 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
             "初始化链接已经使用"
         );
         tx.execute(
-            "INSERT INTO users(id,username,password) VALUES(?,?,?)",
+            "INSERT INTO users(id,username,password,admin) VALUES(?,?,?,1)",
             params![account_id, username, hash],
         )?;
+        false
     } else {
         // Check the current policy and consume the code atomically with the new login.
         two_factor.verify(
             &tx,
             &account_id,
             v["code"].as_str().unwrap_or_default().trim(),
-        )?;
-    }
+        )?
+    };
     let known: Option<String> = tx
         .query_row(
             "SELECT id FROM devices WHERE key=? AND signer=? AND kind='browser' AND user_id=?",
@@ -360,9 +374,9 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
         None => {
             let browser = id();
             let added = tx.execute(
-                "INSERT INTO devices(id,name,key,signer,kind,admin,trusted,created,user_id)
-                 VALUES(?,?,?,?,'browser',?,?,?,?) ON CONFLICT(key) DO NOTHING",
-                params![browser, name, key, signer, setup, setup, now(), account_id],
+                "INSERT INTO devices(id,name,key,signer,kind,created,user_id)
+                 VALUES(?,?,?,?,'browser',?,?) ON CONFLICT(key) DO NOTHING",
+                params![browser, name, key, signer, now(), account_id],
             )?;
             ensure!(
                 added == 1,
@@ -372,10 +386,18 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
         }
     };
     let cookie = token();
+    let login = digest(&cookie);
     tx.execute(
-        "INSERT INTO logins VALUES(?,?,?)",
-        params![digest(&cookie), browser, now() + 2_592_000_000],
+        "INSERT INTO logins(hash,browser,expires) VALUES(?,?,?)",
+        params![login, browser, now() + 2_592_000_000],
     )?;
+    if verified
+        && tx.query_row("SELECT admin FROM users WHERE id=?", [&account_id], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        activate_admin(&tx, &browser, &login)?;
+    }
     tx.commit()?;
     s.changed();
     Ok(cookie)
@@ -383,34 +405,45 @@ async fn authenticate(app: &App, setup: bool, v: Value) -> Result<String> {
 
 fn enroll(s: &mut Store, v: &Value) -> Result<Value> {
     s.attempt("enroll", 12)?;
+    ensure!(
+        v["protocol"] == vibe_protocol::PROTOCOL,
+        "配对协议不兼容，请升级服务端和接入端"
+    );
     let code = digest(field(v, "code")?.trim().to_uppercase());
-    let issuer: String =
+    let login: String =
         s.db.query_row(
-            "SELECT issuer FROM pairings WHERE hash=? AND expires>?",
+            "SELECT login FROM pairings WHERE hash=? AND expires>?",
             params![code, now()],
             |r| r.get(0),
         )
         .context("配对码无效或已过期")?;
-    let owner = s.grant(&issuer)?;
+    s.user(&login)?.require_admin()?;
     let host = id();
     let token = token();
     let tx = s.db.transaction()?;
     tx.execute("DELETE FROM pairings WHERE hash=?", [code])?;
-    tx.execute("INSERT INTO devices(id,name,key,signer,kind,created,token,version) VALUES(?,?,?,'','host',?,?,?)",params![host,name(v)?,key(v)?,now(),digest(&token),field(v,"version")?])?;
     tx.execute(
-        "INSERT INTO grants VALUES(?,?,'owner')",
-        params![host, issuer],
+        "INSERT INTO devices(id,name,key,signer,kind,created,token,version,account_access)
+        VALUES(?,?,?,'','host',?,?,?,1)",
+        params![
+            host,
+            name(v)?,
+            key(v)?,
+            now(),
+            digest(&token),
+            field(v, "version")?
+        ],
     )?;
     tx.commit()?;
     s.changed();
     Ok(serde_json::to_value(Enrollment {
         id: host,
-        owner,
+        authority: s.authority.clone(),
         token,
     })?)
 }
 
-fn manage(s: &mut Store, user: &User, action: &str, v: &Value) -> Result<Value> {
+fn manage(s: &mut Store, user: &User, login: &str, action: &str, v: &Value) -> Result<Value> {
     user.require_admin()?;
     if action == "pair" {
         s.attempt("pair", 10)?;
@@ -418,15 +451,18 @@ fn manage(s: &mut Store, user: &User, action: &str, v: &Value) -> Result<Value> 
         let code = format!("{}-{}", &raw[..5], &raw[5..10]);
         let expires = now() + 300_000;
         s.db.execute(
-            "INSERT INTO pairings VALUES(?,?,?)",
-            params![digest(&code), user.id, expires],
+            "INSERT INTO pairings(hash,issuer,expires,login) VALUES(?,?,?,?)",
+            params![digest(&code), user.id, expires, login],
         )?;
-        return Ok(json!({"code":code,"expires":expires}));
+        return Ok(json!({"code":code,"expires":expires,"authority":s.authority}));
     }
     let target = field(v, "id")?;
     match action {
         "confirm" => {
-            let n=s.db.execute("UPDATE devices SET trusted=1 WHERE kind='host' AND id=? AND key=? AND id IN(SELECT host FROM grants WHERE browser=?)",params![target,key(v)?,user.id])?;
+            let n = s.db.execute(
+                "UPDATE devices SET trusted=1 WHERE kind='host' AND id=? AND key=? AND trusted=0",
+                params![target, key(v)?],
+            )?;
             ensure!(n == 1, "请核对主机身份");
         }
         "approve" => {
@@ -439,8 +475,9 @@ fn manage(s: &mut Store, user: &User, action: &str, v: &Value) -> Result<Value> 
             ensure!(!list.is_empty(), "请选择主机");
             let tx = s.db.transaction()?;
             let changed = tx.execute(
-                "UPDATE devices SET trusted=1,expires=? WHERE id=? AND trusted=? AND kind='browser' AND admin=0",
-                params![grant.expires,target,replacing],
+                "UPDATE devices SET trusted=1,expires=? WHERE id=? AND trusted=? AND kind='browser'
+                 AND user_id IN (SELECT id FROM users WHERE admin=0)",
+                params![grant.expires, target, replacing],
             )?;
             ensure!(changed == 1, "请求已经处理");
             if replacing {
@@ -456,8 +493,8 @@ fn manage(s: &mut Store, user: &User, action: &str, v: &Value) -> Result<Value> 
                 grant.signature = field(item, "signature")?.to_string();
                 grant.verify(&signer, host, &hk)?;
                 tx.execute(
-                    "INSERT INTO grants VALUES(?,?,?)",
-                    params![host, target, &grant.signature],
+                    "INSERT INTO grants(host,browser,signature,issuer) VALUES(?,?,?,?)",
+                    params![host, target, &grant.signature, signer],
                 )?;
             }
             tx.commit()?;
@@ -469,7 +506,7 @@ fn manage(s: &mut Store, user: &User, action: &str, v: &Value) -> Result<Value> 
         }
         "revoke" => {
             ensure!(user.id != target, "请用退出登录离开此浏览器");
-            s.db.execute("DELETE FROM devices WHERE id=? AND admin=0", [target])?;
+            s.db.execute("DELETE FROM devices WHERE id=?", [target])?;
             s.close_invalid();
         }
         "rename" => {

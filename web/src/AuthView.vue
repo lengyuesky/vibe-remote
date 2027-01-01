@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, watch } from 'vue'
-import { AlertCircle, ArrowRight, Copy, Eye, EyeOff, Fingerprint, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck } from 'lucide-vue-next'
+import { AlertCircle, ArrowRight, Copy, Eye, EyeOff, Fingerprint, LoaderCircle, RefreshCw, ShieldCheck } from 'lucide-vue-next'
 import { login, logout, refresh, setup, state, TwoFactorRequired } from './bridge'
-import { copyText, errorText } from './ui'
+import { copyText, errorText, showTwoFactor } from './ui'
 import AuthArt from './components/AuthArt.vue'
 import AccountSettings from './components/AccountSettings.vue'
 import UsernameField from './components/UsernameField.vue'
@@ -22,13 +22,17 @@ const busy = ref(false)
 const error = ref('')
 const creating = computed(() => state.phase === 'setup')
 const pending = computed(() => state.phase === 'pending')
+const binding = computed(() => state.phase === 'twoFactorSetup')
 // 旧服务端在匿名状态中直接返回站点的双重验证开关。
 const needsCode = computed(() => state.phase === 'login' && (state.twoFactor ?? prompted.value))
 watch([username, password, () => state.phase], () => {
   prompted.value = false
   code.value = error.value = ''
 })
-const title = computed(() => ({ setup: '创建管理员账号', login: '登录工作台', pending: '核对浏览器身份', loading: '正在连接服务端…', ready: '打开工作台' })[state.phase])
+const title = computed(() => ({
+  setup: '创建管理员账号', login: '登录工作台', pending: '核对浏览器身份',
+  twoFactorSetup: '绑定管理员验证器', loading: '正在连接服务端…', ready: '打开工作台',
+})[state.phase])
 async function run(fn: () => Promise<void>) {
   busy.value = true
   error.value = ''
@@ -51,17 +55,14 @@ function submit() {
 
 <template>
   <main class="gate">
-    <section class="art">
-      <AuthArt />
-      <div class="wordmark row"><img alt="" src="/icon-192.png" /> Vibe Remote</div>
-      <div class="signature row"><LockKeyhole /> 端到端加密 · 个人远程开发工作台</div>
-    </section>
+    <AuthArt />
     <section class="panel">
       <div class="login stack">
         <div class="heading">
           <h1>{{ title }}</h1>
-          <p v-if="creating">使用服务端提供的一次性凭据完成初始化。当前浏览器将成为第一个可信设备。</p>
-          <p v-else-if="state.phase === 'login'">新浏览器登录后需要管理员授权。不同账号请使用独立的浏览器配置。</p>
+          <p v-if="creating">使用服务端的一次性凭据创建账号，然后绑定验证器。</p>
+          <p v-else-if="binding">为管理员账号开启双重验证后，即可进入工作台。</p>
+          <p v-else-if="state.phase === 'login'">管理员需双重验证，普通账号首次在此浏览器登录需授权。不同账号请使用独立的浏览器配置。</p>
           <p v-else-if="pending">请管理员在「设备管理」中核对账号和下方指纹，再授权访问主机。</p>
         </div>
         <form v-if="creating || state.phase === 'login'" class="stack" @submit.prevent="submit">
@@ -79,9 +80,14 @@ function submit() {
           </label>
           <VerificationCode v-if="needsCode" v-model="code" :disabled="busy" allow-recovery />
           <button class="btn primary submit" :disabled="busy || !name.trim()" type="submit">
-            <LoaderCircle v-if="busy" class="spin" /> {{ creating ? '创建并进入工作台' : '登录' }} <ArrowRight v-if="!busy" />
+            <LoaderCircle v-if="busy" class="spin" /> {{ creating ? '创建并绑定验证器' : '登录' }} <ArrowRight v-if="!busy" />
           </button>
         </form>
+        <div v-else-if="binding" class="stack">
+          <strong class="account">当前账号 · {{ state.username }}</strong>
+          <button class="btn primary submit" :disabled="busy" @click="showTwoFactor = true"><ShieldCheck />开启双重验证</button>
+          <button class="btn ghost" :disabled="busy" @click="run(logout)">退出登录</button>
+        </div>
         <div v-else-if="pending" class="stack">
           <div class="row fingerprint box"><Fingerprint /><code class="grow">{{ state.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(state.fingerprint)"><Copy /></button></div>
           <div class="note"><ShieldCheck /><span>如需在已绑定的主机上恢复访问，在主机终端执行 <code>vibe-client approve {{ state.id }}</code></span></div>
@@ -99,32 +105,37 @@ function submit() {
 </template>
 
 <style scoped>
-.gate { height: 100%; display: grid; grid-template-columns: minmax(0, 1.02fr) minmax(490px, 1fr); overflow: auto; background: var(--surface); }
-.art { position: relative; display: flex; flex-direction: column; justify-content: space-between; padding: clamp(28px, 4.5vw, 84px); color: #f2f8ff; min-height: 100%; overflow: hidden; }
-.wordmark { position: relative; font-size: 24px; font-weight: 600; letter-spacing: -1px; gap: 11px; }
-.wordmark img { width: 44px; height: 44px; border-radius: 13px; border: 1px solid #93c4ec30; }
-.signature { position: relative; color: #a1bbd5; font-size: 13px; }
-.panel { display: flex; flex-direction: column; min-width: 0; position: relative; padding: 65px 38px 22px; }
-.login { width: min(100%, 365px); margin: auto; gap: 28px; }
-h1 { font-size: 27px; letter-spacing: -.4px; }
-p { font-size: 14px; color: var(--muted); margin-top: 9px; line-height: 1.8; }
-form { gap: 18px; }
-form :deep(.control) { min-height: 44px; border-radius: 9px; padding: 9px 13px; font-size: 14px; }
+.gate {
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, .96fr) minmax(480px, 1.04fr);
+  overflow: auto;
+  background: var(--surface);
+}
+.panel { display: flex; flex-direction: column; min-width: 0; padding: 56px 40px 26px; }
+.login { width: min(100%, 372px); margin: auto; gap: 26px; }
+h1 { font-size: 28px; font-weight: 620; line-height: 1.35; letter-spacing: -.5px; }
+p { font-size: 14px; color: var(--muted); margin-top: 10px; line-height: 1.75; }
+form { gap: 17px; }
+form :deep(.field) { gap: 7px; font-size: 13px; }
+form :deep(.control) { min-height: 45px; border-radius: 10px; padding: 9px 13px; font-size: 14px; }
 .password { position: relative; }
-.password input { padding-right: 46px; }
-.password button { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); }
-.submit { min-height: 45px; border-radius: 9px; font-size: 14px; margin-top: 6px; }
+.password input { padding-right: 48px; }
+.password button { position: absolute; right: 5px; inset-block: 0; margin-block: auto; }
+.submit { min-height: 46px; border-radius: 10px; font-size: 14px; margin-top: 6px; gap: 10px; }
 .fingerprint { padding: 18px 13px; overflow-wrap: anywhere; color: var(--accent); }
-.origin { margin-top: 27px; justify-content: center; color: var(--subtle); font-size: 12px; }
-@media (max-width: 760px) {
+.account { overflow-wrap: anywhere; }
+.origin { margin-top: 28px; justify-content: center; color: var(--subtle); font-size: 12px; }
+.origin span + span { padding-left: 10px; border-left: 1px solid var(--border); flex: none; }
+@media (max-width: 850px) {
   .gate { display: flex; flex-direction: column; }
-  .art { min-height: 116px; height: 22%; flex: none; padding: max(20px, env(safe-area-inset-top)) 26px 20px; justify-content: flex-start; }
-  .wordmark { font-size: 21px; gap: 8px; }
-  .wordmark img { width: 34px; height: 34px; border-radius: 10px; }
-  .signature { display: none; }
-  .panel { padding: 33px 24px max(18px, env(safe-area-inset-bottom)); flex: 1; }
-  .login { margin-top: 0; }
+  .panel { padding: clamp(25px, 5dvh, 46px) 7vw max(18px, env(safe-area-inset-bottom)); flex: 1; }
+  .login { margin-top: 0; gap: 20px; }
   form :deep(.control) { font-size: 16px; }
-  h1 { font-size: 23px; }
+  h1 { font-size: 24px; }
+}
+@media (max-height: 600px) {
+  .panel { padding-block: 20px; }
+  form, .login { gap: 13px; }
 }
 </style>

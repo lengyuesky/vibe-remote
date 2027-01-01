@@ -1,23 +1,19 @@
-// 先构建 debug 版的两端并安装 desktop 依赖。VIBE_DESKTOP_APP 可指定打包后的可执行文件。
-// node desktop/tests/e2e.cjs [--server-only | --tray | --x11-tray] [--workbench] [--sandbox]
-// --workbench 默认使用 Chrome，可通过 VIBE_DESKTOP_CHROMIUM 指定系统 Chromium。
-// 可选 VIBE_DESKTOP_SCREENSHOTS 指定截图父目录，配对命令输入期间不截图。
+// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch] [--sandbox]。
+// --server-only 仅测站点 API。其余默认使用 Chrome，或设置 VIBE_DESKTOP_CHROMIUM / VIBE_DESKTOP_WEBKIT。
 const assert = require('node:assert/strict')
-const { execFileSync, spawn } = require('node:child_process')
-const { generateKeyPairSync, randomBytes, sign } = require('node:crypto')
+const { spawn } = require('node:child_process')
+const { createHash, createHmac, generateKeyPairSync, randomBytes, sign } = require('node:crypto')
 const { once } = require('node:events')
 const { mkdtemp, mkdir, readFile, realpath, rm, rmdir } = require('node:fs/promises')
 const { createServer } = require('node:net')
 const { tmpdir } = require('node:os')
-const { join, resolve, toNamespacedPath } = require('node:path')
+const { join, toNamespacedPath } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 
-const desktop = resolve(__dirname, '..')
-const packaged = process.env.VIBE_DESKTOP_APP
-const binary = name => resolve(desktop, '../target/debug', process.platform === 'win32' ? name + '.exe' : name)
-const x11Tray = process.argv.includes('--x11-tray')
-const testTray = !!packaged || x11Tray || process.argv.includes('--tray')
-const testWorkbench = process.argv.includes('--workbench')
+const { clientBinary, serverBinary, start, onceOnly } = require('./pipe.cjs')
+const touch = process.argv.includes('--touch') && require('./touch.cjs')
+const testWorkbench = touch || process.argv.includes('--workbench')
+const copy = testWorkbench && process.platform !== 'win32' && require('./copy.cjs')
 const chromiumSandbox = process.argv.includes('--sandbox')
 let step = '准备测试目录'
 
@@ -40,44 +36,17 @@ async function loopbackAddress() {
   return '127.0.0.1:' + port
 }
 
-// 仅在专用 X11 会话中启用，按进程和窗口属性定位测试应用的控件。
-function x11(cmd, ...args) {
-  return execFileSync(cmd, args, {
-    encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe']
-  }).trim()
-}
-
-function x11Windows(pid, type) {
-  const windows = x11('xdotool', 'search', '--onlyvisible', '--pid', String(pid)).split('\n')
-  return windows.filter(id => {
-    const property = type === 'icon' ? '_XEMBED_INFO' : '_NET_WM_WINDOW_TYPE'
-    const value = x11('xprop', '-id', id, property)
-    return type === 'icon' ? value.startsWith('_XEMBED_INFO(') : value.endsWith('_NET_WM_WINDOW_TYPE_' + type)
-  })
-}
-
-async function clickTrayIcon(pid, action) {
-  const icons = x11Windows(pid, 'icon')
-  assert.equal(icons.length, 1, '应仅有一个可见的 XEmbed 托盘图标')
-  // GtkStatusIcon 忽略直接发送到窗口的合成事件，需在虚拟屏幕上实际移动指针。
-  const geometry = x11('xdotool', 'getwindowgeometry', '--shell', icons[0])
-  const { WIDTH, HEIGHT } = Object.fromEntries(geometry.split('\n').map(line => line.split('=')))
-  assert(WIDTH > 0 && HEIGHT > 0)
-  x11('xdotool', 'mousemove', '--window', icons[0], String(WIDTH >> 1), String(HEIGHT >> 1), 'click', action ? '3' : '1')
-  if (!action) return
-  await waitFor(() => x11Windows(pid, 'POPUP_MENU').length === 1, 4000)
-  // 从首个可选项「显示主窗口」向下选择「连接主机／断开连接」。
-  const keys = { show: ['Home'], connection: ['Home', 'Down'], quit: ['End'] }
-  x11('xdotool', 'key', ...keys[action], 'Return')
-}
-
-async function cancelX11Dialog(pid) {
-  const id = await waitFor(() => {
-    const [dialog] = x11Windows(pid, 'DIALOG')
-    return dialog && x11('xdotool', 'getactivewindow') === dialog && dialog
-  }, 5000)
-  x11('xdotool', 'key', 'Escape')
-  await waitFor(() => !x11Windows(pid, 'DIALOG').includes(id), 5000)
+// 只用于临时站点的验证器，按默认 TOTP 参数生成 6 位动态码。
+function totp(base32) {
+  assert(/^[A-Z2-7]{32}$/.test(base32))
+  const bits = Array.from(base32, c =>
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('')
+  const key = Buffer.from(bits.match(/.{8}/g).map(byte => parseInt(byte, 2)))
+  const counter = Buffer.alloc(8)
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)))
+  const digest = createHmac('sha1', key).update(counter).digest()
+  const value = digest.readUInt32BE(digest.at(-1) & 15) & 0x7fffffff
+  return String(value % 1000000).padStart(6, '0')
 }
 
 function isolatedEnvironment(dir) {
@@ -98,19 +67,17 @@ function isolatedEnvironment(dir) {
 async function test(dir) {
   const env = isolatedEnvironment(dir)
   const clientDir = join(dir, 'client')
-  const clientEnv = { ...env, VIBE_DATA_DIR: clientDir }
-  const profile = join(dir, 'profile')
-  const appArgs = ['--user-data-dir=' + profile, '--disable-background-networking']
-  if (!packaged) appArgs.unshift(desktop)
   const roots = [join(dir, '项目 A'), join(dir, '项目 B')]
   for (const path of [env.HOME, ...roots]) await mkdir(path)
+  if (copy) copy.install(env)
   const address = await loopbackAddress()
   const origin = 'http://' + address
-  let server, cli, app, page, cookie, screenshots, browser, web
+  const passphrase = randomBytes(32).toString('hex')
+  let server, cli, client, cookie, browser, web, recoveryCode
 
   async function startServer(first) {
     let token, failed = false
-    server = spawn(binary('vibe-server'), ['--listen', address, '--data-dir', join(dir, 'server')], {
+    server = spawn(serverBinary, ['--listen', address, '--data-dir', join(dir, 'server')], {
       cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore']
     })
     server.on('error', () => { failed = true })
@@ -144,24 +111,71 @@ async function test(dir) {
       method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(15000)
     })
     assert(res.ok, action)
-    if (action === 'setup') cookie = res.headers.get('set-cookie').split(';')[0]
+    if (res.headers.has('set-cookie')) cookie = res.headers.get('set-cookie').split(';')[0]
     return res.json()
+  }
+
+  async function bindAuthenticator() {
+    step = '两台设备同时等待首次绑定，均不能进入工作台'
+    const start = web.getByRole('button', { name: '开启双重验证', exact: true })
+    await start.waitFor()
+    const waiting = await browser.newPage({ viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true })
+    waiting.setDefaultTimeout(15000)
+    await waiting.goto(origin)
+    await waiting.getByPlaceholder('例如，个人 Mac').fill('Waiting')
+    const login = waiting.getByPlaceholder('输入登录密码')
+    await login.fill(passphrase)
+    await waiting.getByRole('button', { name: '登录', exact: true }).click()
+    await waiting.getByRole('button', { name: '开启双重验证', exact: true }).waitFor()
+    assert.equal(await waiting.getByRole('navigation').count(), 0)
+
+    step = '管理员首次进入工作台前必须绑定双重验证'
+    await start.click()
+    await web.locator('#two-factor input[type=password]').fill(passphrase)
+    await web.getByRole('button', { name: '下一步' }).click()
+    const binding = await web.locator('#two-factor .secret code').innerText()
+    await web.locator('#verification-code').fill(totp(binding))
+    await web.getByRole('button', { name: '确认开启' }).click()
+    const codes = web.locator('.codes code')
+    recoveryCode = await codes.first().innerText()
+    step = '绑定成功时另一台未验证设备自动退回登录，当前设备仍可保存恢复码'
+    await login.waitFor()
+    await waiting.close()
+    assert.equal(await codes.count(), 8)
+    await web.getByRole('button', { name: '我已保存恢复码' }).click()
+  }
+
+  async function launchBrowser() {
+    if (browser) return
+    const { chromium, webkit } = require('playwright-core')
+    const webkitPath = process.env.VIBE_DESKTOP_WEBKIT
+    const executablePath = process.env.VIBE_DESKTOP_CHROMIUM
+    browser = webkitPath ? await webkit.launch({ executablePath: webkitPath, headless: true }) : await chromium.launch({
+      ...(executablePath ? { executablePath } : { channel: 'chrome' }),
+      headless: true, chromiumSandbox,
+    })
   }
 
   async function pairingCommand(token) {
     if (testWorkbench) {
       // 使用临时浏览器配置和独立的本地服务，不触碰系统剪贴板。
-      const executablePath = process.env.VIBE_DESKTOP_CHROMIUM
-      browser = await require('playwright-core').chromium.launch({
-        ...(executablePath ? { executablePath } : { channel: 'chrome' }),
-        headless: true, chromiumSandbox,
-      })
-      web = await browser.newPage()
+      await launchBrowser()
+      web = await browser.newPage(touch ? { viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true } : {})
       web.setDefaultTimeout(15000)
       await web.goto(origin + '/#setup=' + token)
       await web.getByPlaceholder('例如，个人 Mac').fill('E2E')
-      await web.locator('[autocomplete=new-password]').fill(randomBytes(32).toString('hex'))
-      await web.getByRole('button', { name: '创建并进入工作台' }).click()
+      await web.getByPlaceholder('至少 10 个字符').fill(passphrase)
+      await web.getByRole('button', { name: '创建并绑定验证器' }).click()
+      await bindAuthenticator()
+      step = '首次接入只显示引导，插画不产生额外滚动，快捷键不改变隐藏的侧栏'
+      const welcome = web.locator('.start-view.welcome')
+      await welcome.getByRole('button', { name: '添加主机' }).waitFor()
+      await web.getByRole('dialog').waitFor({ state: 'hidden' })
+      assert.equal(await web.locator('.left:visible, .right:visible, .tabs:visible, .status-line:visible').count(), 0)
+      assert(await welcome.evaluate(el => el.scrollHeight === el.clientHeight && el.scrollWidth === el.clientWidth))
+      await web.keyboard.press('Control+b')
+      await web.keyboard.press('Control+Alt+ArrowRight')
+      step = '从工作台生成临时配对命令'
       await web.locator('.start-view').getByRole('button', { name: '添加主机' }).click()
       const command = await web.locator('.command code').innerText()
       cookie = (await web.context().cookies(origin)).map(c => c.name + '=' + c.value).join('; ')
@@ -175,12 +189,19 @@ async function test(dir) {
     const proof = sign('sha256', Buffer.from(`vibe-login-v1|${nonce}|${key}`), {
       key: privateKey, dsaEncoding: 'ieee-p1363'
     }).toString('base64url')
-    await api('setup', { nonce, token, key, signer, proof, name: 'E2E', password: randomBytes(32).toString('hex') })
+    await api('setup', { nonce, token, key, signer, proof, username: 'e2e-admin', name: 'E2E', password: passphrase })
+    step = '验证自定义管理员账号需完成双重验证'
+    const setup = await api('state')
+    assert(setup.phase === 'twoFactorSetup' && setup.adminAccount && !setup.admin)
+    const binding = await api('2fa-start', { password: passphrase })
+    const { recoveryCodes } = await api('2fa-enable', { code: totp(binding.secret) })
+    assert.equal(recoveryCodes.length, 8)
     const state = await api('state')
-    assert(state.admin && state.hosts.length === 0)
-    const { fingerprint } = state.browsers.find(b => b.id === state.id)
-    const { code } = await api('pair')
-    assert(code && fingerprint)
+    assert(state.phase === 'ready' && state.admin && state.twoFactor && state.hosts.length === 0)
+    const { code, authority } = await api('pair')
+    assert(code && authority)
+    const fingerprint = createHash('sha256').update(authority).digest('hex')
+      .slice(0, 16).toUpperCase().match(/.{4}/g).join('-')
     return `vibe-client connect ${origin} --code ${code} --verify ${fingerprint}`
   }
 
@@ -195,55 +216,69 @@ async function test(dir) {
     })
   }
 
-  async function launch(mode = '1') {
-    const { _electron } = require('playwright-core')
-    app = await _electron.launch({
-      executablePath: packaged || require('electron'), args: [...appArgs], chromiumSandbox,
-      cwd: dir, timeout: 20000, env: {
-        ...clientEnv, ...(!packaged && { VIBE_CLIENT_BIN: binary('vibe-client'), VIBE_DESKTOP_TEST: mode }),
-        ...(mode === 'tray' && !packaged && { VIBE_DATA_DIR: './client' })
-      }
-    })
-    page = await app.firstWindow({ timeout: 15000 })
-    assert.equal(await app.evaluate(({ app }) => app.isPackaged), !!packaged)
-    if (chromiumSandbox) assert(!await app.evaluate(({ app }) => app.commandLine.hasSwitch('no-sandbox')))
-    assert.equal(await realpath(await app.evaluate(({ app }) => app.getPath('userData'))), await realpath(profile))
-    page.setDefaultTimeout(15000)
+  async function testMobileAdmin(host) {
+    step = '同一管理员账号在独立手机浏览器完成双重验证'
+    const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    mobile.setDefaultTimeout(15000)
+    try {
+      await mobile.goto(origin)
+      await mobile.getByPlaceholder('例如，个人 Mac').fill('Mobile')
+      await mobile.getByPlaceholder('输入登录密码').fill(passphrase)
+      const login = mobile.getByRole('button', { name: '登录', exact: true })
+      await login.click()
+      // 刚刚绑定用过的时间步不能重用。用临时站点生成的恢复码，以免等待下一个时间步。
+      await mobile.getByRole('button', { name: '使用恢复码' }).click()
+      await mobile.locator('#verification-code').fill(recoveryCode)
+      await login.click()
+      await mobile.getByRole('navigation').getByRole('button', { name: '设备管理' }).click()
+
+      step = '手机管理员看到撤销入口，能重命名原浏览器'
+      const devices = mobile.locator('.devices')
+      const original = devices.locator('.box').filter({ has: mobile.getByText('E2E', { exact: true }) })
+      await original.getByTitle('撤销浏览器').waitFor()
+      mobile.once('dialog', prompt => prompt.accept('Desktop'))
+      await original.getByTitle('重命名').click()
+      await devices.getByText('Desktop', { exact: true }).waitFor()
+      const state = await api('state')
+      assert(state.admin && state.browsers.some(b => b.id === state.id && b.name === 'Desktop'))
+      const phone = state.browsers.find(b => b.name === 'Mobile')
+      assert(phone?.admin && phone.id !== state.id)
+
+      step = '手机管理员可通过加密通道修改原浏览器配对的主机设置'
+      const machine = devices.getByRole('button', { name: host.name })
+      await machine.click()
+      await devices.getByText(host.fingerprint, { exact: true }).waitFor()
+      const minutes = devices.getByLabel('空闲回收时间（分钟）')
+      await minutes.fill('42')
+      await devices.getByRole('button', { name: '保存设置', exact: true }).click()
+      await mobile.getByText('已保存主机设置', { exact: true }).waitFor()
+      await machine.click()
+      await minutes.waitFor({ state: 'hidden' })
+      await machine.click()
+      assert.equal(await minutes.inputValue(), '42')
+
+      step = '手机管理员可生成新的配对命令'
+      await devices.getByRole('button', { name: '添加主机' }).click()
+      await mobile.locator('.command code').waitFor()
+
+      step = '撤销手机浏览器后该设备返回登录页，电脑仍可管理主机'
+      await api('revoke', { id: phone.id })
+      await mobile.getByPlaceholder('输入登录密码').waitFor()
+      await hostState(true, host)
+    } finally {
+      await mobile.close()
+    }
   }
 
-  const ui = name => page.getByTestId(name)
-  const phase = value => page.locator(`[data-testid="state"][data-phase="${value}"]`).waitFor({ state: 'attached' })
-  const config = async () => JSON.parse(await readFile(join(clientDir, 'client.json'), 'utf8'))
-  async function capture(name) {
-    await page.evaluate(() => document.fonts.ready.then(() => undefined))
-    assert(await page.evaluate(() => {
-      const main = document.querySelector('main')
-      const scroll = document.querySelector('.scroll')
-      return main.clientHeight <= innerHeight && scroll.scrollWidth === scroll.clientWidth &&
-        document.documentElement.scrollWidth === innerWidth && document.querySelector('.brand img').naturalWidth > 0
-    }), '窗口内容或图标异常')
-    if (!screenshots) return
-    await page.screenshot({ path: join(screenshots, name + '.png'), animations: 'disabled', scale: 'css' })
-  }
-  async function addRoot(path) {
-    await app.evaluate(({ dialog }, path) => {
-      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
-    }, path)
-    await ui('add-root').click()
-  }
-  async function checkAccess(expectedRoots, shell) {
-    const saved = await config()
-    assert.deepEqual(saved.roots.map(toNamespacedPath).sort(), expectedRoots.map(toNamespacedPath).sort())
-    assert.equal(saved.shell, shell)
-  }
-  async function closeWindow(quit = false) {
-    const child = app.process()
-    if (quit && x11Tray) await clickTrayIcon(child.pid, 'quit')
-    else if (quit) await app.close()
-    else await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
-    await waitFor(() => child.exitCode !== null || child.signalCode !== null)
-    assert.equal(child.exitCode, 0)
-    app = null
+  async function restartRelay() {
+    await stopProcess(server)
+    await client.next(['retry'])
+    await startServer(false)
+    // 有的系统在服务端完成启动前会再重试一次。
+    for (let i = 0; i < 4; i++) {
+      if ((await client.next(['retry', 'online'])).event === 'online') return
+    }
+    assert.fail('中继重启后未能恢复连接')
   }
 
   async function testActiveTerminal(host) {
@@ -260,13 +295,18 @@ async function test(dir) {
     await web.getByRole('button', { name: '启动终端' }).click()
     const terminal = web.locator('.xterm-helper-textarea')
     await terminal.waitFor({ state: 'attached' })
-    await page.getByText('任务或终端运行中', { exact: false }).waitFor()
+    assert.equal((await client.next(['activity'])).active, true)
+    if (touch) await touch.terminal(web, text => { step = text })
 
     async function writePid(file) {
       const command = process.platform === 'win32'
         ? 'Set-Content -Encoding ASCII ' + file + ' $PID'
         : 'echo $$ > ' + file
-      await terminal.pressSequentially(command)
+      // WebKit 可能在终端内容回放完成前就创建输入控件，此时最初的按键会被忽略。
+      await web.locator('.session-panel [aria-label="重新同步"]:enabled').waitFor()
+      await web.waitForFunction(() => !!document.querySelector('.xterm-rows')?.textContent.trim())
+      await terminal.pressSequentially(command, { delay: 15 })
+      await web.waitForFunction(text => document.querySelector('.xterm-rows')?.textContent.includes(text), command)
       await terminal.press('Enter')
       return waitFor(async () => {
         const text = await readFile(join(roots[0], file), 'utf8').catch(() => '')
@@ -275,285 +315,117 @@ async function test(dir) {
     }
     step = '记录终端进程，验证中继断线时仍保护活动终端'
     const pid = await writePid('before.txt')
-    await stopProcess(server)
-    await phase('retrying')
-    assert(await page.evaluate(async () => (await window.desktop.snapshot()).activeTasks))
-    if (!x11Tray) await app.evaluate(({ dialog }) => {
-      dialog.prompts = []
-      dialog.originalPrompt = dialog.showMessageBoxSync
-      dialog.showMessageBoxSync = (_, options) => {
-        dialog.prompts.push([options.buttons[1], options.defaultId, options.cancelId])
-        return 0
-      }
-    })
-    async function cancelAction(trigger, count) {
-      if (x11Tray) {
-        await Promise.all([trigger(), cancelX11Dialog(app.process().pid)])
-      } else {
-        await trigger()
-        await waitFor(() => app.evaluate(({ dialog }, n) => dialog.prompts.length === n, count))
-      }
-    }
-    await cancelAction(() => ui('stop').click(), 1)
-    await phase('retrying')
+    await restartRelay()
     step = '活动终端重连后在工作台重新取得控制'
-    await startServer(false)
-    await phase('online')
     await web.getByText('端到端加密', { exact: true }).waitFor()
     // 服务端重启后网页获得新的连接身份，原终端仍存活，输入权须显式取回。
     const take = web.getByRole('button', { name: '取得控制', exact: true })
+    if (touch) {
+      await take.waitFor()
+      assert.equal(await web.locator('.terminal-keys').count(), 0)
+    }
     await take.click()
     await take.waitFor({ state: 'hidden' })
     await web.locator('.session-panel [aria-label="重新同步"]:enabled').waitFor()
-    step = '在线时取消断开和退出，原终端仍可写入授权目录'
-    await cancelAction(() => ui('stop').click(), 2)
-    await cancelAction(() => x11Tray ? clickTrayIcon(app.process().pid, 'quit')
-      : page.getByRole('button', { name: '退出接入端' }).click(), 3)
-    if (!x11Tray) assert.deepEqual(await app.evaluate(({ dialog }) => dialog.prompts),
-      [['断开连接', 0, 0], ['断开连接', 0, 0], ['退出应用', 0, 0]])
-    await phase('online')
     await hostState(true, host)
     assert.equal(await writePid('after.txt'), pid)
-    step = '结束终端后恢复空闲，不再弹出退出确认'
+    step = '结束终端后恢复空闲'
     await terminal.pressSequentially('exit')
     await terminal.press('Enter')
-    await waitFor(() => page.evaluate(async () => !(await window.desktop.snapshot()).activeTasks))
-    if (!x11Tray) await app.evaluate(({ dialog }) => {
-      dialog.showMessageBoxSync = dialog.originalPrompt
-    })
+    assert.equal((await client.next(['activity'])).active, false)
   }
 
   try {
     step = '启动本地服务端、初始化并生成配对命令'
     const command = await pairingCommand(await startServer(true))
     if (process.argv.includes('--server-only')) {
-      console.log('已验证临时服务端初始化及配对命令生成')
+      console.log('已验证临时服务端初始化、管理员双重验证及配对命令生成')
       return
     }
-    if (process.env.VIBE_DESKTOP_SCREENSHOTS) {
-      const parent = resolve(process.env.VIBE_DESKTOP_SCREENSHOTS)
-      await mkdir(parent, { recursive: true })
-      screenshots = await mkdtemp(join(parent, 'vibe-'))
-      console.log('本次截图保存至', screenshots)
-    }
-    step = '启动全新桌面端'
-    await launch()
-    await phase('unpaired')
-    await ui('pair-command').waitFor()
-    await page.locator('.host input').fill('开发主机')
-    assert.equal(await page.locator('.host input').inputValue(), '开发主机')
-    await capture('01-unpaired')
-    step = '验证配对命令格式与目录选择限制'
-    await ui('pair-command').fill(command + ' --shell')
-    await page.locator('.preview.invalid').waitFor()
-    assert(await ui('pair-submit').isDisabled())
-    step = '输入配对命令并选择授权目录'
-    await ui('pair-command').fill(command)
-    await page.locator('.preview code').waitFor()
-    assert(await ui('pair-submit').isDisabled())
-    await addRoot(roots[0])
-    step = '无效配对码显示具体原因，保留已选目录并允许重新提交'
-    const invalidCommand = command.replace(/(--code )([0-9a-f])/i, (_, prefix, first) =>
-      prefix + (first === '0' ? '1' : '0'))
-    assert(invalidCommand !== command)
-    await ui('pair-command').fill(invalidCommand)
-    await ui('pair-submit').click()
-    await ui('error').waitFor()
-    await phase('unpaired')
-    assert.match(await ui('error').innerText(), /配对码无效.*已过期.*重新复制/)
-    assert(await ui('error').evaluate(el => el.getBoundingClientRect().top >= 0))
-    assert(!(await ui('error').innerText()).includes(invalidCommand.split('--code ')[1].split(' ')[0]))
-    await ui('pair-command').fill(command)
-    await page.locator('.preview code').waitFor()
-    assert(await ui('pair-submit').isEnabled())
-    await ui('pair-submit').click()
-    step = '核对首次上线与主机指纹'
-    await phase('online')
+
+    step = '检查未绑定状态和无效配对码'
+    const status = () => onceOnly(dir, env, { action: 'status' })
+    assert.equal((await status()).config, null)
+    const [, , url, , code, , verify] = command.split(' ')
+    assert.equal(url, origin)
+    const pair = { action: 'connect', url, code, verify, name: '开发主机', roots: [roots[0]], shell: false }
+    const invalid = { ...pair, code: (code[0] === '0' ? '1' : '0') + code.slice(1) }
+    const error = await onceOnly(dir, env, invalid, 'error')
+    assert.match(error.message, /配对码无效.*已过期.*重新复制/)
+    assert(!JSON.stringify(error).includes(invalid.code))
+
+    step = '通过桌面管道配对、核对首次上线与主机指纹'
+    client = start(dir, env, pair)
+    const first = await client.next(['status'])
+    await client.next(['online'])
     const host = await hostState(true)
-    assert.equal(host.name, '开发主机')
+    assert.equal(host.name, pair.name)
     assert(host.pending)
-    assert.equal((await ui('host-fingerprint').innerText()).trim(), host.fingerprint)
-    const { token, secret } = await config()
-    const visible = await page.locator('body').innerText()
-    for (const value of [token, secret, command.split('--code ')[1].split(' ')[0]]) {
-      assert(value && !visible.includes(value))
-    }
-    await capture('02-online')
-    await page.emulateMedia({ colorScheme: 'dark' })
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(768, 556))
-    await page.waitForFunction(() => innerWidth <= 768)
-    await capture('02-compact')
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(940, 676))
-    await page.emulateMedia({ colorScheme: null })
-    await page.waitForFunction(() => innerWidth > 768)
+    assert.equal(first.config.fingerprint, host.fingerprint)
+    const saved = JSON.parse(await readFile(join(clientDir, 'client.json'), 'utf8'))
+    for (const value of [saved.token, saved.secret, code]) assert(value && !JSON.stringify(first).includes(value))
     if (web) {
       assert.equal(await web.locator('code.fingerprint').innerText(), host.fingerprint)
       await web.getByRole('button', { name: '指纹一致，确认配对' }).click()
       await web.getByRole('dialog', { name: '核对主机指纹' }).waitFor({ state: 'hidden' })
+      step = '首次配对后按可用宽度恢复工作台侧栏'
+      await web.locator('.status-line').waitFor()
+      assert(await web.locator('.left').isVisible())
+      assert.equal(await web.locator('.right').isVisible(), !touch)
     } else await api('confirm', { id: host.id, key: host.key })
     await hostState(true, host)
-    await checkAccess([roots[0]], false)
-
-    step = '连接期间禁止修改权限'
-    await ui('permissions').click()
-    assert(await ui('shell').isDisabled())
-    assert(await ui('save-access').isDisabled())
-    await ui('overview').click()
-    step = '停止连接并核对服务端离线状态'
-    await ui('stop').click()
-    await phase('idle')
+    if (web) await testMobileAdmin(host)
+    await client.stop()
     await hostState(false, host)
-    step = '拒绝未经目录选择器授权的路径'
-    await assert.rejects(page.evaluate(path => window.desktop.configure({ roots: [path], shell: true }), env.HOME),
-      /请重新选择授权目录/)
-    await checkAccess([roots[0]], false)
-    step = '增加目录并开启普通 Shell'
-    await ui('permissions').click()
-    await addRoot(roots[1])
-    await ui('shell').check({ force: true })
-    await capture('03-permissions')
-    step = '模拟保存前目录被删除，核对原配置完整并重试'
-    await rmdir(roots[1])
-    await ui('save-access').click()
-    await ui('error').waitFor()
-    await checkAccess([roots[0]], false)
-    assert(await ui('shell').isChecked())
-    await mkdir(roots[1])
-    await ui('save-access').click()
-    await ui('start').waitFor()
-    await checkAccess(roots, true)
-    await closeWindow(!!packaged)
 
-    step = '命令行运行时，桌面端识别占用且保留原连接'
-    cli = spawn(binary('vibe-client'), ['--data-dir', clientDir, 'run'], {
-      cwd: dir, env: clientEnv, stdio: 'ignore'
-    })
+    step = '保存权限失败时保留旧值，目录恢复后允许重试'
+    const edit = { action: 'configure', roots, shell: true }
+    await rmdir(roots[1])
+    await onceOnly(dir, env, edit, 'error')
+    assert.deepEqual((await status()).config, first.config)
+    await mkdir(roots[1])
+    const configured = await onceOnly(dir, env, edit)
+    assert.deepEqual(configured.config.roots.map(toNamespacedPath), roots.map(toNamespacedPath))
+    assert.equal(configured.config.shell, true)
+
+    step = '桌面端识别 CLI 占用，保留原连接及权限'
+    cli = spawn(clientBinary, ['--data-dir', clientDir, 'run'], { cwd: dir, env, stdio: 'ignore' })
     await once(cli, 'spawn')
     await hostState(true, host)
-    await launch(testTray ? 'tray' : '1')
-    await phase('busy')
-    await ui('refresh').waitFor()
-    await capture('04-busy')
-    assert.equal(cli.exitCode, null)
-    assert.equal(cli.signalCode, null)
+    assert((await status()).busy)
+    assert((await onceOnly(dir, env, edit, 'error')).busy)
     await hostState(true, host)
-    await checkAccess(roots, true)
-    step = '命令行退出后刷新，核对原绑定与权限'
     await stopProcess(cli)
     await hostState(false, host)
-    await ui('refresh').click()
-    await phase('idle')
-    await ui('host-fingerprint').waitFor()
-    assert.equal((await ui('host-fingerprint').innerText()).trim(), host.fingerprint)
-    await ui('permissions').click()
-    assert(await ui('shell').isChecked())
-    await checkAccess(roots, true)
-    if (testTray) {
-      step = '取消重新配对后保留原主机身份与授权目录'
-      await page.getByRole('button', { name: '重新配对' }).click()
-      await ui('pair-command').fill(command)
-      await page.locator('.preview code').waitFor()
-      assert(await ui('pair-submit').isDisabled())
-      await addRoot(roots[1])
-      if (!x11Tray) await app.evaluate(({ dialog }) => {
-        dialog.showMessageBox = async (_, options) => {
-          dialog.replacePrompt = [options.buttons[1], options.defaultId, options.cancelId]
-          return { response: 0 }
-        }
-      })
-      if (x11Tray) {
-        await Promise.all([ui('pair-submit').click(), cancelX11Dialog(app.process().pid)])
-      } else {
-        await ui('pair-submit').click()
-        await waitFor(() => app.evaluate(({ dialog }) => dialog.replacePrompt))
-        assert.deepEqual(await app.evaluate(({ dialog }) => dialog.replacePrompt), ['重新配对', 0, 0])
-      }
-      await waitFor(() => ui('pair-submit').isEnabled())
-      await phase('idle')
-      await checkAccess(roots, true)
-      await hostState(false, host)
-      step = '在重新配对页启动原绑定，恢复概览'
-      if (x11Tray) await clickTrayIcon(app.process().pid, 'connection')
-      else assert(await page.evaluate(() => window.desktop.start()))
-    } else {
-      step = '从概览再次连接原主机'
-      await ui('overview').click()
-      await ui('start').click()
-    }
-    await phase('online')
-    await ui('stop').waitFor()
-    assert.equal(await ui('pair-command').count(), 0)
-    await hostState(true, host)
+    assert.deepEqual(await status(), configured)
 
-    step = '临时服务端中断后自动重连'
-    await stopProcess(server)
-    await phase('retrying')
-    await capture('05-retrying')
-    await startServer(false)
-    await phase('online')
+    step = '连接原主机，断线后自动重连'
+    client = start(dir, env, { action: 'run' })
+    assert.deepEqual(await client.next(['status']), configured)
+    await client.next(['online'])
     await hostState(true, host)
-    if (testTray) {
-      step = '关闭到托盘后保持在线，再次打开原窗口'
-      const isVisible = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())
-      async function hideWindow() {
-        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
-        await waitFor(async () => !(await isVisible()))
-        await hostState(true, host)
-      }
-      assert(await page.evaluate(async () => (await window.desktop.snapshot()).tray))
-      if (x11Tray) {
-        step = '点击 X11 托盘图标恢复原窗口'
-        await hideWindow()
-        await clickTrayIcon(app.process().pid)
-        await waitFor(isVisible)
-        step = '从托盘右键菜单显示已隐藏的主窗口'
-        await hideWindow()
-        await clickTrayIcon(app.process().pid, 'show')
-        await waitFor(isVisible)
-        await phase('online')
-      }
-      step = '窗口隐藏后再次启动，恢复原窗口'
-      await hideWindow()
-      if (x11Tray && chromiumSandbox) {
-        // 第二进程必须复用隔离的 Electron 用户目录，通知原实例后正常退出。
-        execFileSync(packaged || require('electron'), appArgs, {
-          cwd: dir, env: clientEnv, timeout: 10000, killSignal: 'SIGKILL', stdio: 'ignore'
-        })
-      } else {
-        await app.evaluate(({ app }) => app.emit('second-instance', {}, [], process.cwd()))
-      }
-      await waitFor(isVisible)
-      await phase('online')
-      await hostState(true, host)
-    }
     if (web) await testActiveTerminal(host)
-    step = '撤销第二个目录与普通 Shell 权限后重新上线'
-    if (x11Tray) await clickTrayIcon(app.process().pid, 'connection')
-    else await ui('stop').click()
-    await phase('idle')
-    await hostState(false, host)
-    await ui('permissions').click()
-    await page.locator('.entry').filter({ hasText: '项目 B' }).getByRole('button').click()
-    await ui('shell').uncheck({ force: true })
-    await ui('save-access').click()
-    await ui('start').click()
-    await phase('online')
+    else await restartRelay()
+    if (copy) await copy.test(web, env, text => { step = text })
+    if (touch && copy) await touch.workbench(web, text => { step = text })
     await hostState(true, host)
-    await checkAccess([roots[0]], false)
-    step = '在线时退出并核对主机离线'
-    await closeWindow(testTray)
+    await client.stop()
     await hostState(false, host)
-    console.log('通过桌面端配对、指纹确认、断开、授权限制、权限保存失败恢复与撤销、CLI 互斥、自动重连' +
-      (testTray ? '、取消换绑、关闭到托盘与二次唤起' : '') + (x11Tray ? '、X11 托盘图标及右键菜单、原生确认框' : '') +
-      (web ? '、工作台终端跨重连保持同一进程、取消断开与退出' : '') + '、退出后离线检查')
+
+    step = '撤销第二个目录与普通 Shell 权限'
+    const restored = await onceOnly(dir, env, { action: 'configure', roots: [roots[0]], shell: false })
+    assert.deepEqual(restored, first)
+
+    step = '桌面界面与 WebView 消息协议'
+    await launchBrowser()
+    await require('./ui.cjs')(browser, first, text => { step = text })
+    console.log('通过桌面接入管道配对、指纹核对、权限保存与撤销、CLI 互斥、自动重连、退出后离线' +
+      (web ? '、管理员双重验证与手机跨设备管理、工作台终端跨重连保持同一进程' : '') +
+      (copy ? '、工作台复制会话与独立续聊（临时 Codex 夹具）' : '') +
+      (touch ? '、宽屏触控与可视视口适配' : '') +
+      '、桌面界面配对与软件更新交互（模拟 WebView 消息）')
   } finally {
-    if (app && x11Tray) {
-      // 失败时主进程可能仍阻塞在原生对话框内，不再通过它执行清理脚本。
-      await stopProcess(app.process())
-    } else if (app) {
-      await app.evaluate(({ dialog }) => { dialog.showMessageBoxSync = () => 1 }).catch(() => {})
-      await app.close().catch(() => app.process().kill())
-    }
+    await client?.stop().catch(() => {})
     await browser?.close()
     await stopProcess(cli)
     await stopProcess(server)
@@ -571,7 +443,7 @@ async function main() {
 
 main().catch(error => {
   // Playwright 的错误上下文可能带有填入的配对码。仅输出阶段、错误类型和测试行号。
-  const line = error.stack?.match(/e2e\.cjs:\d+:\d+/)?.[0] || ''
+  const line = error.stack?.match(/(?:e2e|ui|pipe|copy|touch)\.cjs:\d+:\d+/)?.[0] || ''
   console.error('桌面端回归失败：%s (%s %s)', step, error.name, line)
   process.exitCode = 1
 })

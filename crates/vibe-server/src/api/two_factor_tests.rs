@@ -85,7 +85,20 @@ async fn custom_administrator_keeps_site_initialized_after_restart() -> Result<(
     let login = sign_in_as(&app, username, &device, &passphrase, setup.as_deref(), "").await?;
     let before = dispatch(&app, "state", &login, json!({})).await?.0;
     assert_eq!(before["username"], username);
-    assert_eq!(before["admin"], true);
+    assert_eq!(before["adminAccount"], true);
+    assert_eq!(before["phase"], "twoFactorSetup");
+    assert_eq!(before["admin"], false);
+    let restricted = app.lock().user(&session(&login))?;
+    assert!(!restricted.trusted && !restricted.admin && restricted.admin_account);
+    for action in ["pair", "push-key"] {
+        assert!(dispatch(&app, action, &login, json!({})).await.is_err());
+    }
+    assert!(create_member(&app, &login, &token()).await.is_err());
+    let totp = start_binding(&app, &login, &passphrase).await?;
+    let codes = enable_binding(&app, &login, &totp).await?;
+    let ready = dispatch(&app, "state", &login, json!({})).await?.0;
+    assert_eq!(ready["admin"], true);
+    assert_eq!(ready["phase"], "ready");
     drop(app);
 
     // The site has a user, but neither an account named "admin" nor legacy settings.
@@ -93,12 +106,32 @@ async fn custom_administrator_keeps_site_initialized_after_restart() -> Result<(
     assert!(setup.is_none());
     let public = dispatch(&app, "state", &anonymous, json!({})).await?.0;
     assert_eq!(public["phase"], "login");
-    let login = sign_in_as(&app, username, &device, &passphrase, None, "").await?;
+    assert!(
+        sign_in_as(&app, username, &device, &passphrase, None, "")
+            .await
+            .is_err()
+    );
+    let login = sign_in_as(&app, username, &device, &passphrase, None, &codes[0]).await?;
     let after = dispatch(&app, "state", &login, json!({})).await?.0;
-    assert_eq!(after["id"], before["id"]);
+    assert_eq!(after["id"], ready["id"]);
     assert_eq!(after["phase"], "ready");
     assert_eq!(after["admin"], true);
-    assert_eq!(after["twoFactor"], false);
+    assert_eq!(after["twoFactor"], true);
+    // A later ordinary account named "admin" must not inherit the site role.
+    let ordinary_passphrase = token();
+    dispatch(
+        &app,
+        "create-user",
+        &login,
+        json!({"username":"admin", "password": ordinary_passphrase}),
+    )
+    .await?;
+    let other = SigningKey::random(&mut OsRng);
+    let ordinary = sign_in(&app, &other, &ordinary_passphrase, None, "").await?;
+    let state = dispatch(&app, "state", &ordinary, json!({})).await?.0;
+    assert_eq!(state["adminAccount"], false);
+    assert_eq!(state["phase"], "pending");
+    assert!(dispatch(&app, "pair", &ordinary, json!({})).await.is_err());
     Ok(())
 }
 
@@ -118,6 +151,9 @@ async fn accounts_do_not_share_browser_identity_or_device_privileges() -> Result
     let other_key = SigningKey::random(&mut OsRng);
     let other = sign_in(&app, &other_key, &admin_password, None, "").await?;
     assert!(create_member(&app, &other, &password).await.is_err());
+    let totp = start_binding(&app, &admin, &admin_password).await?;
+    let codes = enable_binding(&app, &admin, &totp).await?;
+    assert!(app.lock().user(&session(&other)).is_err());
     create_member(&app, &admin, &password).await?;
     assert!(create_member(&app, &admin, &token()).await.is_err());
 
@@ -134,7 +170,7 @@ async fn accounts_do_not_share_browser_identity_or_device_privileges() -> Result
     );
     let member = sign_in_as(&app, "member", &member_key, &password, None, "").await?;
     assert!(
-        sign_in(&app, &member_key, &admin_password, None, "")
+        sign_in(&app, &member_key, &admin_password, None, &codes[0])
             .await
             .is_err()
     );
@@ -142,10 +178,24 @@ async fn accounts_do_not_share_browser_identity_or_device_privileges() -> Result
     assert_eq!(state["username"], "member");
     assert_eq!(state["phase"], "pending");
     assert_eq!(state["admin"], false);
+    assert_eq!(state["adminAccount"], false);
     let browsers = state["browsers"].as_array().context("browsers")?;
     assert_eq!(browsers.len(), 1);
     assert!(browsers[0]["id"] == state["id"]);
     assert!(dispatch(&app, "pair", &member, json!({})).await.is_err());
+    // The rejected identity must not consume the code. A fresh administrator
+    // browser needs only password and 2FA, never an approval from the first one.
+    let new_key = SigningKey::random(&mut OsRng);
+    assert!(
+        sign_in(&app, &new_key, &admin_password, None, "")
+            .await
+            .is_err()
+    );
+    let second = sign_in(&app, &new_key, &admin_password, None, &codes[0]).await?;
+    let mobile = dispatch(&app, "state", &second, json!({})).await?.0;
+    assert_eq!(mobile["admin"], true);
+    assert_eq!(mobile["phase"], "ready");
+    dispatch(&app, "pair", &second, json!({})).await?;
     let owner = dispatch(&app, "state", &admin, json!({})).await?.0;
     assert_eq!(owner["admin"], true);
     assert_eq!(owner["username"], "admin");
@@ -156,6 +206,10 @@ async fn accounts_do_not_share_browser_identity_or_device_privileges() -> Result
             .iter()
             .any(|b| b["id"] == state["id"] && b["username"] == "member")
     );
+    assert_ne!(mobile["id"], owner["id"]);
+    dispatch(&app, "revoke", &second, json!({"id":owner["id"]})).await?;
+    assert!(app.lock().user(&session(&admin)).is_err());
+    assert!(app.lock().user(&session(&second))?.admin);
     Ok(())
 }
 
@@ -175,7 +229,54 @@ async fn enable_binding(app: &App, login: &HeaderMap, totp: &Totp) -> Result<Vec
 }
 
 #[tokio::test]
-async fn concurrent_bindings_recovery_and_session_revocation_are_account_scoped() -> Result<()> {
+async fn pairing_and_host_access_follow_verified_logins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, setup) = open(dir.path())?;
+    let passphrase = token();
+    let desktop = SigningKey::random(&mut OsRng);
+    let phone = SigningKey::random(&mut OsRng);
+    let first = sign_in(&app, &desktop, &passphrase, setup.as_deref(), "").await?;
+    let totp = start_binding(&app, &first, &passphrase).await?;
+    let codes = enable_binding(&app, &first, &totp).await?;
+    let second = sign_in(&app, &phone, &passphrase, None, &codes[0]).await?;
+    let desktop_id = app.lock().user(&session(&first))?.id;
+    let phone_id = app.lock().user(&session(&second))?.id;
+    let pair = dispatch(&app, "pair", &second, json!({})).await?.0;
+    let public = HeaderMap::new();
+    let key = digest(token());
+    let mut request = json!({
+        "name":"host", "key":key, "code":pair["code"], "version":VERSION,
+        "protocol":vibe_protocol::PROTOCOL
+    });
+    let enrolled = dispatch(&app, "enroll", &public, request.clone()).await?.0;
+    assert!(enrolled["authority"] == pair["authority"]);
+    let host = field(&enrolled, "id")?;
+    assert!(app.lock().grants(host)?.is_empty());
+    // One administrator can confirm the fingerprint after pairing on another device.
+    dispatch(&app, "confirm", &first, json!({"id":host,"key":key})).await?;
+    assert!(app.lock().authorized(host, &desktop_id));
+    assert!(app.lock().authorized(host, &phone_id));
+
+    let unused = dispatch(&app, "pair", &second, json!({})).await?.0;
+    request["code"] = unused["code"].clone();
+    request["key"] = json!(digest(token()));
+    dispatch(&app, "logout", &second, json!({})).await?;
+    assert!(!app.lock().authorized(host, &phone_id));
+    assert!(app.lock().authorized(host, &desktop_id));
+    assert!(dispatch(&app, "enroll", &public, request).await.is_err());
+
+    let again = sign_in(&app, &phone, &passphrase, None, &codes[1]).await?;
+    assert!(app.lock().user(&session(&again))?.id == phone_id);
+    assert!(app.lock().authorized(host, &phone_id));
+    dispatch(&app, "revoke", &again, json!({"id":desktop_id})).await?;
+    let grants = app.lock().grants(host)?;
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].admin && grants[0].grant.browser == phone_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bindings_recovery_and_session_revocation_are_account_scoped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (app, setup) = open(dir.path())?;
     let admin_key = SigningKey::random(&mut OsRng);
@@ -183,13 +284,13 @@ async fn concurrent_bindings_recovery_and_session_revocation_are_account_scoped(
     let admin_password = token();
     let password = token();
     let admin = sign_in(&app, &admin_key, &admin_password, setup.as_deref(), "").await?;
+    let first = start_binding(&app, &admin, &admin_password).await?;
+    let admin_codes = enable_binding(&app, &admin, &first).await?;
     create_member(&app, &admin, &password).await?;
     let member = sign_in_as(&app, "member", &member_key, &password, None, "").await?;
     assert!(start_binding(&app, &member, &admin_password).await.is_err());
-    let first = start_binding(&app, &admin, &admin_password).await?;
     let second = start_binding(&app, &member, &password).await?;
     assert_eq!(second.account_name(), "member@test.invalid");
-    let admin_codes = enable_binding(&app, &admin, &first).await?;
     let state = dispatch(&app, "state", &member, json!({})).await?.0;
     assert_eq!(state["twoFactor"], false);
     let other = sign_in_as(&app, "member", &member_key, &password, None, "").await?;
@@ -247,7 +348,7 @@ async fn concurrent_bindings_recovery_and_session_revocation_are_account_scoped(
 }
 
 #[tokio::test]
-async fn optional_two_factor_login_and_recovery() -> Result<()> {
+async fn mandatory_admin_factor_survives_key_loss_and_can_be_replaced() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (app, setup) = open(dir.path())?;
     let device = SigningKey::random(&mut OsRng);
@@ -345,7 +446,7 @@ async fn optional_two_factor_login_and_recovery() -> Result<()> {
     assert!(
         dispatch(
             &app,
-            "2fa-disable",
+            "2fa-replace-start",
             &recovered,
             json!({"password":token(),"code":codes[1]})
         )
@@ -355,21 +456,106 @@ async fn optional_two_factor_login_and_recovery() -> Result<()> {
     assert!(
         dispatch(
             &app,
-            "2fa-disable",
+            "2fa-replace-start",
             &recovered,
             json!({"password":password})
         )
         .await
         .is_err()
     );
-    dispatch(&app, "2fa-disable", &recovered, disable).await?;
+    assert!(
+        dispatch(&app, "2fa-disable", &recovered, disable.clone())
+            .await
+            .is_err()
+    );
+    let replacement = dispatch(&app, "2fa-replace-start", &recovered, disable)
+        .await?
+        .0;
+    let next = Totp::from_url(field(&replacement, "uri")?)?;
+    assert!(app.lock().user(&session(&current))?.admin);
+    let updated_codes = enable_binding(&app, &recovered, &next).await?;
+    assert!(dir.path().join("two-factor.key").is_file());
     assert!(app.lock().user(&session(&current)).is_err());
-    assert!(app.lock().user(&session(&recovered)).is_ok());
+    assert!(app.lock().user(&session(&recovered))?.admin);
     assert_eq!(
         dispatch(&app, "state", &recovered, json!({})).await?.0["twoFactor"],
-        false
+        true
     );
-    sign_in(&app, &device, &password, None, "").await?;
+    assert!(sign_in(&app, &device, &password, None, "").await.is_err());
+    assert!(
+        sign_in(
+            &app,
+            &device,
+            &password,
+            None,
+            codes[2].as_str().context("code")?
+        )
+        .await
+        .is_err()
+    );
+    sign_in(&app, &device, &password, None, &updated_codes[0]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_is_login_scoped_and_preserves_other_accounts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, setup) = open(dir.path())?;
+    let device = SigningKey::random(&mut OsRng);
+    let passphrase = token();
+    let admin = sign_in(&app, &device, &passphrase, setup.as_deref(), "").await?;
+    let initial = start_binding(&app, &admin, &passphrase).await?;
+    let codes = enable_binding(&app, &admin, &initial).await?;
+
+    let ordinary = SigningKey::random(&mut OsRng);
+    let member_passphrase = token();
+    create_member(&app, &admin, &member_passphrase).await?;
+    let member = sign_in_as(&app, "member", &ordinary, &member_passphrase, None, "").await?;
+    let member_totp = start_binding(&app, &member, &member_passphrase).await?;
+    let member_codes = enable_binding(&app, &member, &member_totp).await?;
+    let member_request = json!({"password": member_passphrase, "code": member_codes[0]});
+    assert!(
+        dispatch(&app, "2fa-replace-start", &member, member_request)
+            .await
+            .is_err()
+    );
+
+    let next_step = now() as u64 / 1000 + initial.step();
+    let otp = initial.generate(next_step).to_string();
+    let input = json!({"password": passphrase, "code":otp});
+    let response = dispatch(&app, "2fa-replace-start", &admin, input).await?.0;
+    let replacement = Totp::from_url(field(&response, "uri")?)?;
+    assert!(
+        sign_in(&app, &device, &passphrase, None, &otp)
+            .await
+            .is_err()
+    );
+    // While the replacement is pending, the original recovery codes still work.
+    let other = sign_in(&app, &device, &passphrase, None, &codes[0]).await?;
+    assert!(enable_binding(&app, &other, &replacement).await.is_err());
+    assert!(start_binding(&app, &admin, &passphrase).await.is_err());
+
+    // Never regenerate a missing key while a different account relies on it.
+    let key = dir.path().join("two-factor.key");
+    let backup = dir.path().join("backup.key");
+    std::fs::rename(&key, &backup)?;
+    assert!(enable_binding(&app, &admin, &replacement).await.is_err());
+    assert!(!key.exists());
+    assert!(app.lock().user(&session(&other))?.admin);
+    std::fs::rename(&backup, &key)?;
+    enable_binding(&app, &admin, &replacement).await?;
+    assert!(app.lock().user(&session(&other)).is_err());
+    assert!(app.lock().user(&session(&admin))?.admin);
+    assert!(!app.lock().user(&session(&member))?.admin);
+    sign_in_as(
+        &app,
+        "member",
+        &ordinary,
+        &member_passphrase,
+        None,
+        &member_codes[0],
+    )
+    .await?;
     Ok(())
 }
 

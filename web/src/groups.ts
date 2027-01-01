@@ -21,6 +21,8 @@ export interface Session {
   agent: string
   mode: 'chat' | 'terminal'
   nativeId: string | null
+  forkPending?: boolean
+  claudeFork?: [string, string]
   updatedAt: number
   archived: boolean
   pinned: boolean

@@ -1,5 +1,10 @@
 use anyhow::{Context, Result};
+use base64::Engine;
 use futures_util::SinkExt;
+use p256::{
+    ecdsa::{Signature, SigningKey, signature::Signer},
+    elliptic_curve::rand_core::OsRng,
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -8,8 +13,11 @@ use tokio::{
     process::{Child, Command},
     time::timeout,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
-use vibe_protocol::{PROTOCOL, VERSION, fingerprint, lock_dir};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{Message, handshake::server::Request},
+};
+use vibe_protocol::{B64, PROTOCOL, VERSION, access_payload, fingerprint, lock_dir};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -102,7 +110,7 @@ async fn status_is_redacted_and_configuration_preserves_other_fields() -> Result
 }
 
 #[tokio::test]
-async fn pairing_requires_browser_verification_and_hides_bad_inputs() -> Result<()> {
+async fn pairing_requires_site_verification_and_hides_bad_inputs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut connect = json!({
         "action":"connect", "code":"ABC12-DEF34","url":"https://internal-name@example.com",
@@ -160,7 +168,12 @@ async fn pairing_errors_are_actionable_and_preserve_the_existing_binding() -> Re
                 .lines()
                 .find_map(|s| s.strip_prefix("content-length: ")?.parse::<usize>().ok())
                 .unwrap();
-            reader.read_exact(&mut vec![0; length]).await?;
+            let mut body_bytes = vec![0; length];
+            reader.read_exact(&mut body_bytes).await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body_bytes)?["protocol"],
+                PROTOCOL
+            );
             reader.get_mut().write_all(format!(
                 "HTTP/1.1 {status} Test\r\nLocation: /other\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -187,7 +200,7 @@ async fn pairing_errors_are_actionable_and_preserve_the_existing_binding() -> Re
 }
 
 #[tokio::test]
-async fn online_follows_welcome_and_stop_or_eof_releases_lock() -> Result<()> {
+async fn signed_sync_upgrades_binding_and_stop_or_eof_releases_lock() -> Result<()> {
     let data = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
     let dir = data.path();
@@ -197,6 +210,13 @@ async fn online_follows_welcome_and_stop_or_eof_releases_lock() -> Result<()> {
         &format!("http://{}", server.local_addr()?),
         root.path(),
     )?;
+    let key = SigningKey::random(&mut OsRng);
+    let authority = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+    let cfg =
+        || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(dir.join("client.json"))?)?) };
+    let mut expected = cfg()?;
+    expected.as_object_mut().unwrap().remove("owner");
+    expected["authority"] = json!(authority);
     for explicit in [true, false] {
         timeout(LIMIT, async {
             let mut child = spawn(dir, json!({"action":"run"})).await?;
@@ -209,12 +229,25 @@ async fn online_follows_welcome_and_stop_or_eof_releases_lock() -> Result<()> {
             };
             assert_eq!(next().await?["event"], "status");
             assert!(lock_dir(dir).is_err());
-            let mut socket = accept_async(server.accept().await?.0).await?;
+            let mut nonce = String::new();
+            #[allow(clippy::result_large_err)]
+            let capture = |req: &Request, response| {
+                nonce = req.headers()["x-vibe-challenge"].to_str().unwrap().to_owned();
+                Ok(response)
+            };
+            let mut socket = accept_hdr_async(server.accept().await?.0, capture).await?;
+            assert_eq!(nonce.len(), 32);
+            assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
             let welcome = json!({"type":"welcome","peer":"test","protocol":PROTOCOL});
             socket
                 .send(Message::Text(welcome.to_string().into()))
                 .await?;
+            let payload = access_payload("internal-id", "internal-pub", &format!("{nonce}:1"), &[])?;
+            let signature: Signature = key.sign(&payload);
+            let sync = json!({"type":"sync","grants":[],"authority":authority,"signature":B64.encode(signature.to_bytes())});
+            socket.send(Message::Text(sync.to_string().into())).await?;
             assert_eq!(next().await?["event"], "online");
+            assert!(cfg()? == expected);
             if explicit {
                 socket.close(None).await?;
                 let retry = next().await?;

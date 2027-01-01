@@ -279,6 +279,8 @@ pub struct History {
 
 #[derive(Debug)]
 pub enum Event {
+    /// 首条输入可发送，但 CLI 尚未确认新会话的编号。
+    InputReady,
     Ready(String),
     Features(&'static str, Vec<String>),
     Message(Message),

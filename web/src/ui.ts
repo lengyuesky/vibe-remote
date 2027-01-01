@@ -65,6 +65,52 @@ export function media(query: string) {
 }
 export const mobile = media('(max-width: 760px)')
 export const narrow = media('(max-width: 1050px)')
+// 请求桌面网站、连接触控板都不应取消触控入口。
+const coarse = media('(any-pointer: coarse)')
+export const touch = computed(() => coarse.value || navigator.maxTouchPoints > 0)
+export const keyboardOpen = ref(false)
+
+// Safari 弹出键盘时可能只移动、缩小可视视口，布局视口仍是整屏。
+// 保留用户的双指缩放，也兼容初始缩放小于 1 的桌面网站。
+watch(touch, (enabled, _, cleanup) => {
+  const root = document.documentElement
+  root.toggleAttribute('data-touch', enabled)
+  if (!enabled) return
+  const viewport = window.visualViewport
+  let frame = 0
+  let width = window.innerWidth
+  let fullHeight = window.innerHeight
+  function sync() {
+    frame = 0
+    if (viewport && (viewport.height <= 0 || viewport.width < root.clientWidth - 2)) return
+    const height = Math.round(viewport?.height ?? window.innerHeight)
+    const editing = document.activeElement?.matches('input, textarea, [contenteditable="true"]')
+    if (!editing || width !== window.innerWidth) fullHeight = window.innerHeight
+    width = window.innerWidth
+    keyboardOpen.value = !!editing && Math.max(fullHeight, window.innerHeight) - height > 90
+    root.toggleAttribute('data-keyboard', keyboardOpen.value)
+    root.toggleAttribute('data-compact', height < 480)
+    root.style.setProperty('--app-height', height + 'px')
+    root.style.setProperty('--app-top', Math.max(0, viewport?.offsetTop ?? 0) + 'px')
+  }
+  function schedule() { if (!frame) frame = requestAnimationFrame(sync) }
+  sync()
+  const events = ['resize', 'pageshow', 'focusin', 'focusout']
+  for (const event of events) window.addEventListener(event, schedule)
+  viewport?.addEventListener('resize', schedule)
+  viewport?.addEventListener('scroll', schedule)
+  cleanup(() => {
+    cancelAnimationFrame(frame)
+    for (const event of events) window.removeEventListener(event, schedule)
+    viewport?.removeEventListener('resize', schedule)
+    viewport?.removeEventListener('scroll', schedule)
+    keyboardOpen.value = false
+    root.removeAttribute('data-keyboard')
+    root.removeAttribute('data-compact')
+    root.style.removeProperty('--app-height')
+    root.style.removeProperty('--app-top')
+  })
+}, { immediate: true })
 const prefersDark = media('(prefers-color-scheme: dark)')
 const defaults = {
   theme: 'system', text: 14, terminal: 14, zoom: 100,
@@ -83,6 +129,6 @@ watch([prefs, theme, mobile], () => {
   root.style.setProperty('--zoom', String(mobile.value ? 1 : prefs.zoom / 100))
   root.style.setProperty('--reading', prefs.text + 'px')
   root.style.setProperty('--font', prefs.family === 'mono' ? 'var(--mono)' : 'var(--sans)')
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme.value === 'dark' ? '#15181d' : '#f6f7f9')
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme.value === 'dark' ? '#161e2b' : '#ffffff')
   try { localStorage.setItem('appearance', JSON.stringify(prefs)) } catch { /* 临时浏览 */ }
 }, { immediate: true, deep: true })

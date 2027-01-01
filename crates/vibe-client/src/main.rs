@@ -1,8 +1,13 @@
+#![cfg_attr(all(feature = "gui", windows), windows_subsystem = "windows")]
+
 mod desktop;
+#[cfg(feature = "gui")]
+mod gui;
 mod link;
 mod runtime;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +21,8 @@ use std::{
 use tokio_tungstenite::tungstenite::http::Uri;
 use url::Url;
 use vibe_protocol::{
-    Enrollment, Grant, VERSION, check_url, fingerprint, lock_dir, private_dir, save_private,
+    B64, Enrollment, Grant, PROTOCOL, VERSION, check_url, fingerprint, lock_dir, private_dir,
+    save_private,
     update::{UpdateOptions, Updater},
 };
 
@@ -37,7 +43,7 @@ enum Action {
         url: Url,
         #[arg(long)]
         code: String,
-        /// 可信浏览器指纹
+        /// 工作台站点指纹
         #[arg(long)]
         verify: Option<String>,
         #[arg(long)]
@@ -93,11 +99,31 @@ struct Config {
     name: String,
     secret: String,
     key: String,
-    owner: Grant,
+    #[serde(flatten)]
+    site: Site,
     roots: Vec<PathBuf>,
     shell: bool,
     programs: BTreeMap<String, String>,
 }
+
+#[derive(Serialize, Deserialize)]
+enum Site {
+    #[serde(rename = "authority")]
+    Authority(String),
+    // Only v0.1.5 and earlier have this field. It never grants privileges.
+    #[serde(rename = "owner")]
+    Legacy(Grant),
+}
+
+fn validate_authority(authority: &str) -> Result<()> {
+    let raw = B64.decode(authority).context("站点公钥格式错误")?;
+    ensure!(
+        raw.len() == 65 && p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).is_ok(),
+        "站点公钥格式错误"
+    );
+    Ok(())
+}
+
 impl Access {
     fn resolve(self) -> Result<(Vec<PathBuf>, bool, BTreeMap<String, String>)> {
         let mut roots = self.roots;
@@ -143,15 +169,15 @@ impl Access {
         Ok((roots, self.shell, programs))
     }
 }
-fn confirm(expected: &str) -> Result<()> {
+fn confirm(kind: &str, expected: &str) -> Result<()> {
     use std::io::{self, Write};
-    print!("请核对网页，在本机输入浏览器指纹 {expected} 确认授权 > ");
+    print!("请核对网页，在本机输入{kind}指纹 {expected} 确认授权 > ");
     io::stdout().flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     ensure!(
         input.trim().eq_ignore_ascii_case(expected),
-        "浏览器指纹未确认"
+        "{kind}指纹未确认"
     );
     Ok(())
 }
@@ -204,7 +230,10 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
         )
         .await?,
     )?;
-    confirm(&fingerprint(&format!("{}.{}", grant.key, grant.signer)))?;
+    confirm(
+        "浏览器",
+        &fingerprint(&format!("{}.{}", grant.key, grant.signer)),
+    )?;
     let local = dir.join(format!("trust-{}.json", vibe_protocol::digest(&browser)));
     save_private(&local, &serde_json::to_vec(&grant)?)?;
     post(
@@ -220,6 +249,19 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
 }
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
+    #[cfg(feature = "gui")]
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--version" | "-V") => {
+            println!("vibe-desktop {VERSION}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        None | Some("--gui") => return gui::start(),
+        _ => {}
+    }
     let options = Options::parse();
     if matches!(options.command, Some(Action::Desktop)) {
         return Ok(desktop::start(options.data_dir).await);
@@ -276,18 +318,18 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>)
                 &url,
                 "enroll",
                 None,
-                json!({"name":name,"version":VERSION,"key":key,"code":code}),
+                json!({"name":name,"version":VERSION,"protocol":PROTOCOL,"key":key,"code":code}),
                 mode,
             )
             .await?;
             let enroll: Enrollment =
                 serde_json::from_value(response).context("无法识别配对结果，请检查服务端版本")?;
-            let owner = enroll.owner;
-            let fp = fingerprint(&format!("{}.{}", owner.key, owner.signer));
+            validate_authority(&enroll.authority)?;
+            let fp = fingerprint(&enroll.authority);
             if let Some(verify) = verify {
-                ensure!(fp == verify, "绑定浏览器指纹有误");
+                ensure!(fp.eq_ignore_ascii_case(&verify), "绑定站点指纹有误");
             } else {
-                confirm(&fp)?;
+                confirm("站点", &fp)?;
             }
             let cfg = Config {
                 url,
@@ -296,7 +338,7 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions, mode: Mode<'_>)
                 name,
                 secret: secret.into(),
                 key: key.into(),
-                owner,
+                site: Site::Authority(enroll.authority),
                 roots,
                 shell,
                 programs,

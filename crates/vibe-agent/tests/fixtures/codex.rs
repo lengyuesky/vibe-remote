@@ -109,6 +109,31 @@ exec env -i PATH="$PATH" HOME="$root" CODEX_HOME="$root" TERM=xterm-256color cod
 }
 
 #[tokio::test]
+#[ignore = "使用本机 Codex CLI 和隔离的环回模型服务验证会话复制"]
+async fn real_codex_copy() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let host = isolated_host(home.path()).await?;
+    let listener = model(home.path(), &host.cwd).await?;
+    host.trust().await?;
+    let requests = async {
+        for prompt in ["VR-SEED", "VR-ORIGINAL", "VR-COPY", "VR-RETURN"] {
+            let (_, body) = timeout(Duration::from_secs(20), request(&listener, prompt)).await??;
+            let input = body["input"].to_string();
+            assert!(input.contains("VR-SEED"), "缺少原会话上下文");
+            if prompt == "VR-RETURN" {
+                assert!(input.contains("VR-COPY"), "重启后丢失副本的续聊");
+            }
+            if matches!(prompt, "VR-COPY" | "VR-RETURN") {
+                assert!(!input.contains("VR-ORIGINAL"), "副本混入了原会话的续聊");
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::try_join!(requests, host.copy_session("codex", programs(home.path())))?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "使用本机 Codex CLI，比对原生终端与结构化聊天的模型请求头"]
 async fn native_user_agent() -> Result<()> {
     let home = tempfile::tempdir()?;
