@@ -1,3 +1,6 @@
+export const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', pi: 'Pi', shell: 'Shell' }
+export const piPermissions = 'Pi 按主机当前用户的权限执行命令和修改文件，默认不逐次请求审批。'
+
 export type Options = { model?: string; effort?: string; permission?: string; sandbox?: string }
 export interface Agent {
   id: string
@@ -60,6 +63,7 @@ export interface Settings {
   maxParallel: number
   codexHistory: boolean
   claudeHistory: boolean
+  piHistory?: boolean
 }
 export interface HostInfo {
   platform: string

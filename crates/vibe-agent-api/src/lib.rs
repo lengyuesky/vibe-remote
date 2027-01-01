@@ -107,6 +107,10 @@ impl Options {
                     | "persistent"
             ),
             "claude" => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
+            "pi" => matches!(
+                effort,
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
             _ => false,
         }
     }
@@ -140,6 +144,10 @@ impl Options {
                     "不支持的 Claude Code 权限模式"
                 );
             }
+            "pi" => ensure!(
+                self.permission.is_empty() && self.sandbox.is_empty(),
+                "Pi 沿用本机工具权限，无法指定审批模式或沙箱"
+            ),
             _ => {}
         }
         Ok(())
@@ -281,6 +289,8 @@ pub struct History {
 pub enum Event {
     /// 首条输入可发送，但 CLI 尚未确认新会话的编号。
     InputReady,
+    /// 已完成初始化，允许继续接收操作，首条原生消息持久化后再发送 Ready。
+    ReadyWithoutSession,
     Ready(String),
     Features(&'static str, Vec<String>),
     Message(Message),

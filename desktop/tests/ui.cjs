@@ -24,7 +24,7 @@ module.exports = async function testUI(browser, status, step) {
       const main = document.querySelector('main')
       const scroll = document.querySelector('.scroll')
       const tools = [...document.querySelectorAll('.tool')]
-      return tools.length === 2 && tools.every(tool => tool.scrollHeight <= tool.clientHeight && tool.scrollWidth <= tool.clientWidth) &&
+      return tools.length === 3 && tools.every(tool => tool.scrollHeight <= tool.clientHeight && tool.scrollWidth <= tool.clientWidth) &&
         main.clientHeight <= innerHeight && scroll.scrollWidth === scroll.clientWidth &&
         document.documentElement.scrollWidth === innerWidth && document.querySelector('.brand img').naturalWidth > 0
     }), '窗口内容或图标异常')
@@ -40,7 +40,7 @@ module.exports = async function testUI(browser, status, step) {
   await page.addInitScript(({ command, version }) => {
     let state = {
       phase: 'unpaired', version, config: null, hostname: '开发主机', history: [],
-      tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }],
+      tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }, { name: 'pi', path: '/tools/pi' }],
       error: '', working: false, activeTasks: false, tray: true, since: 0, retryAt: 0,
       update: { auto: true, checking: false, installing: false, version: '', error: '', checkedAt: 0 },
     }
@@ -69,6 +69,8 @@ module.exports = async function testUI(browser, status, step) {
   step('桌面界面加载与配对输入')
   await page.goto('https://desktop.invalid/index.html')
   await ui('pair-command').waitFor()
+  assert.deepEqual(await page.locator('.tool .grow').allTextContents(), ['Codex', 'Claude Code', 'Pi'])
+  await page.locator('.tool[title="/tools/pi"] .found').waitFor()
   await capture('01-unpaired')
   await page.setViewportSize({ width: 840, height: 600 })
   await capture('01-narrow')

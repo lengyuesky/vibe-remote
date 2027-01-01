@@ -37,7 +37,7 @@ async function manage(user: Account, op: 'disable' | 'enable' | 'logout') {
   if (!confirm(message[op])) return
   busy.value = true
   try {
-    await modifyUser(user.id, op)
+    await modifyUser(user, op)
     alertUser(name + { disable: '已停用', enable: '已恢复', logout: '已退出所有设备' }[op])
   } catch (err) { report(err) }
   finally { busy.value = false }

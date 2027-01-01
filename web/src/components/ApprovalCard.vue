@@ -38,7 +38,7 @@ async function answer(allow: boolean) {
     <div v-for="q of request.questions" :key="q.id" class="question">
       <strong>{{ q.text }}</strong><span v-if="q.multi" class="small muted">（可多选）</span>
       <label class="check" v-for="option in q.options" :key="option"><input :type="q.multi ? 'checkbox' : 'radio'" :disabled="!enabled || busy" :name="group + q.id" :checked="!custom[q.id] && choices[q.id]?.includes(option)" @change="choose(q.id, option, q.multi)" />{{ option }}</label>
-      <input class="control" v-model="custom[q.id]" :aria-label="q.text" :placeholder="q.options.length ? '或输入其他回答' : '输入回答'" :disabled="!enabled || busy" />
+      <input v-if="session.agent !== 'pi' || !q.options.length" class="control" v-model="custom[q.id]" :aria-label="q.text" :placeholder="q.options.length ? '或输入其他回答' : '输入回答'" :disabled="!enabled || busy" />
     </div>
     <p class="note error" v-if="error">{{ error }}</p>
     <div class="row wrap">

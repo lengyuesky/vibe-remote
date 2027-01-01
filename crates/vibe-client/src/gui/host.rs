@@ -59,7 +59,7 @@ fn paths() -> Vec<PathBuf> {
 
 pub fn tools() -> Value {
     let paths = paths();
-    json!(["codex", "claude"].map(|name| {
+    json!(["codex", "claude", "pi"].map(|name| {
         let file = format!("{name}{}", env::consts::EXE_SUFFIX);
         let path = paths.iter().map(|base| base.join(&file)).find(|p| {
             #[cfg(unix)]

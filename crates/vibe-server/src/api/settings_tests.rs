@@ -297,6 +297,12 @@ async fn preferences_are_account_scoped_and_devices_can_be_signed_out_individual
     let owner = state(&app, &admin).await?;
     let patch =
         json!({"accountId":user.account_id,"preferences":{"theme":"dark","editorIndent":4}});
+    let rename = json!({"previous":"member","username":"成员-2","currentPassword":passphrase});
+    assert!(
+        dispatch(&app, "change-username", &first, rename.clone())
+            .await
+            .is_err()
+    );
     assert!(
         dispatch(&app, "preferences", &first, patch.clone())
             .await
@@ -363,7 +369,34 @@ async fn preferences_are_account_scoped_and_devices_can_be_signed_out_individual
                 .is_err()
         );
     }
-    assert_eq!(state(&app, &second).await?["preferences"], expected);
+    let binding = start_binding(&app, &second, &passphrase).await?;
+    let mut replacement = approval(&app, &signer, &other.id, &host.id, now() + 3_600_000)?;
+    replacement["replace"] = json!(true);
+    replacement["previous"] = json!("member");
+    dispatch(&app, "change-username", &first, rename).await?;
+    assert!(enable_binding(&app, &second, &binding).await.is_err());
+    assert!(
+        dispatch(&app, "approve", &admin, replacement.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(app.lock().grant(&other.id)?.expires, 0);
+    let stale = json!({"id":user.account_id,"op":"reset","previous":"member","password":token()});
+    assert!(dispatch(&app, "manage-user", &admin, stale).await.is_err());
+    let renamed = state(&app, &second).await?;
+    assert_eq!(renamed["preferences"], expected);
+    assert_eq!(renamed["username"], "成员-2");
+    assert_eq!(renamed["accountId"], user.account_id);
+    assert_eq!(renamed["admin"], false);
+    assert_eq!(renamed["hosts"][0]["id"], host.id);
+    assert_eq!(
+        state(&app, &first).await?["loginDevices"],
+        one["loginDevices"]
+    );
+    assert!(app.lock().authorized(&host.id, &user.id));
+    replacement["previous"] = renamed["username"].clone();
+    dispatch(&app, "approve", &admin, replacement.clone()).await?;
+    assert_eq!(app.lock().grant(&other.id)?.expires, replacement["expires"]);
     dispatch(&app, "logout-device", &first, json!({"id":other.id})).await?;
     assert!(app.lock().user(&session(&second)).is_err());
     assert!(app.lock().authorized(&host.id, &other.id));
@@ -371,6 +404,103 @@ async fn preferences_are_account_scoped_and_devices_can_be_signed_out_individual
     let (app, _) = open(dir.path())?;
     assert_eq!(state(&app, &first).await?["preferences"], expected);
     assert!(app.lock().user(&session(&admin))?.admin);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_username_keeps_account_devices_and_two_factor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, setup) = open(dir.path())?;
+    let device = SigningKey::random(&mut OsRng);
+    let passphrase = token();
+    let first = sign_in(&app, &device, &passphrase, setup.as_deref(), "").await?;
+    let new_name = "账户.Owner-2";
+    let request = json!({"username":new_name,"currentPassword":passphrase,"previous":"admin"});
+    assert!(
+        dispatch(&app, "change-username", &first, request.clone())
+            .await
+            .is_err()
+    );
+    let factor = start_binding(&app, &first, &passphrase).await?;
+    let codes = enable_binding(&app, &first, &factor).await?;
+    let other = SigningKey::random(&mut OsRng);
+    let second = sign_in(&app, &other, &passphrase, None, &codes[0]).await?;
+    create_member(&app, &first, &token()).await?;
+    for invalid in [
+        json!({"username":"a b","currentPassword":passphrase}),
+        json!({"username":"过".repeat(33),"currentPassword":passphrase}),
+        json!({"username":new_name}),
+        json!({"username":"admin","currentPassword":passphrase}),
+        json!({"username":"member","currentPassword":passphrase}),
+        json!({"username":new_name,"currentPassword":token()}),
+    ] {
+        assert!(
+            dispatch(&app, "change-username", &first, invalid)
+                .await
+                .is_err()
+        );
+    }
+    let before = state(&app, &first).await?;
+    assert_eq!(before["username"], "admin");
+    let pair = dispatch(&app, "pair", &first, json!({})).await?.0;
+    dispatch(&app, "change-username", &first, request).await?;
+    let stale = json!({"previous":"admin","username":"stale","currentPassword":passphrase});
+    assert!(
+        dispatch(&app, "change-username", &second, stale)
+            .await
+            .is_err()
+    );
+    let host = pair_host(&app, &first, &pair).await?;
+    for login in [&first, &second] {
+        let snapshot = state(&app, login).await?;
+        assert_eq!(snapshot["username"], new_name);
+        assert_eq!(snapshot["accountId"], before["accountId"]);
+        assert_eq!(snapshot["admin"], true);
+        assert_eq!(snapshot["hosts"][0]["id"], host.id);
+    }
+    drop(app);
+    let (app, _) = open(dir.path())?;
+    assert!(
+        sign_in(&app, &device, &passphrase, None, &codes[1])
+            .await
+            .is_err()
+    );
+    assert!(
+        sign_in_as(&app, new_name, &device, &passphrase, None, "")
+            .await
+            .is_err()
+    );
+    let login = sign_in_as(&app, new_name, &device, &passphrase, None, &codes[1]).await?;
+    let after = state(&app, &login).await?;
+    for field in ["accountId", "id", "twoFactor", "admin", "phase"] {
+        assert_eq!(after[field], before[field]);
+    }
+    assert!(app.lock().authorized(&host.id, field(&after, "id")?));
+
+    // The old name is available again. Even "admin" carries no role, browser or grant.
+    let fresh_password = token();
+    let create = json!({"username":"admin","password":fresh_password});
+    dispatch(&app, "create-user", &login, create).await?;
+    assert!(
+        sign_in(&app, &device, &fresh_password, None, "")
+            .await
+            .is_err()
+    );
+    let fresh_device = SigningKey::random(&mut OsRng);
+    let fresh = sign_in(&app, &fresh_device, &fresh_password, None, "").await?;
+    let member = app.lock().user(&session(&fresh))?;
+    assert_ne!(member.account_id, before["accountId"]);
+    assert_ne!(member.id, before["id"]);
+    assert!(!member.admin_account && !member.trusted);
+    assert!(!app.lock().authorized(&host.id, &member.id));
+    let pending = state(&app, &fresh).await?;
+    assert_eq!(pending["phase"], "pending");
+    assert_eq!(pending["twoFactor"], false);
+    assert_eq!(pending["hosts"], json!([]));
+    let owner = state(&app, &login).await?;
+    assert_eq!(owner["username"], new_name);
+    assert_eq!(owner["admin"], true);
+    assert_eq!(owner["hosts"][0]["id"], host.id);
     Ok(())
 }
 

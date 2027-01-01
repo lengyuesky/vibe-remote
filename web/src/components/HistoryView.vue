@@ -74,7 +74,7 @@ async function run(row: History, action: 'open' | 'attach' | 'delete') {
       <div class="empty" v-if="busy && !rows.length"><LoaderCircle class="spin" />正在查询本机历史…</div>
       <div class="empty" v-else-if="!filtered.length"><HistoryIcon />暂无可见历史</div>
       <div class="history-list" v-else>
-        <div class="history-row row" v-for="row of filtered" :key="row.agent + row.nativeId">
+        <div class="history-row row" v-for="row of filtered" :key="row.agent + ':' + row.nativeId + ':' + row.cwd">
           <button class="history-entry grow" :disabled="busy" @click="run(row,'open')">
             <span class="row"><AgentIcon :id="row.agent" /><strong class="ellipsis">{{ row.title || row.nativeId }}</strong></span>
             <span class="small muted ellipsis" :title="row.cwd">{{ row.cwd }}</span>

@@ -19,7 +19,12 @@ const refresh = ref(0)
 const manual = ref(false)
 const resetEffort = ref(false)
 const levels: Record<string, string> = {
-  none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大',
+  none: '关闭', off: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大',
+}
+const fallbackEfforts: Record<string, string[]> = {
+  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
 }
 
 watch(options, () => { manual.value = false; resetEffort.value = false })
@@ -59,9 +64,7 @@ const defaultEffort = computed(() => entry.value?.defaultEffort ??
   (model.value === catalog.value?.defaultModel ? catalog.value?.defaultEffort : undefined))
 const efforts = computed(() => {
   if (entry.value?.efforts) return entry.value.efforts
-  const fallback = props.agent === 'codex'
-    ? ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
-    : ['low', 'medium', 'high', 'xhigh', 'max']
+  const fallback = [...(fallbackEfforts[props.agent] || [])]
   // 刷新中或 CLI 未提供能力信息时，保留当前会话已有的强度。
   const selected = options.value.effort
   if (selected && !fallback.includes(selected)) fallback.push(selected)
@@ -99,7 +102,7 @@ watch(() => entry.value?.efforts, available => {
       </select>
       <span v-if="resetEffort" class="small muted" role="status">此模型不支持原来的强度，已恢复默认。</span>
     </label>
-    <label class="field">权限模式
+    <label v-if="agent === 'codex' || agent === 'claude'" class="field">权限模式
       <select class="control" v-model="options.permission" :disabled="running">
         <option :value="undefined">沿用本机默认</option>
         <template v-if="agent === 'codex'">

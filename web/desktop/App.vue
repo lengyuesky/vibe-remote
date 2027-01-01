@@ -6,6 +6,7 @@ import {
   Download, LoaderCircle, Monitor, Pause, Play, Power, RefreshCw, Server, ShieldCheck, Unplug,
 } from 'lucide-vue-next'
 import AgentIcon from '../src/components/AgentIcon.vue'
+import { agentNames } from '../src/groups'
 import AccessEditor from './AccessEditor.vue'
 import LinkArt from './LinkArt.vue'
 import { desktop, phases, type Pairing, type State } from './bridge'
@@ -200,7 +201,7 @@ function time(value: number) {
       <div class="tools" v-if="state?.tools.length">
         <h3>本机工具</h3>
         <div class="row tool" v-for="tool in state?.tools" :key="tool.name" :title="tool.path || '请检查本机安装和 PATH 环境变量'">
-          <AgentIcon :id="tool.name"/><span class="grow">{{ tool.name === 'claude' ? 'Claude Code' : 'Codex' }}</span>
+          <AgentIcon :id="tool.name"/><span class="grow">{{ agentNames[tool.name] || tool.name }}</span>
           <CircleCheck v-if="tool.path" class="found" aria-label="已找到"/>
           <span v-else class="missing">未找到</span>
         </div>
@@ -275,7 +276,7 @@ function time(value: number) {
               <span class="section-icon"><ShieldCheck/></span>
               <div>
                 <h2>本机访问范围</h2>
-                <p>授权目录限制网页文件操作。Codex 和 Claude Code 仍使用各自的本机权限与沙箱设置。</p>
+                <p>授权目录限制网页文件操作。各智能体沿用本机权限和沙箱设置，Pi 默认不逐次请求审批。</p>
               </div>
             </section>
             <div v-if="phase !== 'idle'" class="row info">

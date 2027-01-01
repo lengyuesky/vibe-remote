@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Globe, KeyRound, ShieldCheck } from 'lucide-vue-next'
+import { Globe, KeyRound, ShieldCheck, UserRoundPen } from 'lucide-vue-next'
 import { logoutDevice, state } from '../bridge'
 import { alertUser, date, report, showTwoFactor } from '../ui'
 import AccountPassword from './AccountPassword.vue'
 
-const changing = ref(false)
+const changing = ref<'change' | 'rename'>()
 const busy = ref(false)
 async function signOut(id: string, name: string) {
   if (busy.value || !state.connected || !confirm('让「' + name + '」退出登录？已授予的主机权限会保留。')) return
@@ -22,7 +22,10 @@ async function signOut(id: string, name: string) {
   <div class="stack account">
     <div v-if="state.username" class="row spread wrap">
       <strong>当前账号 · {{ state.username }} <span v-if="state.adminAccount" class="chip">管理员</span></strong>
-      <button v-if="state.phase === 'ready' && state.accountId" class="btn small" :disabled="!state.connected" @click="changing = true"><KeyRound />修改密码</button>
+      <div v-if="state.phase === 'ready' && state.accountId" class="row wrap">
+        <button class="btn small" :disabled="!state.connected" @click="changing = 'rename'"><UserRoundPen />修改用户名</button>
+        <button class="btn small" :disabled="!state.connected" @click="changing = 'change'"><KeyRound />修改密码</button>
+      </div>
     </div>
     <div class="row spread wrap">
       <strong class="row"><ShieldCheck />双重验证 <span class="chip" :class="{ success: state.twoFactor }">{{ state.twoFactor ? '已开启' : '未开启' }}</span></strong>
@@ -45,7 +48,7 @@ async function signOut(id: string, name: string) {
         </div>
       </div>
     </template>
-    <AccountPassword v-if="changing" mode="change" @close="changing = false" />
+    <AccountPassword v-if="changing" :mode="changing" @close="changing = undefined" />
   </div>
 </template>
 

@@ -19,7 +19,7 @@ const ready = computed(() => online(view.hostId))
       <template v-if="!currentHost">
         <div class="symbol"><MonitorSmartphone /></div>
         <h1>接入开发主机</h1>
-        <p>{{ state.admin ? '配对开发电脑，远程管理项目，继续 Codex 和 Claude Code 会话。' : '等待管理员选择你可以访问的主机。' }}</p>
+        <p>{{ state.admin ? '配对开发电脑，远程管理项目，继续 Codex、Claude Code 和 Pi 会话。' : '等待管理员选择你可以访问的主机。' }}</p>
         <button class="btn primary" v-if="state.admin" :disabled="!state.connected" @click="show('pair')">添加主机<ArrowRight /></button>
       </template>
       <template v-else-if="!ready">

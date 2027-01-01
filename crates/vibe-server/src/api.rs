@@ -145,6 +145,10 @@ async fn dispatch(
         accounts::change_password(app, &hash, &input).await?;
         return Ok((json!({"ok":true}), None));
     }
+    if action == "change-username" {
+        accounts::change_username(app, &hash, &input).await?;
+        return Ok((json!({"ok":true}), None));
+    }
     if action == "create-user" {
         let name = username(&input)?;
         {
@@ -604,13 +608,18 @@ fn manage(s: &mut Store, user: &User, login: &str, action: &str, v: &Value) -> R
             s.policy.validate_grant(grant.expires, original)?;
             let list = v["grants"].as_array().context("请选择主机")?;
             ensure!(!list.is_empty(), "请选择主机");
+            let previous = v
+                .get("previous")
+                .map(|_| field(v, "previous"))
+                .transpose()?;
             let tx = s.db.transaction()?;
             let changed = tx.execute(
                 "UPDATE devices SET trusted=1,expires=? WHERE id=? AND trusted=? AND kind='browser'
-                 AND (trusted OR pending_until>?) AND user_id IN (SELECT id FROM users WHERE admin=0 AND disabled=0)",
-                params![grant.expires, target, replacing, now()],
+                 AND (trusted OR pending_until>?) AND user_id IN (SELECT id FROM users WHERE admin=0 AND disabled=0
+                 AND (?5 IS NULL OR username=?5))",
+                params![grant.expires, target, replacing, now(), previous],
             )?;
-            ensure!(changed == 1, "请求已经处理");
+            ensure!(changed == 1, "请求已处理或账号已更改，请重新核对");
             if replacing {
                 tx.execute("DELETE FROM grants WHERE browser=?", [target])?;
             }

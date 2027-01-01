@@ -64,6 +64,8 @@ Linux 容器构建环境为 Debian 12，使用 glibc。两个 Rust 程序的 `--
 | `--shell` | 开启普通终端，默认关闭 |
 | `--program mycli=/opt/tools/mycli` | 注册其他原生交互程序，可重复 |
 
+从 v0.4.0 起，`pi` 是内置智能体名称。若旧版配对或配置命令中有 `--program pi=...`，重新执行时请移除此参数，确保接入端能在 PATH 中找到 Pi。Windows 桌面版查找的是 `pi.exe`。若原来登记的是其他程序，请改用其他名称。详见 [Pi 接入说明](agents.md#pi)。
+
 核对接入端输出的主机指纹与网页显示完全一致，再确认配对。此时进程已开始运行。后续启动用 `vibe-client run`，`vibe-client status` 查看绑定，调整权限用 `vibe-client configure`。配置命令会重设整组目录、普通终端开关和额外程序，需要先停止当前进程。后台启动时检查网页「设备管理」中检测到的 CLI。图形登录的 PATH、证书信任和环境变量可能与交互式终端不同。
 
 ## HTTPS 和 WSS
@@ -124,7 +126,7 @@ docker compose logs vibe-server
 
 - `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
 - `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
-- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.3.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.4.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
 - `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
 
 更新发布镜像时，在部署目录执行 `docker compose up -d --pull always`。Web Push、升级等出站连接使用容器内的 CA 证书。
@@ -263,7 +265,7 @@ docker compose -p vibe-restore up -d --pull never
 1. 结束托管任务和终端，关闭订阅，以管理员身份打开「设备管理」，撤销待移除的主机或浏览器。按需保存备份，退出桌面版。
 2. Linux 执行 `systemctl --user disable --now vibe-client.service`，删除安装的单元并 `systemctl --user daemon-reload`。macOS 执行 `launchctl bootout "gui/$(id -u)/local.vibe-remote.client"`，删除对应 LaunchAgent。Windows 执行 `.\deploy\windows\login-task.ps1 -Role client -Remove`，若安装时有 `-Directory` 则沿用。服务端按本机安装的角色同样处理。
 3. 删除安装的程序、专属环境文件及确定要清除的 Vibe Remote 数据目录。对于 Docker，核对项目名和卷后，若明确需要永久删除该项目数据，再用 `docker compose down --volumes`。清理本机实际使用的镜像标签。
-4. 浏览器卸载主屏幕应用，按需清除该站点的数据和通知权限。保留项目目录、工作树、官方 CLI、其登录与配置，并在原终端运行 `codex --version` 和 `claude --version` 复核原有环境。
+4. 浏览器卸载主屏幕应用，按需清除该站点的数据和通知权限。保留项目目录、工作树、官方 CLI、其登录与配置，按已安装的程序在原终端运行 `codex --version`、`claude --version` 或 `pi --version` 复核原有环境。
 
 ## 从源码构建
 
@@ -290,6 +292,15 @@ docker buildx build --load -t vibe-server:local -t vibe-server:0.1.0 .
 ~~~
 
 Dockerfile 使用预构建的 `web/dist`，默认生成构建节点架构的 Linux 服务端镜像。指定 `--platform linux/amd64` 或 `--platform linux/arm64` 可选择目标。`binaries` 阶段导出 Linux 的两个可执行程序，`windows-binaries` 阶段通过 MinGW 导出 Windows x64 的两个程序。
+
+### 验证 Pi 接入
+
+第一条命令运行适配器单元测试。第二条需要 PATH 中的原版 `pi`，使用临时配置和本机模拟的模型响应，检查流式输出、排队、恢复默认模型、复制、终端切换和历史导入。
+
+~~~sh
+cargo test --locked -p vibe-agent-pi
+cargo test --locked -p vibe-agent --test sessions -- --ignored --exact pi_fixture::real_pi_chat --nocapture
+~~~
 
 ### 构建桌面版
 
@@ -329,8 +340,8 @@ node --test desktop/tests/proxy.cjs
 
 - 测试通过管道操作临时目录中的接入端，启动真实的本地服务端，并在浏览器中模拟系统 WebView 消息，检查配对、权限、更新开关和安装限制。工作台联测覆盖手机管理权限和服务端重启后终端重连。在 macOS 和 Linux 上还使用本地 Codex 协议夹具验证会话复制和独立续聊。
 - `--touch` 用触屏浏览器运行工作台联测，检查终端辅助键。在 macOS 和 Linux 上还检查标签操作、分屏、横竖屏切换、文件引用和输入框可见性。测试用 `visualViewport` 模拟键盘引起的高度和位置变化，iOS 系统键盘与输入法仍需真机验收。
-- `--settings` 在隔离站点检查桌面和手机的设置分类、多标签页和跨设备同步、通知草稿、导入导出、缓存清理、站点策略和普通账号管理。模拟旧版响应时，检查本机偏好重载和通知选项是否与服务端能力一致。
-- `tool-settings.cjs` 使用内存中的主机接口和剪贴板，检查终端、编辑器、Git 与快捷键设置，以及切换主机时的智能体预选。测试还会延迟 Git 读取，验证再次手动刷新或返回面板后能看到最新变更，编辑草稿仍然保留。
+- `--settings` 在隔离站点检查桌面和手机的设置分类、多标签页和跨设备同步、通知草稿、导入导出、缓存清理、站点策略和普通账号管理。改名测试覆盖重名提示、已有授权保留和管理员跨设备核对。模拟旧版响应时，检查本机偏好重载和通知选项是否与服务端能力一致。
+- `tool-settings.cjs` 使用内存中的主机接口和剪贴板，检查终端、编辑器、Git 与快捷键设置、切换主机时的智能体预选，以及 Pi 权限提示、模型和思考强度选择。测试还会延迟 Git 读取，验证再次手动刷新或返回面板后能看到最新变更，编辑草稿仍然保留。
 - 设置 `VIBE_DESKTOP_CHROMIUM` 可指定 Chromium 可执行文件，`--sandbox` 可启用 Chromium 沙箱。设置 `VIBE_DESKTOP_WEBKIT` 为 Playwright WebKit 启动文件的绝对路径可优先使用 WebKit。
 - 用 `VIBE_DESKTOP_APP` 指向解压后的程序，或用优先级更高的 `VIBE_CLIENT_BIN` 指定接入端。macOS 的程序路径是 `Vibe Remote.app/Contents/MacOS/Vibe Remote`。代理测试使用本机回环代理和临时证书，验证 HTTPS 配对、WSS 重连和证书校验。
 - 原生窗口、目录选择器、系统代理和托盘需在对应图形桌面另行验收。用临时数据目录启动应用，检查关闭窗口后能从托盘或再次启动唤回，并确认「软件更新」的开关在退出重启后保留。

@@ -143,7 +143,7 @@ impl Manager {
                 cached
                     .entries
                     .iter()
-                    .map(|row| (&row.agent, &row.native_id)),
+                    .map(|row| (&row.agent, &row.cwd, &row.native_id)),
             );
         }
         for session in store.sessions.values().filter(|s| s.process.is_none()) {
@@ -229,7 +229,7 @@ impl Manager {
         };
         // 未信任项目只能查询用户级配置，不能在项目目录启动 CLI。
         match agent {
-            "codex" => {
+            "codex" | "pi" => {
                 let temp;
                 let dir = match cwd.as_deref() {
                     Some(dir) => dir,
@@ -238,7 +238,11 @@ impl Manager {
                         temp.path()
                     }
                 };
-                vibe_agent_codex::models(&program, dir).await
+                if agent == "pi" {
+                    vibe_agent_pi::models(&program, dir, str_at(params, "model")).await
+                } else {
+                    vibe_agent_codex::models(&program, dir).await
+                }
             }
             "claude" => vibe_agent_claude::models(&program, cwd.as_deref()).await,
             _ => bail!("此程序不支持聊天模型列表"),
@@ -253,10 +257,11 @@ impl Manager {
                 .get(required(params, "id")?)
                 .context("会话不存在")?;
             session.authorize(peer, params)?;
-            if !session.needs_defaults(&options(params, &session.agent)?) {
+            let next = options(params, &session.agent)?;
+            if !session.needs_defaults(&next) {
                 return Ok(None);
             }
-            json!({"agent":session.agent,"cwd":session.cwd})
+            json!({"agent":session.agent,"cwd":session.cwd,"model":next.model})
         };
         Ok(Some(self.models(&query).await?))
     }

@@ -336,8 +336,8 @@ async function account({ web, browser, origin, host, step }) {
   await button(desk, '关闭').click()
   const guest = await browser.newPage()
   guest.setDefaultTimeout(15000)
-  const login = async password => {
-    await guest.getByLabel('用户名').fill('访客')
+  const login = async (password, username = '访客') => {
+    await guest.getByLabel('用户名').fill(username)
     await guest.getByPlaceholder('例如，个人 Mac').fill('Guest')
     await guest.getByPlaceholder('输入登录密码').fill(password)
     await button(guest, '登录').click()
@@ -349,6 +349,7 @@ async function account({ web, browser, origin, host, step }) {
   const beforeLogin = Date.now()
   await login(password)
   await guest.getByText('核对浏览器身份').waitFor()
+  assert.equal(await button(guest, '修改用户名').count(), 0)
   const fingerprint = await guest.locator('.fingerprint code').innerText()
   const afterLogin = Date.now()
 
@@ -369,10 +370,11 @@ async function account({ web, browser, origin, host, step }) {
   await guest.getByText('端到端加密', { exact: true }).waitFor()
 
   step('普通账号看不到系统管理或部署信息，主机设置只读')
-  const state = await guest.evaluate(async () => {
+  const guestState = () => guest.evaluate(async () => {
     const response = await fetch('/api/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     return response.json()
   })
+  const state = await guestState()
   assert.equal(state.admin, false)
   for (const key of ['policy', 'deployment', 'accounts']) assert(!Object.hasOwn(state, key))
   assert.deepEqual(state.preferences, {})
@@ -388,9 +390,41 @@ async function account({ web, browser, origin, host, step }) {
   assert(await panel.getByLabel('最大并行任务数').isDisabled())
   assert.equal(await button(panel, '保存设置').count(), 0)
 
-  step('用户修改密码，管理员强制退出后可用新密码重新登录')
-  const changed = randomBytes(24).toString('hex')
+  step('普通账号改名时拒绝同名，成功后已有授权不变，管理员同步看到新用户名')
+  await openSettings(web)
+  await button(desk, '系统管理').click()
+  await desk.getByText('访客', { exact: true }).click()
+  await button(desk, '重置密码').click()
+  const reset = web.getByRole('dialog', { name: '重置密码' })
+  await reset.waitFor()
   await button(panel, '账号与安全').click()
+  await button(panel, '修改用户名').click()
+  const rename = guest.getByRole('dialog', { name: '修改用户名' })
+  const username = rename.getByLabel('新用户名')
+  const submit = button(rename, '确认修改')
+  assert.equal(await username.inputValue(), '访客')
+  assert(await submit.isDisabled())
+  await username.fill('admin')
+  await rename.getByLabel('当前密码').fill(password)
+  await submit.click()
+  await rename.getByText('用户名已存在').waitFor()
+  assert.equal(await rename.getByLabel('当前密码').inputValue(), '')
+  const newName = '访客.New-2'
+  await username.fill(newName)
+  await rename.getByLabel('当前密码').fill(password)
+  await submit.click()
+  await panel.getByText('当前账号 · ' + newName).waitFor()
+  await reset.getByText('用户名已更改，请关闭后重新核对。').waitFor()
+  assert(await button(reset, '确认重置').isDisabled())
+  await button(reset, '取消').click()
+  await desk.getByText(newName, { exact: true }).waitFor()
+  const updated = await guestState()
+  for (const key of ['id', 'accountId', 'loginDevices', 'preferences']) assert.deepEqual(updated[key], state[key])
+  assert.equal(updated.hosts[0].id, host.id)
+  assert.equal(updated.browsers[0].expires, state.browsers[0].expires)
+
+  step('用户修改密码，管理员强制退出后可用新用户名和新密码重新登录')
+  const changed = randomBytes(24).toString('hex')
   await button(panel, '修改密码').click()
   const edit = guest.getByRole('dialog', { name: '修改密码' })
   await edit.getByLabel('当前密码').fill(password)
@@ -398,9 +432,6 @@ async function account({ web, browser, origin, host, step }) {
   await edit.getByLabel('确认新密码').fill(changed)
   await button(edit, '确认修改').click()
   await guest.getByText('已修改密码，其他设备需要重新登录').waitFor()
-  await openSettings(web)
-  await button(desk, '系统管理').click()
-  await desk.getByText('访客', { exact: true }).click()
   for (const action of ['强制退出', '停用账号', '恢复账号']) {
     step('普通账号管理 · ' + action)
     web.once('dialog', d => d.accept())
@@ -409,7 +440,7 @@ async function account({ web, browser, origin, host, step }) {
     else await button(desk, '停用账号').waitFor()
     if (action !== '恢复账号') await guest.getByPlaceholder('输入登录密码').waitFor()
     if (action !== '停用账号') {
-      await login(changed)
+      await login(changed, newName)
       await guest.getByText('端到端加密', { exact: true }).waitFor()
     }
   }

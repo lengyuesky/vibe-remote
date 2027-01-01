@@ -6,10 +6,24 @@ use uuid::Uuid;
 use vibe_agent_api::{History, Message, Options, now};
 use vibe_agent_claude::history as claude;
 use vibe_agent_codex::history as codex;
+use vibe_agent_pi::history as pi;
+
+// Pi 的自定义 ID 只在项目内唯一，且不含冒号。兼容原有的两列隐藏记录。
+pub(super) fn index_id<'a>(agent: &str, cwd: &str, id: &'a str) -> std::borrow::Cow<'a, str> {
+    if agent == "pi" {
+        format!("{id}:{cwd}").into()
+    } else {
+        id.into()
+    }
+}
 
 fn authorized(ctx: &Context, entry: &History) -> bool {
     ctx.settings.enabled(&entry.agent)
-        && Uuid::parse_str(&entry.native_id).is_ok()
+        && (if entry.agent == "pi" {
+            pi::valid_id(&entry.native_id)
+        } else {
+            Uuid::parse_str(&entry.native_id).is_ok()
+        })
         && ctx
             .workspace
             .resolve(&entry.cwd)
@@ -21,7 +35,7 @@ impl Manager {
         let cwd = params["cwd"].as_str();
         let agent = params["agent"].as_str();
         let lookup = params["nativeId"].as_str();
-        let (programs, roots, settings) = {
+        let (programs, roots, settings, project) = {
             let store = self.state.lock().await;
             let ctx = &store.ctx;
             if let Some(dir) = cwd {
@@ -40,8 +54,10 @@ impl Manager {
             }
             (
                 ctx.programs.clone(),
-                ctx.workspace.roots().to_vec(),
+                cwd.map(|dir| vec![dir.into()])
+                    .unwrap_or_else(|| ctx.workspace.roots().to_vec()),
                 ctx.settings.clone(),
+                cwd.and_then(|dir| ctx.workspace.trusted_dir(dir).ok()),
             )
         };
         let codex_list = async {
@@ -53,19 +69,33 @@ impl Manager {
         };
         let claude_list = async {
             if settings.claude_history && agent.is_none_or(|a| a == "claude") {
-                let scope = cwd.map(|dir| vec![dir.into()]).unwrap_or(roots);
-                claude::list(programs["claude"].clone(), scope, lookup.map(str::to_owned)).await
+                claude::list(
+                    programs["claude"].clone(),
+                    roots.clone(),
+                    lookup.map(str::to_owned),
+                )
+                .await
             } else {
                 Ok(Vec::new())
             }
         };
-        let (codex_result, claude_result) = tokio::join!(codex_list, claude_list);
+        let pi_list = async {
+            if settings.pi_history && agent.is_none_or(|a| a == "pi") {
+                pi::list(roots.clone(), project, lookup.map(str::to_owned)).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (codex_result, claude_result, pi_result) =
+            tokio::join!(codex_list, claude_list, pi_list);
         let mut rows = match agent {
             Some("codex") => codex_result?,
             Some("claude") => claude_result?,
+            Some("pi") => pi_result?,
             None => {
                 let mut rows = codex_result.unwrap_or_default();
                 rows.extend(claude_result.unwrap_or_default());
+                rows.extend(pi_result.unwrap_or_default());
                 rows
             }
             _ => bail!("未知的原生历史来源"),
@@ -108,12 +138,18 @@ impl Manager {
         }
         let agent = required(params, "agent")?;
         let id = required(params, "nativeId")?;
-        let entry = self
+        let mut matches = self
             .discover(params, true)
             .await?
             .into_iter()
-            .find(|item| item.agent == agent && item.native_id == id)
+            .filter(|item| item.agent == agent && item.native_id == id);
+        let entry = matches
+            .next()
             .context("该历史已移除、隐藏或位于授权范围之外")?;
+        ensure!(
+            agent != "pi" || matches.next().is_none(),
+            "多个项目存在同名 Pi 会话，请指定项目目录"
+        );
         let program = self.state.lock().await.ctx.programs[agent].clone();
         if method == "history.delete" {
             ensure!(
@@ -151,7 +187,7 @@ impl Manager {
         let existing = store
             .sessions
             .values()
-            .find(|s| s.agent == agent && s.native_id.as_deref() == Some(id));
+            .find(|s| s.agent == agent && s.native_id.as_deref() == Some(id) && s.cwd == entry.cwd);
         if let Some(session) = existing
             && (!attach || session.process.is_some())
         {
@@ -220,6 +256,16 @@ impl Manager {
         };
         let (messages, busy) = match agent.as_str() {
             "codex" => codex::read(&program, &id, &cwd).await?,
+            "pi" => {
+                let dir = cwd.clone();
+                let native = id.clone();
+                let messages = tokio::task::spawn_blocking(move || {
+                    let path = pi::session_file(Path::new(&dir), &native)?;
+                    pi::read(Path::new(&dir), &native, path)
+                })
+                .await??;
+                (messages, false)
+            }
             "claude" => {
                 let rows =
                     claude::list(program, vec![cwd.clone().into()], Some(id.clone())).await?;
@@ -244,7 +290,7 @@ impl Manager {
             "会话状态已变化，请刷新"
         );
         let tx = ctx.db.transaction()?;
-        if !messages.is_empty() {
+        if !messages.is_empty() || agent == "pi" {
             tx.execute("DELETE FROM messages WHERE session_id=?1", [sid])?;
             for message in messages {
                 session.record(&tx, &message)?;
@@ -308,6 +354,12 @@ impl Manager {
         let busy = match agent.as_str() {
             "claude" => claude::state(&claude::active(&program, Some(&cwd)).await?, &id).is_some(),
             "codex" => codex::active(&program, &id, &cwd).await?,
+            "pi" => {
+                // Pi 没有可查询的跨进程占用状态。至少确认可恢复到原目录的唯一文件。
+                tokio::task::spawn_blocking(move || pi::session_file(Path::new(&cwd), &id))
+                    .await??;
+                false
+            }
             _ => false,
         };
         ensure!(
@@ -321,6 +373,15 @@ impl Manager {
 async fn read(entry: &History, program: &str) -> Result<(Vec<Message>, bool)> {
     match entry.agent.as_str() {
         "codex" => codex::read(program, &entry.native_id, &entry.cwd).await,
+        "pi" => {
+            let entry = entry.clone();
+            let path = entry.file.context("缺少 Pi 会话路径")?;
+            let messages = tokio::task::spawn_blocking(move || {
+                pi::read(Path::new(&entry.cwd), &entry.native_id, path)
+            })
+            .await??;
+            Ok((messages, false))
+        }
         "claude" => {
             let entry = entry.clone();
             let active = entry.active;
@@ -340,16 +401,19 @@ impl Store {
         entries.retain_mut(|entry| {
             if !authorized(&self.ctx, entry)
                 || hidden
-                    .exists([&entry.agent, &entry.native_id])
+                    .exists([
+                        entry.agent.as_str(),
+                        &index_id(&entry.agent, &entry.cwd, &entry.native_id),
+                    ])
                     .unwrap_or(true)
             {
                 return false;
             }
-            if let Some(session) = self
-                .sessions
-                .values()
-                .find(|s| s.agent == entry.agent && s.native_id.as_ref() == Some(&entry.native_id))
-            {
+            if let Some(session) = self.sessions.values().find(|s| {
+                s.agent == entry.agent
+                    && s.native_id.as_ref() == Some(&entry.native_id)
+                    && s.cwd == entry.cwd
+            }) {
                 entry.session_id = Some(session.id.clone());
                 if session.process.is_some() {
                     entry.active = true;

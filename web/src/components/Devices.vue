@@ -8,6 +8,7 @@ import { alertUser, copyText, date, report } from '../ui'
 import HostInfo from './HostInfo.vue'
 const expanded = ref('')
 const authorizing = ref('')
+const approvalUser = ref<string>()
 const selected = ref<string[]>([])
 const hours = ref(0)
 const busy = ref(false)
@@ -29,12 +30,13 @@ watch(durations, choices => {
 })
 watch(() => state.browsers, browsers => {
   const target = browsers.find(b => b.id === authorizing.value)
-  if (!target || target.disabled || (target.status === 'trusted') !== editing.value) authorizing.value = ''
+  if (!target || target.disabled || target.username !== approvalUser.value || (target.status === 'trusted') !== editing.value) authorizing.value = ''
 })
 function expand(id: string) { expanded.value = expanded.value === id ? '' : id }
 function beginApproval(id: string) {
   const browser = state.browsers.find(b => b.id === id)
   if (!browser || browser.disabled) return
+  approvalUser.value = browser.username
   selected.value = [...browser.hosts]
   editing.value = browser.status === 'trusted'
   // 新授权采用站点默认值，调整已有授权时优先保留原截止时间。
@@ -58,7 +60,8 @@ function remove(id: string, name: string) {
   if (confirm('撤销“' + name + '”的访问权限并断开连接？')) run(() => revoke(id))
 }
 function confirmBrowser(id: string) {
-  if (!state.admin || state.browsers.find(b => b.id === id)?.disabled || (!permanent.value && hours.value === 0)) return
+  const browser = state.browsers.find(b => b.id === id)
+  if (!state.admin || !browser || browser.disabled || browser.username !== approvalUser.value || (!permanent.value && hours.value === 0)) return
   run(async () => {
     await approve(id, selected.value, hours.value, editing.value)
     authorizing.value = ''

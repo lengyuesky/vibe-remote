@@ -16,6 +16,7 @@ pub(crate) struct Settings {
     pub max_parallel: usize,
     pub codex_history: bool,
     pub claude_history: bool,
+    pub pi_history: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -24,6 +25,7 @@ impl Default for Settings {
             max_parallel: 8,
             codex_history: true,
             claude_history: true,
+            pi_history: true,
         }
     }
 }
@@ -32,6 +34,7 @@ impl Settings {
         match name {
             "codex" => self.codex_history,
             "claude" => self.claude_history,
+            "pi" => self.pi_history,
             _ => false,
         }
     }
@@ -213,7 +216,7 @@ impl Session {
         } else if !self.approvals.is_empty() {
             "question"
         } else if self.fork_pending && self.native_id.is_some() {
-            // Codex 复制没有首轮输入，独立 ID 到达且审批处理完毕后即可续聊。
+            // Codex 和 Pi 复制没有首轮输入，独立 ID 到达且审批处理完毕后即可续聊。
             self.fork_pending = false;
             "idle"
         } else {
@@ -353,7 +356,10 @@ impl Store {
         if let Some(native_id) = &session.native_id {
             tx.execute(
                 "INSERT OR IGNORE INTO hidden(agent,native_id) VALUES (?1,?2)",
-                params![session.agent, native_id],
+                params![
+                    session.agent,
+                    super::history::index_id(&session.agent, &session.cwd, native_id)
+                ],
             )?;
         }
         tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;

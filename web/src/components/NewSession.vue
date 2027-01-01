@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { AlertTriangle, Check, FolderPlus, LoaderCircle, MessageSquare, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { activeHosts, machines, loadProjects } from '../catalog'
 import { openSession, show, switchHost, view } from '../bench'
-import type { Options, Session } from '../groups'
+import { piPermissions, type Options, type Session } from '../groups'
 import { rpc } from '../bridge'
 import { errorText, prefs } from '../ui'
 import AgentIcon from './AgentIcon.vue'
@@ -84,6 +84,7 @@ async function submit() {
           <summary>模型与权限 · {{ [options.model, options.effort, options.permission, options.sandbox].filter(Boolean).join(' · ') || '沿用本机设置' }}</summary>
           <AgentOptions v-if="expanded" :key="agentId" :host-id="hostId" :agent="agentId" :cwd="project?.trusted ? path : undefined" v-model="options" />
         </details>
+        <p v-if="agentId === 'pi'" class="note warning" role="status"><AlertTriangle />{{ piPermissions }}</p>
         <div class="note warning" v-if="project && !project.trusted">
           <ShieldCheck />
           <div>

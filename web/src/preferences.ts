@@ -45,7 +45,7 @@ export const sections = {
 } as const satisfies Record<string, readonly Key[]>
 export const zooms = [85, 90, 95, 100, 110, 120, 130]
 const options: Partial<Record<Key, readonly string[]>> = {
-  ...toolOptions, theme: ['system', 'light', 'dark'], defaultAgent: ['auto', 'codex', 'claude'],
+  ...toolOptions, theme: ['system', 'light', 'dark'], defaultAgent: ['auto', 'codex', 'claude', 'pi'],
   startPage: ['default', 'resume', 'home', 'projects', 'activity', 'devices'],
   family: ['system', 'mono'], density: ['normal', 'compact'],
 }

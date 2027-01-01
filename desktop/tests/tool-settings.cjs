@@ -24,8 +24,10 @@ const fixture = `
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => window.copied.push(text) } })
   const codex = { id: 'codex', name: 'Codex', available: true, capabilities: ['chat'] }
   const claude = { id: 'claude', name: 'Claude Code', available: true, capabilities: ['chat'] }
+  const pi = { id: 'pi', name: 'Pi', available: true, capabilities: ['chat', 'terminal'] }
   machines.local = { sessions: [], agents: [codex], projects: [{ path: '/test', trusted: true }] }
-  machines.other = { sessions: [], agents: [codex, claude], projects: [] }
+  machines.other = { sessions: [], removedIds: new Set(), agents: [codex, claude, pi],
+    projects: [{ name: 'Other project', path: '/other', trusted: true }] }
   const doc = { name: 'example.txt', file: 'example.txt', path: '/test/example.txt', project: '/test' }
   view.hostId = 'local'
   openDocument({ ...doc, kind: 'file' })
@@ -34,9 +36,9 @@ const fixture = `
   const session = { id: 'one', epoch: 1, controller: 'browser', status: 'idle' }
   createApp({ render: () => [
     h('aside', section.value === 'session' ? h(NewSession) :
-      h(section.value === 'shortcuts' ? GeneralSettings : ToolSettings, { section: section.value })),
+      h(['general', 'shortcuts'].includes(section.value) ? GeneralSettings : ToolSettings, { section: section.value })),
     h(TerminalView, { hostId: 'local', session, content: 'terminal', reset: 0, offset: 0, active: true, loaded: true }),
-    ...view.tabs.map(tab => h(WorkspaceEditor, { key: tab.key, hostId: tab.hostId, doc: tab.doc })),
+    ...view.tabs.filter(tab => tab.doc).map(tab => h(WorkspaceEditor, { key: tab.key, hostId: tab.hostId, doc: tab.doc })),
     h(KeepAlive, () => showGit.value ? h(GitPanel, { hostId: 'local', path: '/test', onOpen: openDocument }) : null),
   ] }).mount('#app')
 `
@@ -47,6 +49,15 @@ const bridge = `
   export function cache() {} export function cached() {} export function onEvent() {} export function updatePreferences() {}
   export async function rpc(host, method, args) {
     window.calls.push([method, args])
+    if (method === 'agent.models') {
+      if (args.agent !== 'pi') return { models: [] }
+      return {
+        defaultModel: 'local/standard', defaultEffort: 'low',
+        models: [{ model: 'local/standard', efforts: ['off', 'low', 'high'] },
+          { model: 'local/fast', efforts: [] }, { model: 'other/large', efforts: null }],
+      }
+    }
+    if (method === 'session.create') return { ...args, id: 'created', status: 'idle', approvals: [] }
     if (method === 'fs.read') return { version: '1', size: 3, data: btoa('abc') }
     if (method === 'git.status') {
       const branch = window.branch || 'main'
@@ -109,7 +120,9 @@ async function run() {
       format: 'vibe-preferences-v1', preferences: { terminalFamily: 'Menlo; color: red' },
     }))), /未导入/)
     await field('选中文本后自动复制').check()
+    await page.waitForFunction(() => calls.some(c => c[0] === 'terminal.resize'))
     await page.locator('.xterm-screen').dblclick({ position: { x: 20, y: 6 } })
+    await page.waitForFunction(() => copied.length > 0)
     assert.deepEqual(await page.evaluate(() => copied), ['terminal'])
     const scrollback = field('滚动缓冲区')
     await scrollback.fill('0')
@@ -264,10 +277,63 @@ async function run() {
     await host.selectOption('other')
     assert.equal(await currentAgent.innerText(), 'Codex')
     assert.equal(await page.evaluate(() => prefs.defaultAgent), 'claude')
+
+    // 主机没有 Pi 时暂时回退，在支持 Pi 的主机上应用首选项。
+    await section('general')
+    await field('默认选择的智能体').selectOption('pi')
+    await section('session')
+    assert.equal(await currentAgent.innerText(), 'Codex')
+    await host.selectOption('other')
+    assert.equal(await currentAgent.innerText(), 'Pi')
+    const form = page.locator('#create-session')
+    const warning = form.getByText(/默认不逐次请求审批/)
+    const summary = form.locator('summary')
+    const model = form.getByLabel('模型', { exact: true })
+    const effort = form.getByLabel('思考强度', { exact: true })
+    const permission = form.getByLabel(/^权限模式/)
+    const sandbox = form.getByLabel(/^沙箱/)
+    await warning.waitFor()
+    await form.getByRole('button', { name: '原生终端' }).click()
+    assert(await warning.isVisible())
+    assert.equal(await summary.count(), 0)
+    await form.getByRole('button', { name: '聊天' }).click()
+    assert.equal(await count('agent.models'), 0)
+    await summary.click()
+    await model.waitFor()
+    assert.deepEqual(await page.evaluate(() => calls.find(c => c[0] === 'agent.models')[1]), { agent: 'pi', cwd: '/other' })
+    assert.equal(await permission.count(), 0)
+    assert.equal(await sandbox.count(), 0)
+    assert.match(await model.locator('option:checked').textContent(), /本机默认 · local\/standard/)
+    assert.deepEqual(await effort.locator('option').allTextContents(), ['本机默认 · low', '关闭 · off', '低 · low', '高 · high'])
+    await effort.selectOption('high')
+    await model.selectOption('local/fast')
+    assert(await effort.isDisabled())
+    assert.equal(await summary.innerText(), '模型与权限 · local/fast')
+    await model.selectOption('other/large')
+    await effort.selectOption('off')
+    assert.equal(await summary.innerText(), '模型与权限 · other/large · off')
+
+    // 双向切换都要清空上一个智能体的参数，尤其不能把沙箱或审批选项传给 Pi。
+    await form.getByRole('button', { name: 'Codex', exact: true }).click()
+    assert.equal(await warning.count(), 0)
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await permission.selectOption('on-request')
+    await sandbox.selectOption('read-only')
+    await form.getByRole('button', { name: 'Pi', exact: true }).click()
+    await warning.waitFor()
+    assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
+    await model.selectOption('other/large')
+    await effort.selectOption('off')
     assert.equal(await count('session.create'), 0)
+    await page.getByRole('button', { name: '创建会话', exact: true }).click()
+    assert.equal(await count('session.create'), 1)
+    const created = await page.evaluate(() => calls.find(c => c[0] === 'session.create')[1])
+    assert.equal(created.agent, 'pi')
+    assert.equal(created.mode, 'chat')
+    assert.deepEqual(created.options, { model: 'other/large', effort: 'off' })
     assert.equal(await count('agent.configure'), 0)
     assert.deepEqual(errors, [])
-    console.log('已验证终端、编辑器、Git 和快捷键偏好与分类恢复，以及跨主机智能体预选')
+    console.log('已验证终端、编辑器、Git 和快捷键偏好与分类恢复，跨主机智能体预选及 Pi 权限提示、模型和强度切换')
   } finally { await browser.close() }
 }
 

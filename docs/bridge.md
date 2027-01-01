@@ -23,7 +23,8 @@ async function init():Promise<void>
 async function setup(password:string, name:string, token?:string, username?:string):Promise<void>
 async function login(password:string, name:string, code?:string, username?:string):Promise<void>
 function createUser(username:string, password:string):Promise<void>
-function modifyUser(id:string, op:'enable'|'disable'|'logout'|'reset', password?:string):Promise<void>
+function modifyUser(user:Account, op:'enable'|'disable'|'logout'|'reset', password?:string):Promise<void>
+function changeUsername(currentPassword:string, username:string, previous:string):Promise<void>
 function changePassword(currentPassword:string, password:string):Promise<void>
 function logoutDevice(id:string):Promise<void>
 function savePolicy(policy:Policy, previous:Policy):Promise<void>
@@ -62,7 +63,9 @@ async function cached<T=any>(key:string):Promise<T|null>
 
 管理员浏览器无需授权。状态为 `unverified` 的管理员浏览器须重新登录并完成双重验证。普通账号的浏览器处于 `pending` 时可用 `approve` 授权。新授权按站点默认值传入 `state.policy.grantHours`。调整已有授权时传 `replace=true`，`hours=-1` 可保留原截止时间。仅当站点允许长期授权时才能传 `0`。
 
-`state.site` 公开可读，`policy`、`deployment` 和 `accounts` 仅管理员可见。`savePolicy` 同时提交新值和编辑前的完整策略，服务端发现冲突时需重新载入。`modifyUser` 只接受普通账号 ID，重置密码时传新密码。`logoutDevice` 仅退出当前账号的其他浏览器，保留主机授权。
+`changeUsername` 仅修改当前已授权账号的用户名。传入当前密码、新用户名和开始编辑时的用户名 `previous`。改名保留账号 ID、已有登录及授权，取消尚未完成的验证器绑定或更换。若其他设备已经改名，需重新核对最新用户名。
+
+`state.site` 公开可读，`policy`、`deployment` 和 `accounts` 仅管理员可见。`savePolicy` 同时提交新值和编辑前的完整策略，服务端发现冲突时需重新载入。`modifyUser` 传入管理员确认时的普通账号对象，服务端会核对账号 ID 和原用户名，重置密码时另传新密码。`logoutDevice` 仅退出当前账号的其他浏览器，保留主机授权。
 
 `updatePreferences` 只传当前账号 ID 和改动的[账号偏好](workbench.md#偏好设置)。`push` 按浏览器单独保存订阅。免打扰时段从 `quiet.start` 开始，到 `quiet.end` 恢复推送，两者均为本地零点起的分钟数，支持跨午夜。`offset` 为保存时本地相对 UTC 的分钟偏移，东八区为 480。开启 `silent` 后，Service Worker 在显示通知时请求静音。旧版服务端未返回 `pushSilent` 时仅提供事件选择。
 

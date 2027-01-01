@@ -10,17 +10,53 @@ pub(super) fn password_for(store: &Store, account: &str) -> Result<String> {
         })?)
 }
 
-pub(super) async fn change_password(app: &App, hash: &str, input: &Value) -> Result<()> {
-    let (account, encoded) = {
+async fn verify_current_password(app: &App, hash: &str, input: &Value) -> Result<(User, String)> {
+    let (user, encoded) = {
         let mut store = app.lock();
         let user = store.user(hash)?;
         ensure!(user.trusted, "请先完成验证和授权");
-        store.attempt(format!("change-password:{}", user.account_id), 10)?;
+        store.attempt(format!("change-account:{}", user.account_id), 10)?;
         let encoded = password_for(&store, &user.account_id)?;
-        (user.account_id, encoded)
+        (user, encoded)
     };
     let proof = json!({"password": field(input, "currentPassword")?});
-    let previous = password_hash(&proof, Some(encoded)).await?;
+    Ok((user, password_hash(&proof, Some(encoded)).await?))
+}
+
+pub(super) async fn change_username(app: &App, hash: &str, input: &Value) -> Result<()> {
+    let name = username(input)?;
+    let (user, previous) = verify_current_password(app, hash, input).await?;
+    let mut store = app.lock();
+    ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
+    let current = store.user(hash)?;
+    ensure!(
+        current.trusted && current.account_id == user.account_id,
+        "请重新登录"
+    );
+    ensure!(
+        user.username == current.username
+            && input.get("previous").is_none_or(|v| v == &current.username),
+        "用户名已更改，请刷新后重试"
+    );
+    ensure!(name != current.username, "新用户名与当前用户名相同");
+    ensure!(
+        previous == password_for(&store, &user.account_id)?,
+        "密码已更改，请重试"
+    );
+    // Invalidate logins in progress under the old name, retaining existing sessions and grants.
+    let changed = store.db.execute(
+        "UPDATE OR IGNORE users SET username=?,auth_version=auth_version+1 WHERE id=?",
+        params![name, user.account_id],
+    )?;
+    ensure!(changed == 1, "用户名已存在");
+    store.two_factor.cancel_account(&user.account_id);
+    store.notify_browsers(None);
+    Ok(())
+}
+
+pub(super) async fn change_password(app: &App, hash: &str, input: &Value) -> Result<()> {
+    let (user, previous) = verify_current_password(app, hash, input).await?;
+    let account = user.account_id;
     let new = password_hash(input, None).await?;
     let mut store = app.lock();
     ensure!(!app.updates.restarting(), "正在重启服务端，请稍后再试");
@@ -44,6 +80,10 @@ pub(super) async fn change_password(app: &App, hash: &str, input: &Value) -> Res
 
 pub(super) async fn manage_user(app: &App, hash: &str, input: &Value) -> Result<()> {
     let target = field(input, "id")?;
+    let previous = input
+        .get("previous")
+        .map(|_| field(input, "previous"))
+        .transpose()?;
     let op = field(input, "op")?;
     ensure!(
         matches!(op, "disable" | "enable" | "logout" | "reset"),
@@ -68,13 +108,15 @@ pub(super) async fn manage_user(app: &App, hash: &str, input: &Value) -> Result<
         _ => None,
     };
     let tx = store.db.transaction()?;
-    // Invalidate authentication attempts that started before this change.
+    // A member may have renamed their account while the admin was confirming.
+    // Older clients send only the account ID.
     let changed = tx.execute(
         "UPDATE users SET disabled=coalesce(?1,disabled),password=coalesce(?2,password),
-         auth_version=auth_version+1 WHERE admin=0 AND id=?3 AND (?1 IS NULL OR disabled<>?1)",
-        params![disabled, password, target],
+         auth_version=auth_version+1 WHERE admin=0 AND id=?3 AND (?1 IS NULL OR disabled<>?1)
+         AND (?4 IS NULL OR username=?4)",
+        params![disabled, password, target, previous],
     )?;
-    ensure!(changed == 1, "仅可操作普通账号，请刷新后重试");
+    ensure!(changed == 1, "请刷新后重新核对普通账号的信息");
     tx.execute(
         "DELETE FROM logins WHERE browser IN (SELECT id FROM devices WHERE user_id=?)",
         [target],

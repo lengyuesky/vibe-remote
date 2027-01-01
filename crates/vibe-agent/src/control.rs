@@ -164,7 +164,7 @@ impl Session {
         let reset_model = next.model.is_empty() && !self.options.model.is_empty();
         match self.agent.as_str() {
             "claude" => reset_model,
-            "codex" => {
+            "codex" | "pi" => {
                 reset_model
                     || (next.effort.is_empty()
                         && (!self.options.effort.is_empty()
@@ -174,7 +174,7 @@ impl Session {
         }
     }
     fn resolve_defaults(&mut self, next: &Options, catalog: Option<&ModelCatalog>) -> Result<()> {
-        // 恢复会话时两种 CLI 都可能沿用上一次指定的模型。Claude 会自行重新计算强度。
+        // 恢复会话时 CLI 可能沿用上一次指定的模型。Claude 会自行重新计算强度。
         if self.needs_defaults(next) {
             let catalog = catalog.context("会话设置已变化，请刷新后重试")?;
             let model = if next.model.is_empty() {
@@ -187,7 +187,7 @@ impl Session {
             };
             let info = catalog.models.iter().find(|m| m.model == model);
             let levels = info.and_then(|i| i.efforts.as_ref());
-            let effort = if self.agent == "codex"
+            let effort = if matches!(self.agent.as_str(), "codex" | "pi")
                 && next.effort.is_empty()
                 && !levels.is_some_and(Vec::is_empty)
             {
@@ -254,6 +254,12 @@ impl Session {
                         && values.iter().all(|s| !s.trim().is_empty()),
                     "请核对问题答案"
                 );
+                if self.agent == "pi" && !question.options.is_empty() {
+                    ensure!(
+                        question.options.contains(&values[0]),
+                        "请从 Pi 扩展提供的选项中选择"
+                    );
+                }
                 reply.answers.insert(question.id.clone(), values);
             }
         }

@@ -8,7 +8,6 @@ export const statusLabel: Record<Session['status'], string> = {
   idle: '空闲', running: '运行中', approval: '等待审批', question: '等待回答',
   error: '出错', interrupted: '已中断', ended: '已结束',
 }
-export const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', shell: 'Shell' }
 export function canChange(s: Session) {
   return !['running', 'approval', 'question'].includes(s.status)
 }

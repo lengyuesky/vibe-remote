@@ -13,6 +13,7 @@ use tokio::{
 use vibe_agent_api::*;
 use vibe_agent_claude::Claude;
 use vibe_agent_codex::Codex;
+use vibe_agent_pi::Pi;
 use vibe_terminal::{Output as TermEvent, Terminal};
 
 pub(crate) enum Process {
@@ -137,7 +138,7 @@ impl Driver {
                 if !ready {
                     for event in &self.output.events {
                         match event {
-                            Event::Ready(_) => {
+                            Event::Ready(_) | Event::ReadyWithoutSession => {
                                 ready = true;
                                 input_ready = true;
                             }
@@ -209,7 +210,7 @@ impl Session {
         fork: Option<String>,
     ) -> Result<()> {
         ensure!(
-            matches!(self.agent.as_str(), "codex" | "claude") && self.mode == "chat",
+            matches!(self.agent.as_str(), "codex" | "claude" | "pi") && self.mode == "chat",
             "当前 Agent 仅支持终端"
         );
         ensure!(self.process.is_none(), "该会话已有进程");
@@ -230,6 +231,7 @@ impl Session {
         let adapter: Box<dyn Adapter> = match self.agent.as_str() {
             "codex" => Box::new(Codex::new(launch.clone())),
             "claude" => Box::new(Claude::new(&launch, self.claude_fork.clone())),
+            "pi" => Box::new(Pi::new(&launch)),
             _ => bail!("未安装此适配器"),
         };
         let mut command = adapter.start(&launch)?;
@@ -284,6 +286,14 @@ impl Session {
         let options = self.turn_options();
         let mut native_id = self.native_id.clone();
         match self.agent.as_str() {
+            "pi" if ctx.supports("pi", "resume") => {
+                args = vibe_agent_pi::args(&cwd, &options, native_id.as_deref(), false)?;
+                if native_id.is_none() {
+                    let sid = id();
+                    args.extend(["--session-id".into(), sid.clone()]);
+                    native_id = Some(sid);
+                }
+            }
             "codex" => {
                 for (key, value) in [
                     ("--model", &options.model),
@@ -370,7 +380,7 @@ impl Session {
     fn apply_event(&mut self, ctx: &Context, event: Event) -> Result<()> {
         self.updated_at = now();
         match event {
-            Event::InputReady => return Ok(()),
+            Event::InputReady | Event::ReadyWithoutSession => return Ok(()),
             Event::Ready(id) => {
                 self.native_id = Some(id);
                 self.claude_fork = None;

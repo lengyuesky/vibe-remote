@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Copy, LoaderCircle, ShieldCheck } from 'lucide-vue-next'
 import { QrcodeSvg } from 'qrcode.vue'
 import { disableTwoFactor, enableTwoFactor, finishTwoFactor, startReplacement, startTwoFactor, state } from '../bridge'
@@ -18,6 +18,16 @@ const binding = ref<Awaited<ReturnType<typeof startTwoFactor>>>()
 const recoveryCodes = ref<string[]>([])
 const busy = ref(false)
 const error = ref('')
+
+// 改名后服务端会作废尚未确认的二维码。已经生成的恢复码仍须留给用户保存。
+let bindingUser = ''
+watch([() => state.username, step, busy], ([name, current, pending]) => {
+  if (pending || current !== 'bind' || name === bindingUser) return
+  binding.value = undefined
+  password.value = code.value = ''
+  step.value = replacing ? 'replace' : 'start'
+  error.value = '用户名已更改，请重新开始绑定。'
+})
 
 function close() {
   password.value = code.value = error.value = ''
@@ -40,6 +50,7 @@ async function submit() {
   error.value = ''
   try {
     if (step.value === 'start' || step.value === 'replace') {
+      bindingUser = state.username
       binding.value = step.value === 'replace'
         ? await startReplacement(password.value, code.value.trim())
         : await startTwoFactor(password.value)

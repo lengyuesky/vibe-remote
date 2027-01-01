@@ -402,11 +402,14 @@ async function saveSettings(action: string, body: unknown) {
 export function createUser(username: string, password: string) {
   return saveSettings('create-user', { username, password })
 }
-export function modifyUser(id: string, op: 'enable' | 'disable' | 'logout' | 'reset', password?: string) {
-  return saveSettings('manage-user', { id, op, password })
+export function modifyUser(user: Account, op: 'enable' | 'disable' | 'logout' | 'reset', password?: string) {
+  return saveSettings('manage-user', { id: user.id, previous: user.username, op, password })
 }
 export function changePassword(currentPassword: string, password: string) {
   return saveSettings('change-password', { currentPassword, password })
+}
+export function changeUsername(currentPassword: string, username: string, previous: string) {
+  return saveSettings('change-username', { currentPassword, username, previous })
 }
 export function logoutDevice(id: string) {
   return saveSettings('logout-device', { id })
@@ -481,7 +484,7 @@ export async function approve(id: string, hostIds: string[], hours = 0, replace 
     const signature = await sign(['vibe-grant-v1', host, key, id, browser.key, browser.signer, expires].join('|'))
     return { host, signature }
   }))
-  await api('approve', { id, grants, expires, replace })
+  await api('approve', { id, grants, expires, replace, previous: browser.username })
   await refresh()
 }
 export async function revoke(id: string) {

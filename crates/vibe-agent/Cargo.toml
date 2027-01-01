@@ -16,4 +16,5 @@ vibe-terminal.workspace = true
 vibe-agent-api = {path = "../vibe-agent-api"}
 vibe-agent-codex = {path = "../vibe-agent-codex"}
 vibe-agent-claude = {path = "../vibe-agent-claude"}
+vibe-agent-pi = {path = "../vibe-agent-pi"}
 tempfile = "3"

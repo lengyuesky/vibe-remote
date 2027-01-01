@@ -26,6 +26,17 @@
 
 原生能力以当前主机检测结果为准。接入端读取版本、帮助以及本机 Codex 临时导出的协议声明。手动重新检测会重查全部接口。当前结构化适配按等级 2 报告，等级 1 提供终端，等级 0 表示程序不可用。模型、Skills、MCP 和命令清单来自运行时实际返回的字段。原生回退仅影响对话，磁盘变化请在 Git 页核对。
 
+### Pi
+
+先在开发主机运行 `pi` 并确认能正常对话，再到「偏好设置 → 智能体」点「重新检测」。在「新建会话」里选择 Pi，也可在「偏好设置 → 通用」里将它设为默认智能体。若只能选择「原生终端」，请核对接入端使用的 PATH 和 Pi 版本。接入端确认 RPC 和会话接口可用后才开放聊天。
+
+**Pi 默认按主机当前用户的权限执行命令和修改文件，不逐次请求审批。** 请先核对项目和本机扩展。网页可以处理扩展主动发出的确认、选择和文本输入请求。需要完整交互界面时请使用原生终端。
+
+- **聊天**　每个活动聊天独立启动 `pi --mode rpc`，通过标准输入输出收发消息。支持流式回复、图片、停止任务和压缩上下文。任务运行中发送的新消息排入下一轮。模型和思考强度通过 `--model`、`--thinking` 传给当前进程。
+- **历史**　在「原生会话历史」中选择 Pi。接入端只读检索原生 JSONL 文件，默认位于 `~/.pi/agent/sessions`，也会读取 `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` 及设置中的 `sessionDir`。项目自定义的目录需先信任项目，再按「当前项目」查找。打开时只显示当前分支的最近消息。管理员可在「主机管理」关闭「发现 Pi 历史」，保留原生文件和已经导入的会话。
+- **续聊与复制**　Pi 无法可靠报告其他进程是否还在写入同一会话。**续聊或复制前，请先退出使用这条记录的其他 Pi 进程。** 接入端核对完整会话 ID 和工作目录，用 `--session` 指定原文件。支持 `--fork` 的版本可从已保存的记录创建独立副本。
+- **切换终端**　已有记录通过 `--session` 恢复。支持恢复的新建终端通过 `--session-id` 指定会话 ID。请先完成一轮对话并确认 Pi 已保存记录，再结束终端切回聊天。
+
 ## 状态和容量
 
 - 每次接管或释放控制权都会更新 `epoch`。断开连接时只收回控制权，原生进程与审批按 CLI 的取消和超时规则继续。接入端重启时会清除旧审批、进程和控制权，将仍在执行或有排队消息的记录标为中断。原有队列保留供用户核对。
@@ -70,15 +81,15 @@ type History = {
   nativeId: string, agent: string, title: string, cwd: string,
   updatedAt: number, active: boolean, sessionId?: string, attachable?: boolean
 }
-type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,claudeHistory:boolean}
+type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,claudeHistory:boolean,piHistory?:boolean}
 ~~~
 
 ## 方法
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、shell 或主机登记的名称 |
-| agent.models | {agent,cwd?} | ModelCatalog，支持 codex 和 claude。传入的 cwd 必须是已信任目录 |
+| agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、pi、shell 或主机登记的名称 |
+| agent.models | {agent,cwd?} | ModelCatalog，支持 codex、claude 和 pi。传入的 cwd 必须是已信任目录 |
 | agent.settings | {} | Settings |
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
@@ -101,15 +112,15 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | terminal.input | {id,epoch,data:string} | {ok:true}，原始终端字符串 |
 | terminal.resize | {id,epoch,rows:number,cols:number} | {ok:true} |
 | history.list | {cwd?,agent?,refresh?:boolean} | History[] |
-| history.open | {agent,nativeId} | Session，仅加载历史并建立索引，发送后恢复 |
+| history.open | {agent,nativeId,cwd?} | Session，仅加载历史并建立索引，发送后恢复。建议传入列表中对应的 cwd，以便查找项目自定义的 Pi 历史目录 |
 | history.attach | {agent,nativeId} | Session，仅 attachable 的原生活跃后台会话 |
 | history.delete | {agent,nativeId,confirm:true} | {ok:true}，仅支持明确可删除的非活跃原生历史 |
 
-Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
+Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。Pi 的 permission 和 sandbox 必须省略或留空。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
 
-`agent.models` 由主机按需查询，不传目录时只查询用户级配置。Codex 合并 `config/read` 中的当前模型、同一服务商的配置档案与 `model/list` 返回的可见模型。Claude Code 用独立的非持久进程读取 `initialize` 和 `get_settings` 返回的模型。仅返回模型名、强度选项和默认值。`efforts` 为 null 表示 CLI 未报告支持范围，空数组表示该模型不支持调节强度。
+`agent.models` 由主机按需查询，不传目录时只查询用户级配置。Codex 合并 `config/read` 中的当前模型、同一服务商的配置档案与 `model/list` 返回的可见模型。Claude Code 用独立的非持久进程读取 `initialize` 和 `get_settings` 返回的模型。Pi 通过独立的离线 RPC 进程读取可用模型和当前模型的思考强度选项，查询时禁用扩展、MCP 和会话保存。模型列表只返回模型名、强度选项和默认值。`efforts` 为 null 表示 CLI 未报告支持范围，空数组表示该模型不支持调节强度。
 
-已有原生记录可能沿用上一轮参数。清空显式选项时，接入端按需读取本机默认值用于续聊。如果无法确定需要恢复的值，保留原设置并提示手动选择。更改权限、沙箱或 Claude Code 选项前，需要等当前任务、后台任务和队列全部结束。
+已有原生记录可能沿用上一轮参数。清空显式选项时，接入端按需读取本机默认值用于续聊。如果无法确定需要恢复的值，保留原设置并提示手动选择。更改权限、沙箱、Claude Code 或 Pi 的会话选项前，需要等当前任务、后台任务和队列全部结束。
 
 ## 广播事件
 

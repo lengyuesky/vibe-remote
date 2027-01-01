@@ -56,7 +56,7 @@ function record(event: KeyboardEvent, key: Binding) {
         <div class="row spread"><strong>新建会话</strong><span class="chip">当前账号</span></div>
         <label class="field">默认选择的智能体
           <select class="control" v-model="prefs.defaultAgent">
-            <option value="auto">自动选择可用智能体</option><option value="codex">Codex</option><option value="claude">Claude Code</option>
+            <option value="auto">自动选择可用智能体</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="pi">Pi</option>
           </select>
         </label>
         <p class="muted small">仅预选主机上可用的智能体。模型、思考强度和权限默认沿用智能体的原生设置。</p>

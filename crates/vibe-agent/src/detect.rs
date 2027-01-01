@@ -16,6 +16,7 @@ pub fn programs(shell: bool, mut custom: BTreeMap<String, String>) -> BTreeMap<S
     custom
         .entry("claude".into())
         .or_insert_with(|| "claude".into());
+    custom.entry("pi".into()).or_insert_with(|| "pi".into());
     if shell {
         custom.entry("shell".into()).or_insert_with(|| {
             if cfg!(windows) {
@@ -131,11 +132,18 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
     let name = match id {
         "codex" => "Codex",
         "claude" => "Claude Code",
+        "pi" => "Pi",
         "shell" => "Shell",
         other => other,
     };
-    let builtin = matches!(id, "codex" | "claude");
-    let (version, help) = if builtin {
+    let builtin = matches!(id, "codex" | "claude" | "pi");
+    let (version, help) = if id == "pi" {
+        let (version, help) = tokio::join!(
+            probe_cli(program, "--version", None),
+            vibe_agent_pi::help(program)
+        );
+        (version.ok(), help.ok())
+    } else if builtin {
         let (version, help) = tokio::join!(
             probe_cli(program, "--version", None),
             probe_cli(program, "--help", None)
@@ -165,6 +173,15 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
         caps.push("terminal");
         let help = help.as_deref().unwrap_or_default();
         match id {
+            "pi" if vibe_agent_pi::supports_rpc(help) => {
+                level = 2;
+                caps.extend([
+                    "chat", "stream", "history", "resume", "images", "queue", "compact",
+                ]);
+                if help.contains("--fork ") {
+                    caps.push("fork");
+                }
+            }
             "codex" if help.contains("app-server") => {
                 if let Some(verified) = codex_caps(program).await {
                     if verified.contains(&"chat") {
@@ -198,6 +215,8 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
     let mut info = json!({"id":id,"name":name,"version":version,"available":available,"level":level,"capabilities":caps});
     if !available {
         info["error"] = json!("当前主机找不到此程序，请检查安装和 PATH");
+    } else if id == "pi" && level == 1 {
+        info["error"] = json!("未能确认 Pi 的 RPC 和会话接口，请更新 Pi 或使用原生终端");
     } else if builtin && level == 1 {
         info["error"] = json!("未能确认此版本的聊天与审批接口，请使用原生终端或重新检测");
     } else if builtin && !caps.contains(&"resume") {

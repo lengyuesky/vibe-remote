@@ -9,14 +9,15 @@ import AgentStatus from './AgentStatus.vue'
 import UpdatePanel from './UpdatePanel.vue'
 
 const props = defineProps<{ id: string; management?: boolean }>()
-const defaults: Settings = { idleMinutes: 30, maxParallel: 8, codexHistory: true, claudeHistory: true }
+const defaults: Settings = { idleMinutes: 30, maxParallel: 8, codexHistory: true, claudeHistory: true, piHistory: true }
 const keys = Object.keys(defaults) as (keyof Settings)[]
 const info = ref<HostInfo>()
 const base = ref<Settings>()
 const settings = ref<Settings>()
 const busy = ref(false)
 const loading = ref(false)
-const changes = computed(() => keys.filter(k => settings.value?.[k] !== base.value?.[k]))
+const supported = computed(() => keys.filter(k => base.value?.[k] !== undefined))
+const changes = computed(() => supported.value.filter(k => settings.value?.[k] !== base.value?.[k]))
 const dirty = computed(() => changes.value.length > 0)
 defineExpose({ dirty, busy })
 let sequence = 0
@@ -48,10 +49,11 @@ function changedSettings() {
 }
 async function configure(reset = false) {
   if (busy.value || loading.value || !state.admin || !settings.value || !online(props.id)) return
-  if (reset && !confirm('将这台主机的空闲回收时间恢复为 30 分钟、并发上限恢复为 8，并开启 Codex 和 Claude Code 历史发现？')) return
+  if (reset && !confirm('将这台主机的空闲回收时间恢复为 30 分钟、并发上限恢复为 8，并开启所有支持的智能体历史发现？')) return
   busy.value = true
   try {
-    setSettings(await rpc<Settings>(props.id, 'agent.configure', reset ? defaults : changedSettings()))
+    const patch = reset ? Object.fromEntries(supported.value.map(k => [k, defaults[k]])) : changedSettings()
+    setSettings(await rpc<Settings>(props.id, 'agent.configure', patch))
     alertUser(reset ? '已恢复主机默认设置' : '已保存主机设置')
     metrics().catch(report)
   } catch (err) { report(err) }
@@ -87,6 +89,7 @@ watch(() => online(props.id), ready => { if (ready) load() }, { immediate: true 
         <div class="row wrap">
           <label class="check"><input type="checkbox" v-model="settings.codexHistory" />发现 Codex 历史</label>
           <label class="check"><input type="checkbox" v-model="settings.claudeHistory" />发现 Claude 历史</label>
+          <label class="check" v-if="base?.piHistory !== undefined"><input type="checkbox" v-model="settings.piHistory" />发现 Pi 历史</label>
         </div>
         <p class="small muted">仅在授权目录内查找历史。关闭后保留原生记录和已导入的会话。</p>
         <div v-if="state.admin" class="row spread wrap">
