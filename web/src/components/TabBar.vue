@@ -3,7 +3,7 @@ import { nextTick, ref, watch } from 'vue'
 import { Columns2, Ellipsis, FileCode, GitCompareArrows, List, Maximize2, Minimize2, Plus, Rows2, X } from 'lucide-vue-next'
 import { activate, close, create, moveTab, split, view, type Tab } from '../bench'
 import { online, session } from '../catalog'
-import { touch } from '../ui'
+import { prefs, touch } from '../ui'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
 const menu = ref<Tab>()
@@ -28,7 +28,9 @@ function shiftTab(tab: Tab, direction: number) {
 }
 watch(() => view.focus, scrollToFocus, { immediate: true })
 function closeOthers(tab: Tab) {
-  for (const t of [...view.tabs]) if (t.key !== tab.key) close(t)
+  const others = view.tabs.filter(t => t.key !== tab.key)
+  if (prefs.confirmClose && !confirm('关闭其他 ' + others.length + ' 个标签？正在运行的任务将继续。')) return
+  for (const t of others) close(t, true)
   menu.value = undefined
 }
 function splitTab(tab: Tab) {
@@ -96,6 +98,7 @@ function splitTab(tab: Tab) {
 .tools { gap: 0; margin: 4px 5px; }
 .plus { margin: auto 5px; }
 .tab-entry [aria-current="true"] { background: var(--hover); color: var(--accent); }
+html[data-density=compact]:not([data-touch]) .tabs { height: 35px; }
 html[data-touch] .tabs { height: 46px; -webkit-touch-callout: none; user-select: none; }
 html[data-touch] .tab { min-width: 130px; padding-right: 0; }
 html[data-touch] .target { font-size: 14px; }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronRight, Copy, Globe, Laptop, Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import { approve, refresh, rename, revoke, state } from '../bridge'
 import { hosts, pendingHosts, requests } from '../catalog'
@@ -12,12 +12,33 @@ const selected = ref<string[]>([])
 const hours = ref(0)
 const busy = ref(false)
 const editing = ref(false)
+const permanent = computed(() => state.policy?.allowPermanent !== false)
+const defaultHours = computed(() => state.policy?.grantHours ?? 0)
+const durations = computed(() => {
+  const choices = new Set([1, 24, 168, defaultHours.value])
+  if (permanent.value) choices.add(0)
+  return [...choices].sort((a, b) => a - b)
+})
+function durationLabel(value: number) {
+  const label = value === 0 ? '长期有效' : value === 168 ? '7 天' : value + ' 小时'
+  return state.policy && value === defaultHours.value ? label + '（默认）' : label
+}
+// 授权面板打开时，站点策略或账号状态也可能在其他设备上修改。
+watch(durations, choices => {
+  if (hours.value !== -1 && !choices.includes(hours.value)) hours.value = defaultHours.value
+})
+watch(() => state.browsers, browsers => {
+  const target = browsers.find(b => b.id === authorizing.value)
+  if (!target || target.disabled || (target.status === 'trusted') !== editing.value) authorizing.value = ''
+})
 function expand(id: string) { expanded.value = expanded.value === id ? '' : id }
 function beginApproval(id: string) {
   const browser = state.browsers.find(b => b.id === id)
-  selected.value = [...(browser?.hosts || [])]
-  editing.value = browser?.status === 'trusted'
-  hours.value = browser?.expires ? -1 : 0
+  if (!browser || browser.disabled) return
+  selected.value = [...browser.hosts]
+  editing.value = browser.status === 'trusted'
+  // 新授权采用站点默认值，调整已有授权时优先保留原截止时间。
+  hours.value = editing.value && browser.expires ? -1 : editing.value && permanent.value ? 0 : defaultHours.value
   authorizing.value = authorizing.value === id ? '' : id
   if (authorizing.value && editing.value) {
     nextTick(() => document.getElementById('edit-grant')?.scrollIntoView({ block: 'nearest' }))
@@ -37,6 +58,7 @@ function remove(id: string, name: string) {
   if (confirm('撤销“' + name + '”的访问权限并断开连接？')) run(() => revoke(id))
 }
 function confirmBrowser(id: string) {
+  if (!state.admin || state.browsers.find(b => b.id === id)?.disabled || (!permanent.value && hours.value === 0)) return
   run(async () => {
     await approve(id, selected.value, hours.value, editing.value)
     authorizing.value = ''
@@ -57,17 +79,22 @@ function confirmBrowser(id: string) {
       <strong v-if="authorizing && editing" class="row">调整主机授权</strong>
       <strong v-else-if="requests.length" class="row warning"><ShieldAlert />等待授权的浏览器</strong>
       <div class="box stack" v-for="b in state.browsers.filter(b => !b.admin && (b.status === 'pending' || b.id === authorizing))" :key="b.id">
-        <div class="row"><Globe /><strong class="grow ellipsis">{{ b.name }}</strong><button v-if="b.status === 'pending'" class="btn small danger" :disabled="busy" @click="remove(b.id,b.name)">拒绝</button><button class="btn small" @click="beginApproval(b.id)">{{ authorizing === b.id ? '收起' : '核对指纹' }}</button></div>
+        <div class="row"><Globe /><strong class="grow ellipsis">{{ b.name }}</strong><button v-if="b.status === 'pending'" class="btn small danger" :disabled="busy" @click="remove(b.id,b.name)">拒绝</button><button class="btn small" :disabled="busy || b.disabled" @click="beginApproval(b.id)">{{ authorizing === b.id ? '收起' : '核对指纹' }}</button></div>
         <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}</span>
-        <template v-if="authorizing === b.id">
+        <span v-if="b.disabled" class="small warning">账号已停用，暂时无法授权。</span>
+        <template v-else-if="authorizing === b.id">
           <p id="edit-grant" class="small muted">{{ b.status === 'pending' ? '与新浏览器显示的指纹核对一致后，选择允许访问的主机。' : '保存后该浏览器会重新连接，只能访问选中的主机。' }}</p>
           <code class="accent">{{ b.fingerprint }}</code>
           <div>
             <label v-for="h in hosts" :key="h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
             <span v-if="!hosts.length" class="muted">请先添加一台主机。</span>
           </div>
+          <p class="small muted" v-if="editing && !b.expires && !permanent">现有长期授权仍然有效。重新授权时需设置有效期。</p>
           <div class="row">
-            <select class="control grow" aria-label="有效期" v-model.number="hours"><option v-if="b.expires" :value="-1">至 {{ date(b.expires) }}</option><option :value="0">长期有效</option><option :value="1">1 小时</option><option :value="24">24 小时</option><option :value="168">7 天</option></select>
+            <select class="control grow" aria-label="有效期" v-model.number="hours" :disabled="busy">
+              <option v-if="editing && b.expires" :value="-1">至 {{ date(b.expires) }}</option>
+              <option v-for="duration of durations" :value="duration" :key="duration">{{ durationLabel(duration) }}</option>
+            </select>
             <button class="btn primary" :disabled="busy || !selected.length || !state.connected" @click="confirmBrowser(b.id)"><Check />确认授权</button>
           </div>
         </template>
@@ -105,13 +132,14 @@ function confirmBrowser(id: string) {
         </template>
       </div>
       <span v-if="b.username" class="small muted">所属账号 · {{ b.username }}{{ b.admin ? ' · 管理员' : '' }}</span>
+      <span v-if="b.disabled" class="small warning">账号已停用，主机授权已暂停。</span>
       <span v-if="b.status === 'unverified'" class="small warning">尚未完成双重验证，请在该浏览器重新登录。</span>
       <div v-if="expanded === b.id" class="stack small muted">
         <div class="row"><code class="grow">{{ b.fingerprint }}</code><button class="icon" title="复制指纹" @click="copyText(b.fingerprint)"><Copy /></button></div>
         <span v-if="b.admin && b.status === 'trusted'">可管理所有主机</span>
         <span v-else-if="!b.admin && b.hosts?.length">已授权 {{ b.hosts.map(id => hosts.find(h => h.id === id)?.name || id).join('、') }}</span>
         <span>{{ date(b.created) }} 添加<template v-if="!b.admin"> · {{ b.expires ? '授权至 ' + date(b.expires) : '长期有效' }}</template></span>
-        <button v-if="state.admin && !b.admin && b.status === 'trusted' && b.id !== state.id" class="btn small" :disabled="busy || !state.connected" @click="beginApproval(b.id)">调整主机授权</button>
+        <button v-if="state.admin && !b.admin && b.status === 'trusted' && b.id !== state.id" class="btn small" :disabled="busy || !state.connected || b.disabled" @click="beginApproval(b.id)">调整主机授权</button>
       </div>
     </div>
     <div v-if="!state.browsers.some(b => b.id === state.id)" class="box stack"><span class="row"><Globe />当前浏览器</span><code>{{ state.fingerprint }}</code></div>

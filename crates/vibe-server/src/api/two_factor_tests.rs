@@ -1,76 +1,6 @@
-use super::*;
-use crate::push::Push;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use super::{test_support::*, *};
+use p256::ecdsa::SigningKey;
 use totp_rs::Totp;
-use vibe_protocol::update::Updater;
-
-fn open(dir: &Path) -> Result<(App, Option<String>)> {
-    let (store, setup) = Store::new(dir)?;
-    let app = App {
-        origin: "https://test.invalid".into(),
-        store: Arc::new(Mutex::new(store)),
-        push: Arc::new(Push::open(dir, "mailto:test@example.invalid".into())?),
-        updates: Updater::new(dir, "vibe-server", Default::default())?,
-    };
-    Ok((app, setup))
-}
-
-// Use the same challenge and device proof as a browser, entirely in a temporary store.
-async fn sign_in(
-    app: &App,
-    device: &SigningKey,
-    password: &str,
-    setup_token: Option<&str>,
-    code: &str,
-) -> Result<HeaderMap> {
-    sign_in_as(app, "admin", device, password, setup_token, code).await
-}
-
-async fn sign_in_as(
-    app: &App,
-    username: &str,
-    device: &SigningKey,
-    password: &str,
-    setup_token: Option<&str>,
-    code: &str,
-) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    let challenge = dispatch(app, "challenge", &headers, json!({})).await?.0;
-    let nonce = field(&challenge, "nonce")?;
-    let signer = B64.encode(device.verifying_key().to_encoded_point(false).as_bytes());
-    let key = digest(&signer);
-    let proof: Signature = device.sign(format!("vibe-login-v1|{nonce}|{key}").as_bytes());
-    let action = if setup_token.is_some() {
-        "setup"
-    } else {
-        "login"
-    };
-    let body = json!({
-        "username": username, "name": "test", "nonce": nonce, "signer": signer, "key": key,
-        "proof": B64.encode(proof.to_bytes()), "password": password, "token": setup_token, "code": code,
-    });
-    let (_, cookie) = dispatch(app, action, &headers, body).await?;
-    headers.insert(
-        header::COOKIE,
-        format!("vibe={}", cookie.context("login")?).parse()?,
-    );
-    Ok(headers)
-}
-
-async fn create_member(app: &App, session: &HeaderMap, password: &str) -> Result<()> {
-    dispatch(
-        app,
-        "create-user",
-        session,
-        json!({"username":"member", "password":password}),
-    )
-    .await?;
-    Ok(())
-}
 
 #[tokio::test]
 async fn custom_administrator_keeps_site_initialized_after_restart() -> Result<()> {
@@ -211,21 +141,6 @@ async fn accounts_do_not_share_browser_identity_or_device_privileges() -> Result
     assert!(app.lock().user(&session(&admin)).is_err());
     assert!(app.lock().user(&session(&second))?.admin);
     Ok(())
-}
-
-async fn start_binding(app: &App, login: &HeaderMap, password: &str) -> Result<Totp> {
-    let binding = dispatch(app, "2fa-start", login, json!({"password":password}))
-        .await?
-        .0;
-    Ok(Totp::from_url(field(&binding, "uri")?)?)
-}
-
-async fn enable_binding(app: &App, login: &HeaderMap, totp: &Totp) -> Result<Vec<String>> {
-    let code = totp.generate(now() as u64 / 1000).to_string();
-    let enabled = dispatch(app, "2fa-enable", login, json!({"code":code}))
-        .await?
-        .0;
-    Ok(serde_json::from_value(enabled["recoveryCodes"].clone())?)
 }
 
 #[tokio::test]

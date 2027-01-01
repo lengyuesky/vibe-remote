@@ -5,7 +5,7 @@ import { activeHosts, machines, loadProjects } from '../catalog'
 import { openSession, show, switchHost, view } from '../bench'
 import type { Options, Session } from '../groups'
 import { rpc } from '../bridge'
-import { errorText } from '../ui'
+import { errorText, prefs } from '../ui'
 import AgentIcon from './AgentIcon.vue'
 import AgentOptions from './AgentOptions.vue'
 import Modal from './Modal.vue'
@@ -14,8 +14,15 @@ const path = ref(view.cwd)
 const machine = computed(() => machines[hostId.value])
 const project = computed(() => machine.value?.projects.find(p => p.path === path.value))
 const available = computed(() => machine.value?.agents?.filter(a => a.available) || [])
-const agentId = ref('')
-const agent = computed(() => available.value.find(a => a.id === agentId.value))
+const preferredAgent = prefs.defaultAgent
+const selectedAgent = ref('')
+// 自动回退不算手动选择，切换主机或检测完成后仍优先采用首选智能体。
+const agent = computed(() => {
+  const list = available.value
+  return list.find(a => a.id === selectedAgent.value) || list.find(a => a.id === preferredAgent) ||
+    list.find(a => a.capabilities.includes('chat')) || list[0]
+})
+const agentId = computed(() => agent.value?.id || '')
 const canChat = computed(() => !!agent.value?.capabilities.includes('chat'))
 const mode = ref<'chat'|'terminal'>('chat')
 const title = ref('')
@@ -27,7 +34,6 @@ const error = ref('')
 const others = computed(() => machine.value?.sessions.filter(s => s.cwd === path.value && (s.status === 'running' || s.approvals.length > 0)) || [])
 watch(hostId, () => { path.value = machine.value?.projects.find(p => !p.missing)?.path || '' })
 watch([path, hostId], () => { trusted.value = false; error.value = ''; options.value = {} })
-watch(available, list => { if (!agent.value) agentId.value = list.find(a => a.capabilities.includes('chat'))?.id || list[0]?.id || '' }, { immediate: true })
 watch([agentId, canChat], () => { mode.value = canChat.value ? 'chat' : 'terminal'; options.value = {} }, { immediate: true })
 watch(mode, () => { expanded.value = false })
 function addProject() { switchHost(hostId.value); show('project') }
@@ -64,7 +70,7 @@ async function submit() {
         <code v-if="path" class="muted small path">{{ path }}</code>
         <p v-if="others.length" class="note warning"><AlertTriangle />同一目录有 {{ others.length }} 个活动会话。需要隔离改动时，可从 Git 面板创建独立工作树。</p>
         <div class="agents">
-          <button v-for="a of machine?.agents" :key="a.id" class="agent row" :title="a.error || a.version" :disabled="!a.available" type="button" :class="{ active: agentId === a.id }" @click="agentId = a.id">
+          <button v-for="a of machine?.agents" :key="a.id" class="agent row" :title="a.error || a.version" :disabled="!a.available" type="button" :class="{ active: agentId === a.id }" @click="selectedAgent = a.id">
             <AgentIcon :id="a.id" /><span class="grow ellipsis">{{ a.name }}</span><Check v-if="agentId === a.id" /><small v-else-if="!a.available">不可用</small>
           </button>
         </div>

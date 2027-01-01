@@ -1,7 +1,7 @@
 {
   "name": "vibe-remote-desktop",
   "productName": "Vibe Remote",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "start": "cargo run --locked -p vibe-client --features gui",

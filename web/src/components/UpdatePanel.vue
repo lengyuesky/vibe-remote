@@ -34,7 +34,7 @@ async function run(action: 'install' | 'check' | 'auto') {
       <p v-if="update.available && update.note">{{ update.note }}</p>
       <div v-if="update.command" class="row box"><code class="grow">{{ update.command }}</code><button class="icon" title="复制命令" @click="copyText(update.command)"><Copy /></button></div>
       <button v-if="update.available && !update.docker" class="btn primary" :disabled="!ready" @click="run('install')"><Download />安装并重启</button>
-      <label v-if="typeof update.auto === 'boolean'" class="check"><input type="checkbox" :checked="update.auto" :disabled="!ready" @click.prevent="run('auto')" />自动检查新版本</label>
+      <label v-if="(hostId || !state.policy) && typeof update.auto === 'boolean'" class="check"><input type="checkbox" :checked="update.auto" :disabled="!ready" @click.prevent="run('auto')" />自动检查新版本</label>
     </template>
   </div>
 </template>

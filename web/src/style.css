@@ -73,7 +73,7 @@ button { border: 0; background: none; margin: 0; padding: 0; cursor: pointer; bo
 button, a, input, select { touch-action: manipulation; }
 button:disabled { cursor: not-allowed; opacity: .52; }
 @media (prefers-reduced-motion: no-preference) {
-  button, .control, .compose { transition: background-color .14s, color .14s, box-shadow .14s, border-color .14s; }
+  html:not([data-reduce-motion]) :is(button, .control, .compose) { transition: background-color .14s, color .14s, box-shadow .14s, border-color .14s; }
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input, textarea, select { accent-color: var(--accent); }
@@ -204,3 +204,5 @@ html[data-compact] .dialog { max-height: 100%; }
 html[data-compact] .dialog-head, html[data-compact] .dialog-foot { padding: 2px 12px; }
 html[data-compact] .dialog-body { padding: 10px 12px; }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+html[data-reduce-motion] .spin { animation: none; }
+html[data-reduce-motion] :is(.btn, .icon):enabled:active { transform: none; }

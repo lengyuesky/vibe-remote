@@ -7,7 +7,8 @@ import '@xterm/xterm/css/xterm.css'
 import { rpc } from '../bridge'
 import { online } from '../catalog'
 import type { Session } from '../groups'
-import { controls, mobile, prefs, report, theme, touch } from '../ui'
+import { validTerminalFamily } from '../toolPreferences'
+import { controls, copyText, mobile, prefs, report, theme, touch } from '../ui'
 
 const props = defineProps<{
   hostId: string; session: Session; content: string; offset: number; reset: number; active: boolean; loaded: boolean
@@ -15,10 +16,17 @@ const props = defineProps<{
 const container = ref<HTMLElement>()
 const touchKeys = computed(() => mobile.value || touch.value)
 const canWrite = computed(() => online(props.hostId) && props.loaded && controls(props.session) && !['ended', 'interrupted', 'error'].includes(props.session.status))
-const font = computed(() => prefs.terminalFamily.trim() || 'SFMono-Regular, Consolas, Menlo, monospace')
 const palette = computed(() => theme.value === 'dark'
   ? { background: '#15181d', foreground: '#d6dce7', cursor: '#81bfff', selectionBackground: '#354f75' }
   : { background: '#ffffff', foreground: '#1d2736', cursor: '#246adb', selectionBackground: '#cbddff' })
+const options = computed(() => ({
+  fontFamily: (validTerminalFamily(prefs.terminalFamily) && prefs.terminalFamily.trim()) || 'SFMono-Regular, Consolas, Menlo, monospace',
+  fontSize: prefs.terminal,
+  theme: palette.value,
+  cursorStyle: prefs.terminalCursor,
+  cursorBlink: prefs.terminalBlink,
+  scrollback: prefs.terminalScrollback,
+}))
 const keys = [
   { key: 'Esc', data: '\x1b' }, { key: 'Tab', data: '\t' }, { key: 'Ctrl C', data: '\x03' },
   { key: '↑', data: '\x1b[A' }, { key: '↓', data: '\x1b[B' }, { key: '←', data: '\x1b[D' }, { key: '→', data: '\x1b[C' },
@@ -36,6 +44,15 @@ function toggleKeyboard() {
   if (!term || !canWrite.value) return
   if (document.activeElement === term.textarea) term.blur()
   else term.focus()
+}
+
+function checkPaste(event: ClipboardEvent) {
+  if (!prefs.terminalPaste || !canWrite.value) return
+  const text = event.clipboardData?.getData('text/plain') || ''
+  if (/[\r\n]/.test(text) && !confirm('粘贴内容包含换行，可能立即执行命令。继续粘贴到终端？')) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
 }
 
 async function input(data: string) {
@@ -88,12 +105,14 @@ function replay() {
 onMounted(() => {
   if (!container.value) return
   term = new Terminal({
-    cursorBlink: true, cols: 96, rows: 28, scrollback: 6000, fontFamily: font.value, fontSize: prefs.terminal,
-    theme: palette.value, disableStdin: !canWrite.value, allowProposedApi: false,
+    ...options.value, cols: 96, rows: 28, disableStdin: !canWrite.value, allowProposedApi: false,
   })
   term.loadAddon(fitAddon)
   term.open(container.value)
   term.onData(input)
+  term.onSelectionChange(() => {
+    if (prefs.terminalCopy && props.active && term?.hasSelection()) copyText(term.getSelection())
+  })
   observer.observe(container.value)
   replay()
   if (props.active && canWrite.value && !touchKeys.value) term.focus()
@@ -113,11 +132,9 @@ watch([canWrite, () => props.active], () => {
   else if (!touchKeys.value) term.focus()
   scheduleFit()
 })
-watch([font, () => prefs.terminal, palette], () => {
+watch(options, value => {
   if (!term) return
-  term.options.fontFamily = font.value
-  term.options.fontSize = prefs.terminal
-  term.options.theme = palette.value
+  term.options = value
   scheduleFit()
 })
 onBeforeUnmount(() => {
@@ -130,7 +147,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="terminal-area" :style="{ background: palette.background }">
-    <div ref="container" class="terminal-container" />
+    <div ref="container" class="terminal-container" @paste.capture="checkPaste" />
     <!-- 保留终端焦点。阻止 pointerdown 会让 WebKit 跳过轻点后的 click。 -->
     <div class="terminal-keys" v-if="touchKeys && canWrite" role="group" aria-label="终端辅助键" @mousedown.prevent>
       <button class="icon" aria-label="终端键盘" title="显示或收起键盘" @click="toggleKeyboard"><Keyboard /></button>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  Bell, ChevronDown, CirclePlus, Command, FileCode2, FolderKanban, Laptop, LockKeyhole, MonitorSmartphone,
+  Bell, ChevronDown, CirclePlus, FileCode2, FolderKanban, Laptop, LockKeyhole, Megaphone, MonitorSmartphone,
   PanelLeft, PanelRight, Plus, Search, Settings2, SquareTerminal, X, ArrowLeft, WifiOff,
 } from 'lucide-vue-next'
 import { state } from './bridge'
@@ -11,6 +11,7 @@ import {
   openDocument, projectAdded, removeProject, show, switchHost, useLayout, view,
 } from './bench'
 import { date, keyboardOpen, mobile, narrow, prefs, touch } from './ui'
+import { chord, shortcutLabel } from './preferences'
 import TabBar from './components/TabBar.vue'
 import Projects from './components/Projects.vue'
 import Modal from './components/Modal.vue'
@@ -29,7 +30,8 @@ const WorkspacePanel = defineAsyncComponent(() => import('./workspace/WorkspaceP
 const WorkspaceEditor = defineAsyncComponent(() => import('./workspace/WorkspaceEditor.vue'))
 
 useCatalog()
-useLayout()
+const startPage = useLayout()
+const settings = ref<InstanceType<typeof Settings>>()
 const hostMenu = ref(false)
 const firstHost = computed(() => !mobile.value && !hosts.value.length && !view.tabs.length)
 const layout = ref<HTMLElement>()
@@ -46,9 +48,12 @@ const measure = new ResizeObserver(entries => {
 const minCenter = computed(() => touch.value && view.secondary && view.split === 'horizontal' ? 660 : 395)
 const floatLeft = computed(() => touch.value && !mobile.value && width.value - prefs.leftSize < minCenter.value)
 const leftOverlay = ref(false)
-const narrowPanel = computed(() => narrow.value || floatLeft.value || width.value - (prefs.left ? prefs.leftSize : 0) - prefs.rightSize < minCenter.value)
+// 按启动页临时显示项目列表，不改写平时侧栏的开关。
+const startProjects = ref(startPage === 'projects' && !mobile.value)
+const showProjects = computed(() => startProjects.value || (floatLeft.value ? leftOverlay.value : prefs.left))
+const narrowPanel = computed(() => narrow.value || floatLeft.value || width.value - (showProjects.value ? prefs.leftSize : 0) - prefs.rightSize < minCenter.value)
 const right = computed(() => mobile.value ? view.screen === 'files' : !firstHost.value && !view.maximized && (narrowPanel.value ? view.rightOverlay : prefs.right))
-const left = computed(() => mobile.value ? view.screen === 'projects' : !firstHost.value && !view.maximized && (floatLeft.value ? leftOverlay.value : prefs.left))
+const left = computed(() => mobile.value ? view.screen === 'projects' : !firstHost.value && !view.maximized && showProjects.value)
 const shellsAllowed = computed(() => currentMachine.value?.agents.some(a => a.id === 'shell' && a.available))
 const hasShell = computed(() => !mobile.value && !view.maximized && view.showShell && shellsAllowed.value)
 const showCenter = computed(() => !mobile.value || view.screen === 'view')
@@ -69,9 +74,15 @@ const title = computed(() => {
 const mobileTabs = ref(false)
 const returnTo = ref<'activity' | 'projects' | 'view'>('activity')
 const pending = computed(() => state.admin ? requests.value.length + pendingHosts.value.length : 0)
+const dismissed = ref('')
+try { dismissed.value = sessionStorage.getItem('vibe.dismissedAnnouncement') || '' } catch { /* 临时浏览 */ }
+function dismissAnnouncement() {
+  dismissed.value = state.site.announcement
+  try { sessionStorage.setItem('vibe.dismissedAnnouncement', dismissed.value) } catch { /* 仅本页隐藏 */ }
+}
 const documentTitle = computed(() => {
   const label = focused.value?.title
-  return (unread.value ? '(' + unread.value + ') ' : '') + (label ? label + ' · ' : '') + 'Vibe Remote'
+  return (unread.value ? '(' + unread.value + ') ' : '') + (label ? label + ' · ' : '') + state.site.name
 })
 watch(documentTitle, v => { document.title = v }, { immediate: true })
 watch(() => view.screen, (next, prior) => {
@@ -79,23 +90,32 @@ watch(() => view.screen, (next, prior) => {
   if (next === 'view' && prior !== 'files') returnTo.value = prior === 'projects' ? 'projects' : 'activity'
   mobileTabs.value = false
 })
-function dismissPanels() {
+function dismissLeft() {
   leftOverlay.value = false
+  if (floatLeft.value) startProjects.value = false
+}
+function dismissPanels() {
+  dismissLeft()
   view.rightOverlay = false
 }
 watch([mobile, floatLeft, narrowPanel], () => {
   dismissPanels()
   hostMenu.value = mobileTabs.value = false
 })
-watch(() => view.dialog, () => { hostMenu.value = false; leftOverlay.value = false })
+watch(() => view.dialog, () => { hostMenu.value = false; dismissLeft() })
 function switchLeft() {
+  if (mobile.value) { view.screen = 'projects'; return }
+  const open = !left.value
+  view.maximized = false
+  startProjects.value = false
   if (floatLeft.value) {
     view.rightOverlay = false
-    leftOverlay.value = !leftOverlay.value
-  } else prefs.left = !prefs.left
+    leftOverlay.value = open
+  } else prefs.left = open
 }
 function switchRight() {
-  leftOverlay.value = false
+  dismissLeft()
+  view.maximized = false
   if (mobile.value) view.screen = 'files'
   else if (narrowPanel.value) view.rightOverlay = !view.rightOverlay
   else prefs.right = !prefs.right
@@ -126,33 +146,42 @@ function resize(e: PointerEvent, side: 'leftSize' | 'rightSize' | 'shellSize') {
   target.addEventListener('lostpointercapture', stop)
 }
 function shortcut(e: KeyboardEvent) {
-  if (e.defaultPrevented || e.isComposing || document.querySelector('[role="dialog"]')) return
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('[role="dialog"]')) return
+  if (e.target instanceof Element && e.target.closest('.xterm')) return
   if (e.key === 'Escape') {
     dismissPanels()
     view.maximized = false
     hostMenu.value = false
     return
   }
-  if (!e.metaKey && !e.ctrlKey) return
-  const key = e.key.toLowerCase()
-  if (key === 'k') show('search')
-  else if (key === ',' ) show('settings')
-  else if (key === 'n') create()
-  else if (key === 'b' && !firstHost.value) switchLeft()
-  else if (key === 'j' && shellsAllowed.value) view.showShell = !view.showShell
-  else if (key === 'i' && e.shiftKey) show('activity')
-  else if (e.altKey && e.key === 'ArrowRight' && !firstHost.value) switchRight()
+  const key = chord(e)
+  if (!key || e.repeat) return
+  if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable=true]') &&
+    (e.key === 'ArrowRight' || e.ctrlKey && e.altKey)) return
+  if (key === prefs.keySearch) show('search')
+  else if (key === prefs.keySettings) show('settings')
+  else if (key === prefs.keyCreate) create()
+  else if (key === prefs.keyLeft && !firstHost.value) switchLeft()
+  else if (key === prefs.keyRight && !firstHost.value) switchRight()
+  else if (key === prefs.keyTerminal && !mobile.value && shellsAllowed.value) {
+    view.showShell = !hasShell.value
+    view.maximized = false
+  }
+  else if (key === prefs.keyActivity) show('activity')
   else if (/^[1-9]$/.test(key) && view.tabs[Number(key) - 1]) activate(view.tabs[Number(key) - 1])
   else return
   e.preventDefault()
 }
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (view.tabs.some(t => t.dirty)) { event.preventDefault(); event.returnValue = '' }
+  if (settings.value?.dirty || view.tabs.some(t => t.dirty)) { event.preventDefault(); event.returnValue = '' }
 }
-function notification(event: MessageEvent) { if (event.data?.type === 'notifications') show('activity') }
+function openInbox() {
+  if (!settings.value || settings.value.canLeave()) show('activity')
+}
+function notification(event: MessageEvent) { if (event.data?.type === 'notifications') openInbox() }
 function hash() {
   if (location.hash === '#inbox') {
-    show('activity')
+    openInbox()
     history.replaceState(null, '', location.pathname)
   }
 }
@@ -167,7 +196,6 @@ onMounted(() => {
   hash()
 })
 onUnmounted(() => {
-  document.title = 'Vibe Remote'
   document.removeEventListener('click', onClick)
   measure.disconnect()
   window.removeEventListener('keydown', shortcut)
@@ -182,12 +210,12 @@ onUnmounted(() => {
     <header class="top row">
       <template v-if="mobile">
         <button v-if="view.screen === 'view' || view.screen === 'files'" class="icon" aria-label="返回" @click="view.screen = returnTo === 'view' && view.screen === 'view' ? 'projects' : returnTo"><ArrowLeft /></button>
-        <img v-else alt="Vibe Remote" src="/icon-192.png" />
+        <img v-else :alt="state.site.name" src="/icon-192.png" />
         <strong class="ellipsis mobile-title">{{ title }}</strong>
       </template>
       <template v-else>
-        <div class="brand row" :class="{ welcome: firstHost }"><img alt="" src="/icon-192.png" />Vibe Remote</div>
-        <button v-if="!firstHost" class="icon" aria-label="切换左栏" title="切换左栏" :aria-expanded="left" @click="switchLeft"><PanelLeft /></button>
+        <div class="brand row" :class="{ welcome: firstHost }"><img alt="" src="/icon-192.png" /><span class="ellipsis" :title="state.site.name">{{ state.site.name }}</span></div>
+        <button v-if="!firstHost" class="icon" aria-label="切换左栏" :title="'切换左栏 · ' + shortcutLabel('keyLeft')" :aria-expanded="left" @click="switchLeft"><PanelLeft /></button>
       </template>
       <div class="host-select" v-if="!firstHost && (!mobile || view.screen === 'projects')">
         <button class="row host-btn" aria-label="切换主机" @click.stop="hostMenu = !hostMenu">
@@ -201,22 +229,26 @@ onUnmounted(() => {
         </div>
       </div>
       <span class="grow" />
-      <button v-if="!mobile" class="command row" title="命令面板" aria-label="命令面板" @click="show('search')"><Search /><span class="ellipsis">搜索或输入命令</span><span class="grow" /><kbd>⌘ K</kbd></button>
+      <button v-if="!mobile" class="command row" title="命令面板" aria-label="命令面板" @click="show('search')"><Search /><span class="ellipsis">搜索或输入命令</span><span class="grow" /><kbd>{{ shortcutLabel('keySearch') }}</kbd></button>
       <span class="grow" />
       <template v-if="!mobile">
-        <button class="icon" v-if="shellsAllowed" title="普通终端" aria-label="普通终端" :class="{ on: hasShell }" @click="view.showShell = !hasShell; view.maximized = false"><SquareTerminal /></button>
-        <button v-if="!firstHost" class="icon" aria-label="切换右栏" title="切换右栏" :aria-expanded="right" :class="{ on: right }" @click="switchRight"><PanelRight /></button>
+        <button class="icon" v-if="shellsAllowed" :title="'普通终端 · ' + shortcutLabel('keyTerminal')" aria-label="普通终端" :class="{ on: hasShell }" @click="view.showShell = !hasShell; view.maximized = false"><SquareTerminal /></button>
+        <button v-if="!firstHost" class="icon" aria-label="切换右栏" :title="'切换右栏 · ' + shortcutLabel('keyRight')" :aria-expanded="right" :class="{ on: right }" @click="switchRight"><PanelRight /></button>
         <span v-if="!firstHost" class="divider" />
-        <button class="icon flag" aria-label="收件箱" title="收件箱" @click="show('activity')"><Bell /><span class="badge" v-if="unread">{{ unread }}</span></button>
+        <button class="icon flag" aria-label="收件箱" :title="'收件箱 · ' + shortcutLabel('keyActivity')" @click="show('activity')"><Bell /><span class="badge" v-if="unread">{{ unread }}</span></button>
         <button class="icon flag" aria-label="设备管理" title="设备管理" @click="show('devices')"><MonitorSmartphone /><span class="badge" v-if="pending">{{ pending }}</span></button>
       </template>
-      <template v-else-if="view.screen === 'view'">
+      <template v-else-if="view.screen === 'view' && view.tabs.length">
         <button class="icon tab-count" title="会话与文件" aria-label="会话与文件" @click="mobileTabs = true">{{ view.tabs.length }}</button>
         <button class="icon" title="文件与 Git" aria-label="文件与 Git" @click="switchRight"><FolderKanban /></button>
       </template>
       <button class="icon" v-else title="命令面板" aria-label="命令面板" @click="show('search')"><Search /></button>
-      <button class="icon" v-if="!mobile || view.screen !== 'view'" title="偏好设置" aria-label="偏好设置" @click="show('settings')"><Settings2 /></button>
+      <button class="icon" v-if="!mobile || view.screen !== 'view' || !view.tabs.length" :title="'偏好设置 · ' + shortcutLabel('keySettings')" aria-label="偏好设置" @click="show('settings')"><Settings2 /></button>
     </header>
+    <div class="announcement row" v-if="state.site.announcement && state.site.announcement !== dismissed" role="status">
+      <Megaphone /><span class="grow">{{ state.site.announcement }}</span>
+      <button class="icon" aria-label="关闭系统公告" @click="dismissAnnouncement"><X /></button>
+    </div>
     <div class="note warning offline" v-if="!state.connected"><WifiOff />连接中断，正在重连。{{ state.offlineAt ? '最近同步于 ' + date(state.offlineAt) : '' }}</div>
     <div class="note error offline" v-else-if="state.error">{{ state.error }}</div>
     <div class="layout" ref="layout">
@@ -225,7 +257,7 @@ onUnmounted(() => {
       </section>
       <section class="mobile-page" v-if="mobile && view.screen === 'devices'"><Devices /></section>
       <aside class="left" :class="{ overlay: floatLeft }" v-show="left" :style="{ width: mobile ? '100%' : prefs.leftSize + 'px' }">
-        <Projects @opened="leftOverlay = false" /><div class="grip" v-if="!mobile" @pointerdown="resize($event,'leftSize')" />
+        <Projects @opened="dismissLeft" /><div class="grip" v-if="!mobile" @pointerdown="resize($event,'leftSize')" />
       </aside>
       <div class="center" v-show="showCenter">
         <TabBar v-if="!mobile && !firstHost" />
@@ -273,14 +305,14 @@ onUnmounted(() => {
   <PairHost v-if="view.dialog === 'pair'" />
   <ProjectPicker v-if="view.dialog === 'project'" :host-id="view.hostId" @close="show('')" @added="projectAdded" />
   <NewSession v-if="view.dialog === 'create'" />
-  <Settings v-if="view.dialog === 'settings'" />
+  <Settings v-if="view.dialog === 'settings'" ref="settings" />
   <HistoryView v-if="view.dialog === 'history'" />
   <Palette v-if="view.dialog === 'search'" />
 </template>
 <style scoped>
 .bench { display: flex; height: 100%; min-height: 0; flex-direction: column; background: var(--surface); overflow: hidden; }
 .top { position: relative; z-index: 62; min-height: 52px; padding: 8px 15px; flex: none; gap: 5px; background: var(--titlebar); border-bottom: 1px solid var(--border); }
-.brand { margin-right: 12px; padding-right: 17px; border-right: 1px solid var(--border); font-weight: 640; font-size: 16px; letter-spacing: -.48px; flex: none; }
+.brand { margin-right: 12px; padding-right: 17px; border-right: 1px solid var(--border); font-weight: 640; font-size: 16px; letter-spacing: -.48px; max-width: min(26vw,320px); }
 .brand.welcome { border: 0; }
 .top .icon { width: 32px; height: 32px; }
 .top img { width: 30px; height: 30px; border-radius: 9px; }
@@ -291,12 +323,17 @@ onUnmounted(() => {
 .host-select .menu { left: 0; width: 230px; top: calc(100% + 7px); }
 .command { border: 1px solid var(--border); font-size: 12px; color: var(--muted); background: var(--panel); padding: 6px 9px 6px 12px; border-radius: 10px; width: min(27vw,390px); gap: 9px; }
 .command svg { width: 14px; height: 14px; }
-.command kbd { font: 11px/1.6 var(--font); padding: 0 5px; background: var(--surface); }
+.command kbd { font: 11px/1.6 var(--font); padding: 0 5px; background: var(--surface); white-space: nowrap; }
 .command:hover { border-color: var(--outline); background: var(--surface); box-shadow: var(--raised); }
 .divider { background: var(--border); height: 18px; width: 1px; margin: 0 2px; }
 .flag,.mobile-nav button { position: relative; }
 .flag .badge { position: absolute; top: -4px; right: -6px; }
 .offline { border-radius: 0; flex: none; padding-block: 6px; }
+.announcement { flex: none; color: var(--accent); background: var(--accent-soft); padding: 3px 10px 3px 16px; font-size: 12px; }
+.announcement span { white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(4.5em,18dvh); overflow: auto; }
+html[data-keyboard] .announcement { display: none; }
+html[data-density=compact]:not([data-touch]) .top { min-height: 42px; padding-block: 4px; }
+html[data-density=compact] .status-line { padding-block: 2px; }
 .layout { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; align-items: stretch; }
 .left,.right,.bottom-shell { position: relative; min-height: 0; min-width: 0; background: var(--panel); flex-shrink: 0; }
 .left { border-right: 1px solid var(--border); }

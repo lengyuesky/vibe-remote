@@ -1,5 +1,7 @@
-import { ref, reactive, watch, computed } from 'vue'
+import { ref, watch, computed } from 'vue'
 import { state } from './bridge'
+import { prefs } from './preferences'
+export { prefs }
 import type { Session } from './groups'
 
 export const statusLabel: Record<Session['status'], string> = {
@@ -112,23 +114,14 @@ watch(touch, (enabled, _, cleanup) => {
   })
 }, { immediate: true })
 const prefersDark = media('(prefers-color-scheme: dark)')
-const defaults = {
-  theme: 'system', text: 14, terminal: 14, zoom: 100,
-  family: 'system', terminalFamily: '', sendWithEnter: true,
-  left: true, right: true, leftSize: 252, rightSize: 296, shellSize: 250,
-}
-function preferences() {
-  try { return { ...defaults, ...JSON.parse(localStorage.getItem('appearance') || '{}') } as typeof defaults }
-  catch { return { ...defaults } }
-}
-export const prefs = reactive(preferences())
 export const theme = computed(() => prefs.theme === 'system' ? (prefersDark.value ? 'dark' : 'light') : prefs.theme)
 watch([prefs, theme, mobile], () => {
   const root = document.documentElement
   root.dataset.theme = theme.value
+  root.dataset.density = prefs.density
+  root.toggleAttribute('data-reduce-motion', prefs.reduceMotion)
   root.style.setProperty('--zoom', String(mobile.value ? 1 : prefs.zoom / 100))
   root.style.setProperty('--reading', prefs.text + 'px')
   root.style.setProperty('--font', prefs.family === 'mono' ? 'var(--mono)' : 'var(--sans)')
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme.value === 'dark' ? '#161e2b' : '#ffffff')
-  try { localStorage.setItem('appearance', JSON.stringify(prefs)) } catch { /* 临时浏览 */ }
 }, { immediate: true, deep: true })

@@ -80,6 +80,38 @@ export async function clearCache() {
   await committed(table.transaction)
 }
 
+// 设置页只能按这三个前缀清理缓存。草稿、操作回执、浏览器身份与主机信任不在此范围。
+export const cacheCategories = {
+  catalog: '项目与会话目录', trace: '会话消息与终端快照', layout: '工作台标签与布局',
+}
+export type CacheCategory = keyof typeof cacheCategories
+function categoryRange(category: CacheCategory) {
+  const prefix = 'cache/' + category + '/'
+  return IDBKeyRange.bound(prefix, prefix + '\uffff')
+}
+export async function measureCache(category: CacheCategory) {
+  let size = 0, count = 0
+  const table = store()
+  const cursor = table.openCursor(categoryRange(category))
+  cursor.onsuccess = () => {
+    const row = cursor.result
+    if (!row) return
+    const box: Box = row.value
+    size += box.body.byteLength + box.iv.byteLength
+    count++
+    row.continue()
+  }
+  await committed(table.transaction)
+  return { category, size, count }
+}
+export async function clearCategory(category: CacheCategory) {
+  if (!Object.hasOwn(cacheCategories, category)) throw new Error('未知缓存分类')
+  for (const key of saving.keys()) if (key.startsWith(category + '/')) saving.delete(key)
+  const table = store('readwrite')
+  table.delete(categoryRange(category))
+  await committed(table.transaction)
+}
+
 interface Registration extends Omit<Keys, 'secret'> { sealed: Box }
 async function registration(): Promise<Registration> {
   const existing = await read<Registration>('identity')

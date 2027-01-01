@@ -29,11 +29,13 @@ const suggestions = ref<Suggestion[]>([])
 const selected = ref(0)
 const active = computed(() => ['running', 'approval', 'question'].includes(props.session.status))
 const offline = computed(() => !online(props.hostId))
+const enterSends = computed(() => prefs.sendWithEnter && !mobile.value && !keyboardOpen.value)
+const sendTitle = computed(() => enterSends.value ? '发送 · Enter，Shift + Enter 换行' : '发送 · Ctrl / ⌘ + Enter')
 const placeholder = computed(() => {
   if (offline.value) return '离线草稿，连接恢复后手动发送'
   if (!controls(props.session)) return '接管会话后可以发送消息'
   if (active.value) return modes[mode.value] + '…'
-  if (touch.value && (mobile.value || keyboardOpen.value)) return '输入任务，回车换行，@ 引用项目文件'
+  if (!enterSends.value) return '输入任务，回车换行，@ 引用项目文件'
   return '输入任务，@ 引用项目文件'
 })
 let compositionEnded = -Infinity
@@ -182,9 +184,9 @@ function key(event: KeyboardEvent) {
       return
     }
   }
-  if (event.key === 'Enter' && !event.shiftKey && (event.metaKey || event.ctrlKey || (prefs.sendWithEnter && !mobile.value))) {
+  if (event.key === 'Enter' && !event.shiftKey && (event.metaKey || event.ctrlKey || enterSends.value)) {
     event.preventDefault()
-    send()
+    if (!event.repeat) send()
   }
 }
 function editQueued(id: string, prior: string) {
@@ -227,7 +229,7 @@ function editQueued(id: string, prior: string) {
           <div v-if="selecting" class="menu"><button v-for="(label,value) of modes" :key="value" @click="mode = value; selecting = false">{{ label }}</button></div>
         </div>
         <button class="icon stop" v-if="active" :disabled="!enabled" title="停止当前回合" aria-label="停止当前回合" @click="updateSession(hostId,session,'stop').catch(report)"><Square /></button>
-        <button class="icon send" :disabled="!enabled || uploading || sending || (!text.trim() && !attachments.length)" aria-label="发送" title="发送" @mousedown.prevent @click="send">
+        <button class="icon send" :disabled="!enabled || uploading || sending || (!text.trim() && !attachments.length)" aria-label="发送" :title="sendTitle" @mousedown.prevent @click="send">
           <LoaderCircle v-if="sending" class="spin" /><ArrowUp v-else /><span v-if="touch">发送</span>
         </button>
       </div>
@@ -255,6 +257,9 @@ textarea { display: block; border: 0; background: none; resize: none; outline: n
 .attachments .chip { max-width: min(95%, 220px); padding: 5px 7px; }
 .chip svg { width: 13px; height: 13px; }
 .queue { padding: 0 7px 3px; max-height: 105px; overflow: auto; }
+html[data-density=compact]:not([data-touch]) .compose-area { padding-block: 3px 8px; }
+html[data-density=compact]:not([data-touch]) .compose { padding-block: 8px 7px; }
+html[data-density=compact]:not([data-touch]) .toolbar { margin-top: 3px; }
 @media (max-width:760px) {
   .compose-area { padding: 5px 9px 9px; }
   .compose { padding: 10px 9px 7px; }

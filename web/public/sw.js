@@ -38,9 +38,13 @@ self.addEventListener('fetch', event => {
   })())
 })
 self.addEventListener('push', event => {
-  event.waitUntil(self.registration.showNotification('Vibe Remote', {
-    body: '有新动态，点开查看', icon: '/icon-192.png', tag: 'vibe-activity', renotify: true,
-  }))
+  event.waitUntil((async () => {
+    const saved = await caches.match('/notification-silent', { cacheName: 'vibe-notifications' }).catch(() => null)
+    await self.registration.showNotification('Vibe Remote', {
+      body: '有新动态，点开查看', icon: '/icon-192.png', tag: 'vibe-activity', renotify: true,
+      silent: (await saved?.text()) === '1',
+    })
+  })())
 })
 self.addEventListener('notificationclick', event => {
   event.notification.close()

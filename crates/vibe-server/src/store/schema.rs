@@ -58,10 +58,19 @@ CREATE VIEW verified_admins AS
       SELECT 1 FROM logins l WHERE l.browser=d.id AND l.verified=1
         AND l.expires>unixepoch('subsec')*1000
     );
+";
+
+const POLICY_SCHEMA: &str = "
+ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN preferences TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE devices ADD COLUMN pending_until INTEGER NOT NULL DEFAULT 0;
+UPDATE devices SET pending_until=created+86400000 WHERE trusted=0;
+DROP VIEW IF EXISTS host_access;
 CREATE VIEW host_access AS
   SELECT g.host,g.browser,g.signature,g.issuer,0 AS admin
     FROM grants g JOIN devices d ON d.id=g.browser JOIN users u ON d.user_id=u.id
-    WHERE u.admin=0
+    WHERE u.admin=0 AND u.disabled=0
   UNION ALL
   SELECT h.id,d.id,'admin','',1
     FROM devices h CROSS JOIN verified_admins d WHERE h.kind='host';
@@ -73,8 +82,8 @@ pub(super) fn initialized(db: &Connection) -> Result<bool> {
 
 pub(super) fn migrate(db: &mut Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(version <= 3, "数据库版本过高，请使用新版服务端");
-    if version == 3 {
+    ensure!(version <= 4, "数据库版本过高，请使用新版服务端");
+    if version == 4 {
         return Ok(());
     }
     let tx = db.transaction()?;
@@ -123,12 +132,20 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
     if !migrated {
         tx.execute_batch(ADMIN_SCHEMA)?;
     }
+    let has_policy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='auth_version')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_policy {
+        tx.execute_batch(POLICY_SCHEMA)?;
+    }
     if initialized(&tx)? {
         let count: i64 =
             tx.query_row("SELECT count(*) FROM users WHERE admin=1", [], |r| r.get(0))?;
         ensure!(count == 1, "无法确定原管理员账号，请从完整备份恢复");
     }
-    tx.pragma_update(None, "user_version", 3)?;
+    tx.pragma_update(None, "user_version", 4)?;
     tx.commit()?;
     Ok(())
 }
@@ -214,7 +231,7 @@ mod tests {
             store
                 .db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            3
+            4
         );
         Ok(())
     }
@@ -297,6 +314,73 @@ mod tests {
     }
 
     #[test]
+    fn policy_upgrade_preserves_v3_logins_pairings_and_pending_deadlines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = db(&dir.path().join("server.sqlite3"))?;
+        legacy.execute_batch(DEVICE_SCHEMA)?;
+        legacy.execute_batch(ACCOUNT_SCHEMA)?;
+        legacy.execute_batch(ADMIN_SCHEMA)?;
+        legacy.pragma_update(None, "user_version", 3)?;
+        legacy.execute_batch(
+            "CREATE VIEW host_access AS
+                SELECT g.host,g.browser,g.signature,g.issuer,0 AS admin
+                FROM grants g JOIN devices d ON d.id=g.browser JOIN users u ON d.user_id=u.id
+                WHERE u.admin=0 UNION ALL
+                SELECT h.id,d.id,'admin','',1
+                FROM devices h CROSS JOIN verified_admins d WHERE h.kind='host';",
+        )?;
+        legacy.execute(
+            "INSERT INTO users(id,username,password,two_factor,admin)
+             VALUES ('a','owner',?,?,1),('b','member',?,NULL,0)",
+            [token(), token(), token()],
+        )?;
+        let ts = now();
+        legacy.execute(
+            "INSERT INTO devices(id,name,key,signer,kind,trusted,created,user_id) VALUES
+             ('owner','desktop','k1','s1','browser',1,0,'a'),
+             ('member','tablet','k2','s2','browser',1,0,'b'),
+             ('pending','phone','k3','s3','browser',0,?1,'b'),
+             ('old','old','k4','','host',0,0,NULL),
+             ('host','host','k5','','host',1,0,NULL)",
+            [ts],
+        )?;
+        legacy.execute(
+            "INSERT INTO logins(hash,browser,expires,verified)
+             VALUES ('active','owner',?1,1),('waiting','pending',?1,0),('member','member',?1,0)",
+            [ts + 120_000],
+        )?;
+        legacy.execute(
+            "INSERT INTO pairings(hash,issuer,expires,login) VALUES ('unused','owner',?,'active')",
+            [ts + 60_000],
+        )?;
+        legacy.execute(
+            "INSERT INTO grants VALUES('host','member','signed','s1')",
+            [],
+        )?;
+        drop(legacy);
+
+        std::fs::write(dir.path().join("auto-check"), b"1")?;
+        let (mut store, setup) = Store::new(dir.path())?;
+        assert!(setup.is_none());
+        store.expire();
+        assert!(store.policy.auto_check);
+        assert!(store.user("active")?.admin);
+        assert!(store.user("member")?.trusted);
+        assert!(!store.user("waiting")?.trusted);
+        assert!(store.authorized("host", "owner") && store.authorized("host", "member"));
+        assert!(store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id='pending' AND pending_until=?)
+             AND NOT EXISTS(SELECT 1 FROM devices WHERE id='old')
+             AND EXISTS(SELECT 1 FROM pairings WHERE login='active' AND expires=?)
+             AND NOT EXISTS(SELECT 1 FROM users WHERE disabled OR auth_version!=0 OR preferences!='{}')
+             AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [ts + 86_400_000,ts + 60_000],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn missing_admin_rolls_back_account_upgrade() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(DEVICE_SCHEMA)?;
@@ -328,7 +412,7 @@ mod tests {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(DEVICE_SCHEMA)?;
         db.execute("INSERT INTO settings VALUES('two_factor',?)", [token()])?;
-        for version in [1, 4] {
+        for version in [1, 5] {
             db.pragma_update(None, "user_version", version)?;
             assert!(migrate(&mut db).is_err());
             assert_eq!(

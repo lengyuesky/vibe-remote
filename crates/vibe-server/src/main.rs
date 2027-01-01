@@ -54,6 +54,7 @@ struct Options {
 struct App {
     store: Arc<Mutex<Store>>,
     origin: String,
+    deployment: serde_json::Value,
     push: Arc<push::Push>,
     updates: Updater,
 }
@@ -154,6 +155,10 @@ async fn run(opt: Options, dir: PathBuf) -> Result<()> {
     let state = App {
         store: Arc::new(Mutex::new(store)),
         origin: origin.clone(),
+        deployment: serde_json::json!({
+            "origin":origin,"listen":opt.listen.to_string(),
+            "tls":opt.tls_cert.is_some(),"dataDir":dir.to_string_lossy()
+        }),
         push: Arc::new(push::Push::open(&dir, opt.push_contact)?),
         updates,
     };

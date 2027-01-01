@@ -5,6 +5,7 @@ import { create, currentMachine, currentHost, openSession, removeProject, show, 
 import { byRecent, online, syncMachine } from '../catalog'
 import type { Session } from '../groups'
 import { basename, relative, mobile } from '../ui'
+import { shortcutLabel } from '../preferences'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
@@ -51,7 +52,7 @@ function openFiles() {
 </script>
 <template>
   <div class="projects">
-    <button class="btn primary new" v-if="!mobile" :disabled="!enabled" @click="create()"><SquarePen />新建会话 <kbd>⌘ N</kbd></button>
+    <button class="btn primary new" v-if="!mobile" :disabled="!enabled" @click="create()"><SquarePen />新建会话 <kbd class="ellipsis">{{ shortcutLabel('keyCreate') }}</kbd></button>
     <div class="finder row" v-if="sessions.length || entries.length || filter">
       <Search /><input type="search" placeholder="筛选项目与会话" v-model="filter" aria-label="筛选项目与会话" />
     </div>
@@ -132,6 +133,11 @@ html[data-touch] .new kbd { display: none; }
 .bottom button { padding: 4px; font-size: 12px; }
 .bottom button:hover, .bottom button.archived { color: var(--accent); }
 .path { overflow-wrap: anywhere; }
+html[data-density=compact] .new { margin-block: 8px 3px; padding-block: 6px; }
+html[data-density=compact] .caption { margin-block: 4px 2px; }
+html[data-density=compact] .group { margin-bottom: 4px; }
+html[data-density=compact]:not([data-touch]) .project > button.grow,
+html[data-density=compact]:not([data-touch]) .entry { padding-block: 4px; }
 @media(hover:hover) { html:not([data-touch]) .project:not(:hover):not(:focus-within) .options { opacity: 0; } }
 html[data-touch] .project > button, html[data-touch] .entry, html[data-touch] .bottom button { min-height: 44px; }
 html[data-touch] .project .icon { width: 40px; }

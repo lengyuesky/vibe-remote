@@ -40,7 +40,7 @@ Linux 容器构建环境为 Debian 12，使用 glibc。两个 Rust 程序的 `--
 
 **首次配对**按以下顺序操作。
 
-1. 在网页点「添加主机」，把完整命令粘贴到桌面版的「接入命令」，保留原文，不追加参数。桌面版只读取服务端地址、一次性配对码和站点指纹。配对码在 5 分钟内有效，只能使用一次。若提示已使用或过期，请在网页生成新命令。若提示无法直连或代理连接失败，请先检查网络和代理设置。
+1. 在网页点「添加主机」，把完整命令粘贴到桌面版的「接入命令」，保留原文，不追加参数。桌面版只读取服务端地址、一次性配对码和站点指纹。配对码[默认有效 5 分钟](workbench.md#站点有效期与授权)，以网页倒计时为准。若提示已使用或过期，请在网页生成新命令。若提示无法直连或代理连接失败，请先检查网络和代理设置。
 2. 对照网页核对预览中的地址与站点指纹，确认主机名称。点「选择项目目录」，选择一个或多个现有目录。普通 Shell 默认关闭，开启后可用当前系统用户的权限执行命令，范围不限于授权目录。
 3. 点「配对并连接」。将「连接概览」中的主机名称和主机指纹与网页逐项比对，一致后在网页确认配对。
 
@@ -124,7 +124,7 @@ docker compose logs vibe-server
 
 - `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
 - `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
-- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.2.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.3.0` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
 - `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
 
 更新发布镜像时，在部署目录执行 `docker compose up -d --pull always`。Web Push、升级等出站连接使用容器内的 CA 证书。
@@ -196,9 +196,9 @@ launchctl print "gui/$(id -u)/local.vibe-remote.client"
 | Linux | `$XDG_DATA_HOME/vibe-remote/`，默认 `~/.local/share/vibe-remote/` |
 | Windows | `%LOCALAPPDATA%\vibe-remote\` |
 
-- `server/` 包括 `server.sqlite3`、站点签名私钥 `site-signing.key`、双重验证密钥 `two-factor.key`、Web Push 密钥和更新状态。数据库记录站点公钥、加密的验证器密钥和恢复码摘要。**数据库与两份密钥须一起备份和恢复。** 接入端只接受已固定的站点公钥签发的授权。丢失 `two-factor.key` 后动态验证码不可用，仍可使用未用过的恢复码。恢复旧备份后，恢复码使用状态也会回到备份时点。
+- `server/` 包括 `server.sqlite3`、站点签名私钥 `site-signing.key`、双重验证密钥 `two-factor.key`、Web Push 密钥和更新状态。数据库记录站点设置、账号与授权、已同步的个人偏好、推送订阅、站点公钥、加密的验证器密钥和恢复码摘要。**数据库与两份密钥须一起备份和恢复。** 接入端只接受已固定的站点公钥签发的授权。丢失 `two-factor.key` 后动态验证码不可用，仍可使用未用过的恢复码。恢复旧备份后，恢复码使用状态也会回到备份时点。
 - `client/` 包括 `client.json`、授权、主机与会话数据库、`workspace.sqlite3` 和附件缓存。
-- 浏览器身份、站点缓存和通知订阅由各浏览器配置文件管理。项目、工作树以及官方 CLI 的原生历史按其原有方式独立备份。
+- 浏览器身份、本地偏好、离线缓存和通知权限由各浏览器配置文件管理。可在「偏好设置 → 存储与数据」[导出个人偏好](workbench.md#导入导出和清理)。项目、工作树以及官方 CLI 的原生历史按其原有方式独立备份。
 
 备份前结束接入端活动任务和终端，停止待备份程序。打包整个数据目录，包含可能存在的 SQLite WAL、配置和身份文件，同时保留对应版本的程序或镜像。恢复时用匹配版本和一份新的空目录还原整套数据，检查所属用户和权限，再启动程序。避免原实例与恢复实例同时使用相同的设备身份。恢复旧快照后复查授权和已撤销的设备。
 
@@ -222,7 +222,7 @@ docker compose -p vibe-restore up -d --pull never
 
 ## GitHub Actions 发布
 
-在 `Cargo.toml`、`Cargo.lock`、`desktop/package.json` 和 `desktop/package-lock.json` 核对版本，推送对应的 `v主版本.次版本.补丁版本` 标签。工作流会校验两个 Rust 程序和桌面版与标签的版本，构建网页、WASM 和桌面界面，在各原生架构上构建接入端，并测试 Linux 镜像的健康检查和内嵌网页。通过后发布五个命令行版、五个桌面版压缩包以及 `SHA256SUMS`，同时合并 GHCR 双架构清单。镜像支持带 `v` 的版本、纯数字版本和指向最新稳定版的 `latest`。首次发布到新的 GHCR 包时，在包设置中核对公开可见性。[发布工作流](../.github/workflows/release.yml)
+在 `Cargo.toml`、`Cargo.lock` 以及 `web/` 和 `desktop/` 各自的 `package.json`、`package-lock.json` 核对版本，推送对应的 `v主版本.次版本.补丁版本` 标签。工作流会校验两个 Rust 程序和桌面版与标签的版本，构建网页、WASM 和桌面界面，在各原生架构上构建接入端，并测试 Linux 镜像的健康检查和内嵌网页。通过后发布五个命令行版、五个桌面版压缩包以及 `SHA256SUMS`，同时合并 GHCR 双架构清单。镜像支持带 `v` 的版本、纯数字版本和指向最新稳定版的 `latest`。首次发布到新的 GHCR 包时，在包设置中核对公开可见性。[发布工作流](../.github/workflows/release.yml)
 
 已有版本标签时，也可进入仓库 Actions，选择「发布服务端镜像与接入端」，点击 Run workflow，在 main 上输入已有标签（例如 `v0.1.0`）。构建和测试均使用该标签的提交。发布前会再核对标签指向。
 
@@ -241,7 +241,7 @@ docker compose -p vibe-restore up -d --pull never
 
 为每个程序和平台单独配置签名源。`--update-url` 或 `VIBE_UPDATE_URL` 指向该程序和平台的 JSON 清单，`--update-public-key` 或 `VIBE_UPDATE_PUBLIC_KEY` 指定运营者预先分发的 P-256 公钥，使用未压缩 SEC1 格式和无填充 Base64URL 编码。两个参数需要一起设置。接入端的命令行选项写在 `run` 或 `connect` 子命令之前。生成清单的工具见 [sign-release.mjs](../scripts/sign-release.mjs)。
 
-清单和下载地址使用可直接访问的 HTTPS 地址，本地测试支持回环 HTTP。服务端和接入端各自检查目标、发布签名和版本。启用自动检查后程序约每 24 小时查询一次，安装由用户在设备页核对版本与来源后确认。Docker 实例通过宿主机更换镜像。
+清单和下载地址使用可直接访问的 HTTPS 地址，本地测试支持回环 HTTP。服务端和接入端各自检查目标、发布签名和版本。管理员在工作台「偏好设置 → 系统管理」开启服务端自动检查，在「关于」检查并确认安装服务端更新。命令行接入端的更新在「主机管理」中按主机操作。自动检查约每 24 小时运行一次，安装前仍需核对版本与来源并确认。Docker 实例通过宿主机更换镜像。
 
 原生安装需要当前用户能替换运行程序。先结束活动任务和终端，备份整个对应数据目录。下载后程序核验摘要并执行新程序的 `--version`。校验通过后，数据目录下的 `previous/` 记录该角色的上一版程序与 SQLite 快照，下一次安装会替换这组快照。`client.json`、推送密钥、附件等仍需随独立的整目录备份保存。
 
@@ -322,11 +322,15 @@ npm --prefix desktop ci
 cargo build --locked -p vibe-server -p vibe-client
 npm --prefix desktop run test:e2e -- --workbench
 npm --prefix desktop run test:e2e -- --touch
+npm --prefix desktop run test:e2e -- --settings
+node desktop/tests/tool-settings.cjs
 node --test desktop/tests/proxy.cjs
 ~~~
 
 - 测试通过管道操作临时目录中的接入端，启动真实的本地服务端，并在浏览器中模拟系统 WebView 消息，检查配对、权限、更新开关和安装限制。工作台联测覆盖手机管理权限和服务端重启后终端重连。在 macOS 和 Linux 上还使用本地 Codex 协议夹具验证会话复制和独立续聊。
 - `--touch` 用触屏浏览器运行工作台联测，检查终端辅助键。在 macOS 和 Linux 上还检查标签操作、分屏、横竖屏切换、文件引用和输入框可见性。测试用 `visualViewport` 模拟键盘引起的高度和位置变化，iOS 系统键盘与输入法仍需真机验收。
+- `--settings` 在隔离站点检查桌面和手机的设置分类、多标签页和跨设备同步、通知草稿、导入导出、缓存清理、站点策略和普通账号管理。模拟旧版响应时，检查本机偏好重载和通知选项是否与服务端能力一致。
+- `tool-settings.cjs` 使用内存中的主机接口和剪贴板，检查终端、编辑器、Git 与快捷键设置，以及切换主机时的智能体预选。测试还会延迟 Git 读取，验证再次手动刷新或返回面板后能看到最新变更，编辑草稿仍然保留。
 - 设置 `VIBE_DESKTOP_CHROMIUM` 可指定 Chromium 可执行文件，`--sandbox` 可启用 Chromium 沙箱。设置 `VIBE_DESKTOP_WEBKIT` 为 Playwright WebKit 启动文件的绝对路径可优先使用 WebKit。
 - 用 `VIBE_DESKTOP_APP` 指向解压后的程序，或用优先级更高的 `VIBE_CLIENT_BIN` 指定接入端。macOS 的程序路径是 `Vibe Remote.app/Contents/MacOS/Vibe Remote`。代理测试使用本机回环代理和临时证书，验证 HTTPS 配对、WSS 重连和证书校验。
 - 原生窗口、目录选择器、系统代理和托盘需在对应图形桌面另行验收。用临时数据目录启动应用，检查关闭窗口后能从托盘或再次启动唤回，并确认「软件更新」的开关在退出重启后保留。

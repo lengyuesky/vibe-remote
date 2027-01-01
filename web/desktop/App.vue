@@ -295,7 +295,7 @@ function time(value: number) {
           <form v-else-if="pairing" @submit.prevent="connect">
             <div class="banner intro">
               <div class="banner-text"><h2>{{ config ? '连接新的工作台' : '接入这台电脑' }}</h2>
-                <p>在工作台点「添加主机」，复制完整的接入命令。<br>配对码 5 分钟内有效，仅可使用一次。</p>
+                <p>在工作台点「添加主机」，复制完整的接入命令。<br>配对码仅可使用一次，请在网页倒计时结束前接入。</p>
               </div>
               <LinkArt/>
             </div>

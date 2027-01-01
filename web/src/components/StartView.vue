@@ -5,6 +5,7 @@ import { state } from '../bridge'
 import { create, currentHost, currentMachine, currentProject, openSession, show, view } from '../bench'
 import { byRecent, online, pendingHosts, requests } from '../catalog'
 import { basename, relative } from '../ui'
+import { shortcutLabel } from '../preferences'
 import AgentIcon from './AgentIcon.vue'
 import RemoteLandscape from './RemoteLandscape.vue'
 const recent = computed(() => currentMachine.value?.sessions.filter(s => !s.archived && s.cwd === view.cwd).sort(byRecent).slice(0,4) || [])
@@ -45,7 +46,7 @@ const ready = computed(() => online(view.hostId))
           <strong class="muted small">最近会话</strong>
           <button v-for="s of recent" :key="s.id" class="row" @click="openSession(view.hostId, s)"><AgentIcon :id="s.agent" /><span class="ellipsis grow">{{ s.title }}</span><span class="small subtle">{{ relative(s.updatedAt) }}</span></button>
         </div>
-        <button class="small muted row palette" @click="show('search')"><Command />命令面板 <kbd>⌘ K</kbd></button>
+        <button class="small muted row palette" @click="show('search')"><Command />命令面板 <kbd>{{ shortcutLabel('keySearch') }}</kbd></button>
       </template>
     </section>
   </div>

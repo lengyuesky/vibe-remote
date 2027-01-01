@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use vibe_protocol::{
     AccessGrant, B64, Grant, VERSION, Wire, access_payload, db, digest, fingerprint, now,
@@ -15,15 +15,27 @@ use vibe_protocol::{
 use zeroize::Zeroizing;
 
 mod schema;
+mod settings;
+pub use settings::Policy;
 
 pub struct Store {
     pub db: Connection,
+    dir: PathBuf,
+    pub policy: Policy,
     pub peers: HashMap<String, Peer>,
     pub challenges: HashMap<String, i64>,
+    pub local_approvals: HashMap<(String, String), LocalApproval>,
     pub two_factor: TwoFactor,
     signing: SigningKey,
     pub authority: String,
     attempts: HashMap<String, VecDeque<i64>>,
+}
+
+// The CLI persists the exact expiry it saw before confirming the fingerprint.
+pub struct LocalApproval {
+    pub expires: i64,
+    pub confirm_by: i64,
+    pub auth_version: i64,
 }
 
 #[derive(Clone)]
@@ -31,6 +43,7 @@ pub struct User {
     // Grants and relay peers still belong to a browser, not to every login of its account.
     pub id: String,
     pub account_id: String,
+    login_expires: i64,
     pub username: String,
     pub admin_account: bool,
     pub admin: bool,
@@ -101,11 +114,14 @@ impl Store {
         schema::migrate(&mut db)?;
         let (signing, authority) = site_identity(&db, dir)?;
         let store = Self {
+            policy: Policy::load(&db, dir)?,
+            dir: dir.into(),
             db,
             signing,
             authority,
             peers: HashMap::new(),
             challenges: HashMap::new(),
+            local_approvals: HashMap::new(),
             two_factor: TwoFactor::new(dir),
             attempts: HashMap::new(),
         };
@@ -147,9 +163,10 @@ impl Store {
     pub fn user(&self, hash: &str) -> Result<User> {
         self.db
             .query_row(
-                "SELECT d.id,u.admin,d.trusted,u.id,u.username,l.verified AND u.two_factor IS NOT NULL FROM logins l
+                "SELECT d.id,u.admin,d.trusted,u.id,u.username,l.verified AND u.two_factor IS NOT NULL,l.expires FROM logins l
                  JOIN devices d ON d.id=l.browser JOIN users u ON u.id=d.user_id
-                 WHERE d.kind='browser' AND l.hash=?1 AND l.expires>?2 AND (d.expires=0 OR d.expires>?2)",
+                 WHERE d.kind='browser' AND u.disabled=0 AND l.hash=?1 AND l.expires>?2
+                 AND (d.expires=0 OR d.expires>?2) AND (d.trusted OR u.admin OR d.pending_until>?2)",
                 params![hash, now()],
                 |r| {
                     let admin_account: bool = r.get(1)?;
@@ -161,6 +178,7 @@ impl Store {
                         trusted,
                         account_id: r.get(3)?,
                         username: r.get(4)?,
+                        login_expires: r.get(6)?,
                     })
                 },
             )
@@ -169,8 +187,8 @@ impl Store {
     pub fn host(&self, secret: &str) -> Result<String> {
         self.db
             .query_row(
-                "SELECT id FROM devices WHERE kind='host' AND token=?",
-                [digest(secret)],
+                "SELECT id FROM devices WHERE kind='host' AND token=? AND (trusted OR pending_until>?)",
+                params![digest(secret), now()],
                 |r| r.get(0),
             )
             .context("主机身份已失效")
@@ -238,12 +256,15 @@ impl Store {
     pub fn state(&self, user: &User) -> Result<Value> {
         let mut devices = self.db.prepare(
             "SELECT d.id,d.name,d.kind,d.key,d.signer,d.created,d.trusted,d.expires,d.version,u.username,
-                u.admin,d.account_access,d.id IN (SELECT id FROM verified_admins)
-             FROM devices d LEFT JOIN users u ON d.user_id=u.id ORDER BY d.created",
+                u.admin,d.account_access,d.id IN (SELECT id FROM verified_admins),u.id,u.disabled,
+                EXISTS(SELECT 1 FROM logins l WHERE l.browser=d.id AND l.expires>?1)
+             FROM devices d LEFT JOIN users u ON d.user_id=u.id
+             WHERE (d.expires=0 OR d.expires>?1) AND (d.trusted OR u.admin OR d.pending_until>?1)
+             ORDER BY d.created",
         )?;
         let mut hosts = vec![];
         let mut browsers = vec![];
-        let mut rows = devices.query([])?;
+        let mut rows = devices.query([now()])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let name: String = row.get(1)?;
@@ -275,24 +296,25 @@ impl Store {
                 let scope = links
                     .query_map([&id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                browsers.push(json!({"id":id,"name":name,"username":username,"admin":admin,"key":key,"signer":signer,"fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,"expires":expires,"status":status}));
+                browsers.push(json!({
+                    "id":id,"name":name,"username":username,"admin":admin,"key":key,"signer":signer,
+                    "fingerprint":fingerprint(&format!("{key}.{signer}")),"created":created,"hosts":scope,
+                    "expires":expires,"status":status,"accountId":row.get::<_,String>(13)?,
+                    "disabled":row.get::<_,bool>(14)?,"loggedIn":row.get::<_,bool>(15)?
+                }));
             }
         }
-        let kinds: Option<String> = self
-            .db
-            .query_row(
-                "SELECT kinds FROM subscriptions WHERE browser=?",
-                [&user.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let kinds: Vec<String> = serde_json::from_str(kinds.as_deref().unwrap_or("[]"))?;
-        Ok(json!({
+        let mut state = json!({
             "phase":if user.trusted{"ready"}else if user.admin_account{"twoFactorSetup"}else{"pending"},
             "admin":user.admin, "adminAccount":user.admin_account,
             "id":user.id, "username":user.username, "twoFactor":self.has_two_factor(&user.account_id)?,
-            "version":VERSION, "hosts":hosts, "browsers":browsers, "pushKinds":kinds
-        }))
+            "version":VERSION, "hosts":hosts, "browsers":browsers,
+        });
+        self.account_state(user, &mut state)?;
+        if let Value::Object(push) = crate::push::state(self, &user.id)? {
+            state.as_object_mut().unwrap().extend(push);
+        }
+        Ok(state)
     }
     pub fn changed(&self) {
         for peer in self.peers.values() {
@@ -302,14 +324,16 @@ impl Store {
     pub fn expire(&mut self) {
         let ts = now();
         self.challenges.retain(|_, until| *until > ts);
+        self.local_approvals
+            .retain(|_, preview| preview.confirm_by > ts);
         self.two_factor.expire(ts);
         let _ = self
             .db
             .execute("DELETE FROM pairings WHERE expires<=?", [ts]);
         let count=self.db.execute("DELETE FROM devices WHERE (expires!=0 AND expires<=?1)
-            OR (trusted=0 AND created<?2 AND (kind='host' OR user_id IN (SELECT id FROM users WHERE admin=0)
+            OR (trusted=0 AND pending_until<=?1 AND (kind='host' OR user_id IN (SELECT id FROM users WHERE admin=0)
                 OR NOT EXISTS(SELECT 1 FROM logins l WHERE l.browser=devices.id AND l.expires>?1)))",
-            params![ts,ts-86_400_000]).unwrap_or_default();
+            [ts]).unwrap_or_default();
         let sessions = self
             .db
             .execute("DELETE FROM logins WHERE expires<=?", [ts])

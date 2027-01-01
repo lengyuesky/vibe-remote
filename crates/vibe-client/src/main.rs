@@ -220,6 +220,16 @@ async fn post(
     Ok(data)
 }
 async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
+    // Approval can run alongside the relay, but two prompts for the same
+    // browser must not overwrite each other's local deadlines.
+    let local = dir.join(format!("trust-{}.json", vibe_protocol::digest(&browser)));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(local.with_extension("lock"))?;
+    lock.try_lock().context("请先完成该浏览器的另一次授权")?;
     let grant: Grant = serde_json::from_value(
         post(
             &config.url,
@@ -234,13 +244,12 @@ async fn recover(dir: &Path, config: &Config, browser: String) -> Result<()> {
         "浏览器",
         &fingerprint(&format!("{}.{}", grant.key, grant.signer)),
     )?;
-    let local = dir.join(format!("trust-{}.json", vibe_protocol::digest(&browser)));
     save_private(&local, &serde_json::to_vec(&grant)?)?;
     post(
         &config.url,
         "recover",
         Some(&config.token),
-        json!({"id":browser,"key":grant.key}),
+        json!({"id":browser,"key":grant.key,"expires":grant.expires}),
         Mode::Cli,
     )
     .await?;

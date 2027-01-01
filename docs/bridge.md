@@ -4,17 +4,30 @@
 
 ```ts
 interface Host { id:string; name:string; pending:boolean; online:boolean; ready:boolean; key:string; fingerprint:string; error?:string; latency?:number; version:string; expires:number; upgradeRequired?:boolean }
-interface Browser { id:string; name:string; username?:string; admin?:boolean; key:string; signer:string; fingerprint:string; status:'pending'|'trusted'|'unverified'; hosts:string[]; expires:number; created:number }
+interface Browser { id:string; name:string; username?:string; admin?:boolean; accountId?:string; disabled?:boolean; loggedIn?:boolean; key:string; signer:string; fingerprint:string; status:'pending'|'trusted'|'unverified'; hosts:string[]; expires:number; created:number }
+interface Policy { name:string; welcome:string; announcement:string; loginDays:number; pairMinutes:number; pendingHours:number; grantHours:number; allowPermanent:boolean; autoCheck:boolean }
+interface Account { id:string; username:string; admin:boolean; disabled:boolean; twoFactor:boolean }
+interface LoginDevice { id:string; name:string; current:boolean; expires:number; loggedIn:boolean }
+interface Deployment { listen:string; origin:string; tls:boolean; dataDir:string }
+interface QuietHours { start:number; end:number; offset:number }
 interface Update { current:string; available:boolean; version?:string; source?:string; note?:string; docker?:boolean; command?:string; auto?:boolean }
 const state = reactive({
  phase: 'loading'|'setup'|'login'|'twoFactorSetup'|'pending'|'ready', setupToken:'', error:'',
  id:'', peer:'', fingerprint:'', version:'', hosts:Host[], browsers:Browser[], connected:false, admin:false, offlineAt:0,
+ site:{ name:'Vibe Remote', welcome:'', announcement:'' }, policy:null as Policy|null, deployment:null as Deployment|null,
+ accountId:'', preferences:{} as Record<string,unknown>, accounts:Account[], loginDevices:LoginDevice[],
+ pushQuiet:null as QuietHours|null, pushSilent:undefined as boolean|undefined,
  username:'', adminAccount:false, twoFactor:undefined as boolean|undefined, pushSupported:false, pushKinds:string[], serverUpdate:null as Update|null,
 })
 async function init():Promise<void>
 async function setup(password:string, name:string, token?:string, username?:string):Promise<void>
 async function login(password:string, name:string, code?:string, username?:string):Promise<void>
-async function createUser(username:string, password:string):Promise<void>
+function createUser(username:string, password:string):Promise<void>
+function modifyUser(id:string, op:'enable'|'disable'|'logout'|'reset', password?:string):Promise<void>
+function changePassword(currentPassword:string, password:string):Promise<void>
+function logoutDevice(id:string):Promise<void>
+function savePolicy(policy:Policy, previous:Policy):Promise<void>
+async function updatePreferences(accountId:string, preferences:Record<string,unknown>):Promise<void>
 async function startTwoFactor(password:string):Promise<{secret:string,uri:string,expires:number}>
 async function startReplacement(password:string, code:string):ReturnType<typeof startTwoFactor>
 async function enableTwoFactor(code:string):Promise<string[]>
@@ -27,7 +40,7 @@ async function confirmHost(hostId:string):Promise<void>
 async function approve(browserId:string, hostIds:string[], hours?:number, replace?:boolean):Promise<void>
 async function revoke(id:string):Promise<void> // 主机/浏览器
 async function rename(id:string, name:string):Promise<void>
-async function push(kinds:string[]):Promise<void> // approval question complete error offline 为空表示关闭
+async function push(kinds:string[], quiet?:QuietHours|null, silent?:boolean):Promise<void> // approval question complete error offline 为空表示关闭
 async function checkUpdate(hostId?:string):Promise<Update> // 省略为服务端
 async function installUpdate(hostId?:string):Promise<void>
 async function autoUpdate(enabled:boolean, hostId?:string):Promise<void> // 自动检测
@@ -47,6 +60,10 @@ async function cached<T=any>(key:string):Promise<T|null>
 
 网页、接入端和服务端使用协议 2。`pair` 的 `siteFingerprint` 对应命令中 `--verify` 指定的站点公钥指纹。`host.pending` 为真时核对主机指纹，再调用 `confirmHost`。`host.upgradeRequired` 表示接入端需升级并重连。`state.peer` 是当前标签控制连接 ID，重连时可能更新。
 
-管理员浏览器无需授权。状态为 `unverified` 的管理员浏览器须重新登录并完成双重验证。普通账号的浏览器处于 `pending` 时可用 `approve` 授权。调整已授权范围时传 `replace=true`，使用 `hours=-1` 保留原截止时间，`0` 表示长期有效。
+管理员浏览器无需授权。状态为 `unverified` 的管理员浏览器须重新登录并完成双重验证。普通账号的浏览器处于 `pending` 时可用 `approve` 授权。新授权按站点默认值传入 `state.policy.grantHours`。调整已有授权时传 `replace=true`，`hours=-1` 可保留原截止时间。仅当站点允许长期授权时才能传 `0`。
+
+`state.site` 公开可读，`policy`、`deployment` 和 `accounts` 仅管理员可见。`savePolicy` 同时提交新值和编辑前的完整策略，服务端发现冲突时需重新载入。`modifyUser` 只接受普通账号 ID，重置密码时传新密码。`logoutDevice` 仅退出当前账号的其他浏览器，保留主机授权。
+
+`updatePreferences` 只传当前账号 ID 和改动的[账号偏好](workbench.md#偏好设置)。`push` 按浏览器单独保存订阅。免打扰时段从 `quiet.start` 开始，到 `quiet.end` 恢复推送，两者均为本地零点起的分钟数，支持跨午夜。`offset` 为保存时本地相对 UTC 的分钟偏移，东八区为 480。开启 `silent` 后，Service Worker 在显示通知时请求静音。旧版服务端未返回 `pushSilent` 时仅提供事件选择。
 
 `rpc(id,'host.info')` 返回 [HostInfo](../web/src/groups.ts)，包括平台、版本、授权根、Shell 开关、资源占用、索引数、缓存大小和诊断。CPU 单位为百分比，容量单位为字节，运行时长单位为秒。根目录和 Shell 在本机配置。其余 RPC 见 [会话](agents.md#rpc-约定) 和 [工作区](workspace.md#rpc-约定)。

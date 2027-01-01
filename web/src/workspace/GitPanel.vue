@@ -7,7 +7,7 @@ import {
 import { rpc } from '../bridge'
 import { host, loadProjects, machines } from '../catalog'
 import Modal from '../components/Modal.vue'
-import { alertUser, basename, errorText } from '../ui'
+import { alertUser, basename, errorText, prefs } from '../ui'
 import { join } from './files'
 import type { Project, WorkspaceDoc } from './types'
 
@@ -48,8 +48,10 @@ function call<T = unknown>(name: string, args: Record<string, unknown> = {}) {
 let active = false
 let timer = 0
 let revision = 0
-async function sync(reason: 'manual' | 'action' | 'poll' = 'poll') {
-  if (!trusted.value || (reason !== 'action' && (loading.value || running.value))) return
+async function sync(reason: 'manual' | 'action' | 'poll' | 'activate' = 'poll') {
+  if (!trusted.value) return
+  // 切回面板时可以替换上一次读取。写操作尚未完成时则等待操作结束后再读取。
+  if (loading.value ? reason !== 'activate' : running.value && reason !== 'action') return
   const request = ++revision
   loading.value = true
   try {
@@ -104,7 +106,16 @@ function showFile(file: string, kind: 'file' | 'diff', inIndex = false) {
     staged: kind === 'diff' ? inIndex : undefined })
 }
 function stage(files: Change[], undo: boolean) {
+  if (prefs.gitConfirmStage) {
+    const question = [(undo ? '取消暂存' : '暂存') + '以下 ' + files.length + ' 项？', props.path, '', ...files.map(c => c.file)]
+    if (!confirm(question.join('\n'))) return
+  }
   run(async () => { await call(undo ? 'git.unstage' : 'git.stage', { files: files.map(c => c.file) }) })
+}
+function commitShortcut(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return
+  event.preventDefault()
+  if (!event.repeat) commit()
 }
 function commit() {
   const { branch, indexVersion, hidden } = status.value || {}
@@ -172,8 +183,10 @@ function stopSync() {
 }
 onActivated(() => {
   active = true
-  sync()
-  timer = window.setInterval(() => { if (!document.hidden && !modal.value) sync() }, 4000)
+  sync('activate')
+  timer = window.setInterval(() => {
+    if (prefs.gitRefresh === 'auto' && !document.hidden && !modal.value) sync()
+  }, 4000)
 })
 onDeactivated(stopSync)
 onBeforeUnmount(stopSync)
@@ -201,7 +214,7 @@ onBeforeUnmount(stopSync)
         <button class="icon" :title="status.origin ? '推送到 ' + status.origin : '未找到可用的 origin'" aria-label="推送当前分支" :disabled="running || !status.origin || !status.branch || !status.head" @click="push"><ArrowUp /></button>
       </header>
       <div class="commit">
-        <textarea class="control" v-model="message" rows="2" placeholder="输入提交说明" aria-label="提交说明" :disabled="running" @keydown.ctrl.enter="commit" @keydown.meta.enter="commit" />
+        <textarea class="control" v-model="message" rows="2" placeholder="输入提交说明" aria-label="提交说明" :disabled="running" @keydown.enter="commitShortcut" />
         <button class="btn primary" :disabled="running || !staged.length || !message.trim() || !status.branch || !!status.hidden" @click="commit">
           <GitCommitHorizontal />提交{{ staged.length ? '已暂存的 ' + staged.length + ' 项' : '' }}
         </button>

@@ -1,4 +1,4 @@
-// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch] [--sandbox]。
+// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch | --settings] [--sandbox]。
 // --server-only 仅测站点 API。其余默认使用 Chrome，或设置 VIBE_DESKTOP_CHROMIUM / VIBE_DESKTOP_WEBKIT。
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
@@ -12,8 +12,9 @@ const { setTimeout: delay } = require('node:timers/promises')
 
 const { clientBinary, serverBinary, start, onceOnly } = require('./pipe.cjs')
 const touch = process.argv.includes('--touch') && require('./touch.cjs')
-const testWorkbench = touch || process.argv.includes('--workbench')
-const copy = testWorkbench && process.platform !== 'win32' && require('./copy.cjs')
+const settings = process.argv.includes('--settings') && require('./settings.cjs')
+const testWorkbench = touch || settings || process.argv.includes('--workbench')
+const copy = testWorkbench && !settings && process.platform !== 'win32' && require('./copy.cjs')
 const chromiumSandbox = process.argv.includes('--sandbox')
 let step = '准备测试目录'
 
@@ -160,7 +161,8 @@ async function test(dir) {
     if (testWorkbench) {
       // 使用临时浏览器配置和独立的本地服务，不触碰系统剪贴板。
       await launchBrowser()
-      web = await browser.newPage(touch ? { viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true } : {})
+      const context = await browser.newContext(touch ? { viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true } : {})
+      web = await context.newPage()
       web.setDefaultTimeout(15000)
       await web.goto(origin + '/#setup=' + token)
       await web.getByPlaceholder('例如，个人 Mac').fill('E2E')
@@ -230,6 +232,10 @@ async function test(dir) {
       await mobile.getByRole('button', { name: '使用恢复码' }).click()
       await mobile.locator('#verification-code').fill(recoveryCode)
       await login.click()
+      if (settings) {
+        await settings({ web, mobile, browser, origin, host, api, step: text => { step = text } })
+        return
+      }
       await mobile.getByRole('navigation').getByRole('button', { name: '设备管理' }).click()
 
       step = '手机管理员看到撤销入口，能重命名原浏览器'
@@ -351,7 +357,7 @@ async function test(dir) {
     const pair = { action: 'connect', url, code, verify, name: '开发主机', roots: [roots[0]], shell: false }
     const invalid = { ...pair, code: (code[0] === '0' ? '1' : '0') + code.slice(1) }
     const error = await onceOnly(dir, env, invalid, 'error')
-    assert.match(error.message, /配对码无效.*已过期.*重新复制/)
+    assert.match(error.message, /配对码无效.*已过期.*重新复制.*倒计时/)
     assert(!JSON.stringify(error).includes(invalid.code))
 
     step = '通过桌面管道配对、核对首次上线与主机指纹'
@@ -375,6 +381,10 @@ async function test(dir) {
     } else await api('confirm', { id: host.id, key: host.key })
     await hostState(true, host)
     if (web) await testMobileAdmin(host)
+    if (settings) {
+      console.log('通过设置中心桌面与手机布局、账号同步、偏好导入导出、分类清理、站点策略与普通账号授权')
+      return
+    }
     await client.stop()
     await hostState(false, host)
 
@@ -443,7 +453,7 @@ async function main() {
 
 main().catch(error => {
   // Playwright 的错误上下文可能带有填入的配对码。仅输出阶段、错误类型和测试行号。
-  const line = error.stack?.match(/(?:e2e|ui|pipe|copy|touch)\.cjs:\d+:\d+/)?.[0] || ''
+  const line = error.stack?.match(/(?:e2e|ui|pipe|copy|touch|settings)\.cjs:\d+:\d+/)?.[0] || ''
   console.error('桌面端回归失败：%s (%s %s)', step, error.name, line)
   process.exitCode = 1
 })

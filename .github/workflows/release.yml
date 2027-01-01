@@ -316,19 +316,24 @@ jobs:
 
           **从 v0.1.5 或更早版本升级时，请先[备份两端数据并阅读升级步骤]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/deployment.md#升级到协议-2)。** 服务端和接入端必须同步升级到协议 2。首次升级请手动替换整个桌面应用，刷新网页后用管理员账号重新登录并完成双重验证。
 
-          ### 工作台与桌面版
+          ### 工作台偏好
 
-          - 网页和桌面版统一了浅色、深色界面。首次打开工作台时，先显示「添加主机」，配对后按原有偏好显示侧栏。
-          - 在 iPad 和 iPhone 上使用桌面网站时，可以横滑标签、点按分屏和使用终端辅助键。软键盘收起后，空间足够时会恢复分屏。
-          - 在空闲的 Codex 或 Claude Code 聊天中点「会话操作 → 复制会话」，即可在新标签中独立续聊。两个会话共用同一工作目录。
-          - 管理员可在任一设备完成双重验证后管理主机。普通账号仍按浏览器授权。桌面版支持自动更新，仅在空闲时安装。
+          - 在电脑或手机上打开「偏好设置」，搜索并调整外观、对话、终端、编辑器、Git 和快捷键。标有「当前账号」的选项默认跨设备同步，可在「通用」中关闭。
+          - 新建会话时可预选主机上可用的 Codex 或 Claude Code。工作台偏好不会改写原生 CLI 配置。
+          - 在「通知」中设置声音和跨午夜的免打扰时段。在「存储与数据」中导入、导出个人偏好，或分类清理本机缓存，保留草稿和主机授权。
+
+          ### 账号、主机与站点管理
+
+          - 在「账号与安全」中修改密码、查看登录设备或让其他设备退出。管理员可重置普通账号密码、强制退出、停用或恢复账号。
+          - 管理员可在「主机管理」中调整并发数、空闲回收和历史发现，在「系统管理」中设置站点名称、公告及登录、配对和授权期限。期限调整仅对新签发生效。
+          - 从 v0.2.0 升级时继续使用协议 2。更新服务端并刷新网页后即可使用[设置中心]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/workbench.md#偏好设置)。
 
           ### 下载与安装
 
           - 服务端镜像为 \`$IMAGE:$tag\`，支持 Linux AMD64 和 ARM64。
           - 桌面版选 \`vibe-desktop\`，命令行版选 \`vibe-client\`。Apple Silicon 选 macos-arm64，Intel Mac 选 macos-x64，Windows 选 windows-x64，Linux 按架构选 linux-x64 或 linux-arm64。
           - 用 \`SHA256SUMS\` 核对压缩包后完整解压。macOS 桌面版仅做临时签名，未经 Apple 公证。Windows 桌面版未签名。
-          - 桌面版改用系统 WebView。Windows 需要 WebView2 运行时，Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。
+          - 桌面版使用系统 WebView。Windows 需要 WebView2 运行时，Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。
           - 在网页点「添加主机」。桌面版打开 Vibe Remote，粘贴配对命令并选择授权目录。命令行版在目标项目目录执行配对命令。回到网页核对主机指纹。
 
           [部署与升级]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/deployment.md) · [工作台使用]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/workbench.md)

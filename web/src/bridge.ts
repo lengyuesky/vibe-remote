@@ -9,9 +9,21 @@ export interface Host {
 }
 export interface Browser {
   id: string; name: string; username?: string; admin?: boolean; key: string; signer: string; fingerprint: string
+  accountId?: string; disabled?: boolean; loggedIn?: boolean
   status: 'pending' | 'trusted' | 'unverified'
   hosts: string[]; expires: number; created: number
 }
+export interface Policy {
+  name: string; welcome: string; announcement: string
+  loginDays: number; pairMinutes: number; pendingHours: number; grantHours: number
+  allowPermanent: boolean; autoCheck: boolean
+}
+export interface Account {
+  id: string; username: string; admin: boolean; disabled: boolean; twoFactor: boolean
+}
+interface Deployment { listen: string; origin: string; tls: boolean; dataDir: string }
+interface LoginDevice { id: string; name: string; current: boolean; expires: number; loggedIn: boolean }
+export interface QuietHours { start: number; end: number; offset: number }
 export interface Update {
   current: string; available: boolean; version?: string; source?: string; note?: string
   docker?: boolean; command?: string; auto?: boolean
@@ -20,7 +32,12 @@ type Phase = 'loading' | 'setup' | 'login' | 'twoFactorSetup' | 'pending' | 'rea
 export const state = reactive({
   phase: 'loading' as Phase, setupToken: '', error: '', id: '', peer: '', fingerprint: '', version: '',
   hosts: [] as Host[], browsers: [] as Browser[], connected: false, admin: false, offlineAt: 0,
+  accounts: [] as Account[], loginDevices: [] as LoginDevice[],
+  policy: null as Policy | null, deployment: null as Deployment | null,
   username: '', adminAccount: false, twoFactor: undefined as boolean | undefined,
+  site: { name: 'Vibe Remote', welcome: '', announcement: '' }, accountId: '',
+  preferences: {} as Record<string, unknown>,
+  pushQuiet: null as QuietHours | null, pushSilent: undefined as boolean | undefined,
   pushSupported: false, pushKinds: [] as string[], serverUpdate: null as Update | null,
 })
 
@@ -268,12 +285,22 @@ export async function refresh() {
   clearTimeout(reconnectTimer)
   if (state.version !== data.version) state.serverUpdate = null
   state.version = data.version
+  state.site = data.site || { name: 'Vibe Remote', welcome: '', announcement: '' }
+  state.accountId = data.phase === 'ready' ? data.accountId || '' : ''
+  state.preferences = data.preferences || {}
+  state.pushQuiet = data.pushQuiet || null
+  // 旧版只保存事件类型，缺失和明确关闭静音需要区分。
+  state.pushSilent = Object.hasOwn(data, 'pushQuiet') ? data.pushSilent : undefined
   state.id = data.id || ''
   state.adminAccount = !!data.adminAccount
   state.admin = data.phase === 'ready' && !!data.admin
   state.username = data.username || ''
   state.twoFactor = data.twoFactor
   state.browsers = data.browsers || []
+  state.loginDevices = data.phase === 'ready' ? data.loginDevices || [] : []
+  state.accounts = state.admin ? data.accounts || [] : []
+  state.policy = state.admin ? data.policy || null : null
+  state.deployment = state.admin ? data.deployment || null : null
   state.pushKinds = data.pushKinds || []
   if (data.phase !== 'ready') {
     disconnect()
@@ -300,7 +327,7 @@ export async function refresh() {
     connectHost(host).catch(err => { host.error = String(err) })
   }
   state.offlineAt = Date.now()
-  await cache('offline', { format: 2, id: state.id, hosts, offlineAt: state.offlineAt, version: state.version })
+  await cache('offline', { format: 2, id: state.id, accountId: state.accountId, hosts, offlineAt: state.offlineAt, version: state.version })
 }
 
 export async function init() {
@@ -348,7 +375,7 @@ export async function init() {
     if (previous?.format !== 2 || state.phase !== 'loading') throw error
     const { id, hosts, offlineAt, version } = previous
     for (const host of hosts) { host.online = false; host.ready = false }
-    Object.assign(state, { id, hosts, offlineAt, version, phase: 'ready', connected: false })
+    Object.assign(state, { id, accountId: previous.accountId || '', hosts, offlineAt, version, phase: 'ready', connected: false })
   }
 }
 async function authenticate(action: 'login' | 'setup', password: string, name: string, extra: { username: string; token?: string; code?: string }) {
@@ -367,8 +394,25 @@ export async function login(password: string, name: string, code?: string, usern
 export function setup(password: string, name: string, token = state.setupToken, username = 'admin') {
   return authenticate('setup', password, name, { username, token })
 }
-export async function createUser(username: string, password: string) {
-  await api('create-user', { username, password })
+async function saveSettings(action: string, body: unknown) {
+  await api(action, body)
+  // 更改已生效。读取最新状态失败时只重试同步，不重复提交密码或管理操作。
+  await refresh().catch(schedule)
+}
+export function createUser(username: string, password: string) {
+  return saveSettings('create-user', { username, password })
+}
+export function modifyUser(id: string, op: 'enable' | 'disable' | 'logout' | 'reset', password?: string) {
+  return saveSettings('manage-user', { id, op, password })
+}
+export function changePassword(currentPassword: string, password: string) {
+  return saveSettings('change-password', { currentPassword, password })
+}
+export function logoutDevice(id: string) {
+  return saveSettings('logout-device', { id })
+}
+export function savePolicy(policy: Policy, previous: Policy) {
+  return saveSettings('settings', { policy, previous })
 }
 export function startTwoFactor(password: string): Promise<{ secret: string; uri: string; expires: number }> {
   return api('2fa-start', { password })
@@ -401,9 +445,14 @@ export async function logout() {
   savingCodesFor = ''
   state.admin = state.adminAccount = false
   state.twoFactor = undefined
-  state.id = state.username = ''
+  state.id = state.username = state.accountId = ''
+  state.preferences = {}
+  state.serverUpdate = null
   state.hosts = []
   state.browsers = []
+  state.loginDevices = []
+  state.accounts = []
+  state.policy = state.deployment = null
   state.phase = 'login'
   await clearCache()
   await refresh()
@@ -444,18 +493,35 @@ export async function rename(id: string, name: string) {
   await api('rename', { id, name })
   await refresh()
 }
-export async function push(kinds: string[]) {
+export async function updatePreferences(accountId: string, preferences: Record<string, unknown>) {
+  await api('preferences', { accountId, preferences })
+  if (state.accountId === accountId) await refresh().catch(schedule)
+}
+export async function push(kinds: string[], quiet: QuietHours | null = null, silent = false) {
+  if (!kinds.length) {
+    await api('push', { kinds })
+    const registration = await navigator.serviceWorker?.getRegistration().catch(() => undefined)
+    await registration?.pushManager?.getSubscription().then(s => s?.unsubscribe()).catch(() => {})
+    await refresh()
+    return
+  }
   if (!state.pushSupported) throw new Error('当前浏览器无法订阅推送')
-  if (kinds.length && await Notification.requestPermission() !== 'granted') throw new Error('请允许浏览器接收通知')
-  const registration = await navigator.serviceWorker.ready
+  if (await Notification.requestPermission() !== 'granted') throw new Error('请允许浏览器接收通知')
+  const registration = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('推送服务尚未就绪，请刷新后重试')), 10000)),
+  ])
   const manager = registration.pushManager
   let subscription = await manager.getSubscription()
-  if (kinds.length && !subscription) {
+  if (!subscription) {
     const { key } = await api('push-key')
     subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: decode(key) })
   }
-  await api('push', { kinds, endpoint: subscription?.endpoint })
-  if (!kinds.length) await subscription?.unsubscribe()
+  // 推送消息为空，浏览器声音选项单独保存在本机供服务工作线程读取。
+  const settings = await caches.open('vibe-notifications')
+  const options = state.pushSilent === undefined ? {} : { quiet, silent }
+  await api('push', { kinds, ...options, endpoint: subscription.endpoint })
+  await settings.put('/notification-silent', new Response(silent ? '1' : '0'))
   await refresh()
 }
 const versions = new Map<string, string>()

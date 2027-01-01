@@ -3,7 +3,7 @@ import { cache, cached, rpc, state } from './bridge'
 import type { Project, WorkspaceDoc } from './workspace/types'
 import { hosts, host, loadProjects, machines, online, removed, session, upsert } from './catalog'
 import type { Session } from './groups'
-import { mobile, report } from './ui'
+import { mobile, prefs, report } from './ui'
 
 export type Screen = 'activity' | 'devices' | 'projects' | 'view' | 'files'
 export type Dialog = 'pair' | 'devices' | 'settings' | 'create' | 'history' | 'project' | 'search' | 'activity' | ''
@@ -94,10 +94,12 @@ export function split(key?: string) {
   view.maximized = false
   activate(candidate)
 }
-export function close(tab: Tab) {
-  if (tab.dirty && !confirm('“' + tab.title + '”有未保存的修改，确定放弃并关闭吗？')) return
+export function close(tab: Tab, automatic = false) {
   const index = view.tabs.indexOf(tab)
   if (index < 0) return
+  const title = tab.id ? session(tab.hostId, tab.id)?.title || tab.title : tab.title
+  if (!automatic && !tab.dirty && prefs.confirmClose && !confirm('关闭“' + title + '”标签？' + (tab.id ? '正在运行的任务将继续。' : ''))) return
+  if (tab.dirty && !confirm('“' + title + '”有未保存的修改，确定放弃并关闭吗？')) return
   view.tabs.splice(index, 1)
   if (tab.key === view.secondary) view.secondary = ''
   else if (tab.key === view.primary) {
@@ -133,7 +135,7 @@ export async function removeProject(path: string, external = false) {
   try {
     if (!external) await rpc(id, 'project.remove', { path })
     await loadProjects(id)
-    for (const tab of tabs) if (!tab.dirty) close(tab)
+    for (const tab of tabs) if (!tab.dirty) close(tab, true)
     if (view.hostId === id && view.cwd === path) switchHost(id)
   } catch (err) { report(err) }
 }
@@ -147,7 +149,13 @@ export function addMention(path: string) {
   }
 }
 export function useLayout() {
-  const restored = ref(false)
+  // 从通知进入时，收件箱优先于设备上的启动偏好。
+  const startPage = location.hash === '#inbox' ? 'activity' : prefs.startPage
+  if (startPage === 'devices' || startPage === 'activity') show(startPage)
+  if (startPage === 'projects') view.screen = 'projects'
+  if (startPage === 'home' || startPage === 'resume') view.screen = 'view'
+  let disposed = false
+  let restored = false
   function snapshot() {
     return {
       hostId: view.hostId, cwd: view.cwd, tabs: view.tabs.filter(t => !t.dirty).map(t => ({ ...t, dirty: false })),
@@ -157,16 +165,20 @@ export function useLayout() {
   }
   const key = mobile.value ? 'layout/mobile' : 'layout/desktop'
   cached<ReturnType<typeof snapshot>>(key).then(layout => {
-    if (!layout || view.tabs.length || !host(layout.hostId)) return
+    if (disposed || !layout || view.tabs.length || !host(layout.hostId)) return
+    if (startPage === 'home' || startPage === 'projects') {
+      switchHost(layout.hostId, layout.cwd)
+      return
+    }
     const tabs = layout.tabs.filter(t => host(t.hostId))
     Object.assign(view, layout, { tabs })
     if (!tabs.some(t => t.key === view.primary)) view.primary = tabs[0]?.key || ''
-    if (!tabs.some(t => t.key === view.secondary)) view.secondary = ''
+    if (view.secondary === view.primary || !tabs.some(t => t.key === view.secondary)) view.secondary = ''
     if (!focused.value) view.focus = view.primary
-  }).catch(report).finally(() => { restored.value = true })
+  }).catch(report).finally(() => { restored = true })
   watch(() => hosts.value.map(h => h.id), ids => {
     if (!ids.includes(view.hostId)) switchHost(ids[0] || '')
-    for (const tab of [...view.tabs]) if (!ids.includes(tab.hostId)) { tab.dirty = false; close(tab) }
+    for (const tab of [...view.tabs]) if (!ids.includes(tab.hostId)) { tab.dirty = false; close(tab, true) }
   }, { immediate: true })
   watch(() => currentMachine.value?.projects, projects => {
     if (!view.cwd && projects?.length) switchHost(view.hostId)
@@ -174,16 +186,18 @@ export function useLayout() {
   watch(removed, info => {
     if (!info) return
     const tab = tabFor(info.hostId, info.id)
-    if (tab) close(tab)
+    if (tab) close(tab, true)
   })
   let saveTimer: number
   watch(snapshot, () => {
-    if (!restored.value) return
+    if (!restored) return
     clearTimeout(saveTimer)
     saveTimer = window.setTimeout(() => cache(key, snapshot()).catch(report), 250)
   }, { deep: true })
   onUnmounted(() => {
+    disposed = true
     clearTimeout(saveTimer)
-    Object.assign(view, { screen: 'activity', dialog: '', hostId: '', cwd: '', tabs: [], primary: '', secondary: '', focus: '', shell: '', showShell: false, maximized: false })
+    Object.assign(view, { screen: 'activity', dialog: '', hostId: '', cwd: '', tabs: [], primary: '', secondary: '', focus: '', shell: '', showShell: false, maximized: false, rightOverlay: false })
   })
+  return startPage
 }

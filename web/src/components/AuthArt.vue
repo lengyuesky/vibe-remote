@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { LockKeyhole } from 'lucide-vue-next'
+import { state } from '../bridge'
 import RemoteLandscape from './RemoteLandscape.vue'
 </script>
 
 <template>
   <section class="art">
-    <div class="wordmark row"><img alt="" src="/icon-192.png" />Vibe Remote</div>
+    <div class="wordmark row"><img alt="" src="/icon-192.png" /><span class="ellipsis" :title="state.site.name">{{ state.site.name }}</span></div>
     <div class="intro">
       <strong>远程开发工作台</strong>
       <span class="row"><LockKeyhole />端到端加密</span>

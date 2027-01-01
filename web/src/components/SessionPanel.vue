@@ -4,7 +4,7 @@ import { Box, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCi
 import { rpc } from '../bridge'
 import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
 import { openSession, show, switchHost } from '../bench'
-import { agentNames, basename, canChange, controls, copyText, date, report } from '../ui'
+import { agentNames, basename, canChange, controls, copyText, date, prefs, report } from '../ui'
 import type { Options, Session } from '../groups'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
@@ -63,7 +63,13 @@ function jump() {
   lastTop = el.scrollTop
   bottom.value = true
 }
-const observer = new ResizeObserver(() => { if (bottom.value) jump() })
+const observer = new ResizeObserver(() => {
+  if (prefs.autoScroll && bottom.value) jump()
+  else if (scroller.value?.clientHeight) {
+    const el = scroller.value
+    bottom.value = el.scrollHeight - el.clientHeight - el.scrollTop < 60
+  }
+})
 function scrolled() {
   const el = scroller.value
   if (!el?.clientHeight) return
@@ -88,7 +94,7 @@ watch([content, scroller], ([node, viewport]) => {
   if (node) observer.observe(node)
   if (viewport) observer.observe(viewport)
 })
-watch([reset, () => props.active], () => { if (props.active && bottom.value) nextTick(jump) })
+watch([reset, () => props.active], () => { if (props.active && bottom.value && prefs.autoScroll) nextTick(jump) })
 watch([visible, () => props.active, () => s.value?.unread, connected], () => {
   if (visible.value && props.active && s.value?.unread && connected.value) updateSession(props.hostId, s.value, 'read').catch(report)
 }, { immediate: true })
@@ -125,9 +131,13 @@ function end() {
 function remove() {
   if (confirm('从 Vibe Remote 移除此会话及其本地缓存？原生历史由 CLI 管理。')) action('delete')
 }
+function compact() {
+  if (confirm('由原生 Agent 压缩当前会话的上下文？后续对话将使用压缩后的内容，部分细节可能丢失。')) action('compact')
+}
 function rollback() {
-  const turns = Number(prompt('回退最近几轮对话？目录中的文件请单独通过 Git 核对。', '1'))
-  if (Number.isSafeInteger(turns) && turns > 0) action('rollback', { turns })
+  const turns = Number(prompt('从原生会话中回退最近几轮对话？', '1'))
+  if (!Number.isSafeInteger(turns) || turns <= 0) return
+  if (confirm('确认回退“' + s.value?.title + '”最近 ' + turns + ' 轮对话？这会改变 CLI 历史，工作目录中的文件会保留。')) action('rollback', { turns })
 }
 function switchMode(current: Session) {
   if (current.mode === 'terminal' && !current.nativeId) {
@@ -176,9 +186,11 @@ async function trust() {
           <button v-else-if="caps.includes('chat') && caps.includes('terminal')" :disabled="!writable || !trusted || !!s.claudeFork || (s.mode === 'chat' ? !canChange(s) : !!s.pid)" @click="switchMode(s)">
             <SquareTerminal v-if="s.mode === 'chat'" /><MessageSquare v-else />{{ s.mode === 'chat' ? '切换到原生终端' : s.pid ? '结束进程后可切回聊天' : '切换到聊天' }}
           </button>
-          <template v-if="s.mode === 'chat'">
-            <button v-if="caps.includes('compact')" :disabled="!writable || !s.pid || !canChange(s)" @click="action('compact')">压缩上下文</button>
+          <template v-if="s.mode === 'chat' && (caps.includes('compact') || caps.includes('rollback'))">
+            <div class="menu-caption">原生会话 · 影响 CLI</div>
+            <button v-if="caps.includes('compact')" :disabled="!writable || !s.pid || !canChange(s)" @click="compact">压缩上下文</button>
             <button v-if="caps.includes('rollback')" :disabled="!writable || !s.nativeId || !canChange(s)" @click="rollback">回退对话</button>
+            <hr class="line" />
           </template>
           <button :disabled="!canManage || !s.pid" class="danger" @click="end">结束进程</button>
           <button :disabled="!canManage || !!s.pid || !!s.queue.length" class="danger" @click="remove">删除网页记录</button>
@@ -207,7 +219,7 @@ async function trust() {
             </template>
           </div>
           <article v-for="msg of messages" :key="msg.id" :class="msg.role">
-            <details v-if="msg.role === 'reasoning' || msg.role === 'tool'">
+            <details v-if="msg.role === 'reasoning' || msg.role === 'tool'" :open="msg.role === 'tool' ? !prefs.collapseTools : !prefs.collapseThinking">
               <summary><Wrench v-if="msg.role === 'tool'" /><FlaskConical v-else />{{ msg.title || (msg.role === 'tool' ? '工具调用' : '思考摘要') }}<ChevronDown /></summary>
               <pre>{{ msg.text }}</pre>
             </details>
@@ -291,6 +303,13 @@ article pre { margin-top: 9px; line-height: 1.65; max-height: 44dvh; overflow: a
 .jump { position: relative; }
 .jump button { position: absolute; top: -40px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); }
 .session-panel > .note { border-radius: 0; padding-block: 6px; }
+html[data-density=compact] .message-list { gap: 9px; padding-block: 12px; }
+html[data-density=compact] .user .plain { padding: 7px 12px; }
+html[data-density=compact] .message-meta { margin-top: 0; }
+html[data-density=compact] article > header { margin-bottom: 5px; }
+html[data-density=compact]:not([data-touch]) .session-bar:not(.shell) { min-height: 35px; padding-block: 2px; }
+html[data-density=compact]:not([data-touch]) article details { padding-block: 5px; }
+html[data-touch] article summary { min-height: 32px; }
 @media(max-width:760px) {
   .session-bar { padding: 3px 7px; gap: 5px; }
   .agent-title { display: none; }

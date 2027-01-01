@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { Compartment, EditorState, Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
-import { LanguageDescription } from '@codemirror/language'
+import { indentUnit, LanguageDescription } from '@codemirror/language'
+import { indentWithTab } from '@codemirror/commands'
 import { languages } from '@codemirror/language-data'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { basicSetup } from 'codemirror'
 import { ArrowDownToLine, Columns2, Copy, FileCode2, LoaderCircle, RefreshCw, Save, WrapText, X } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { rpc } from '../bridge'
-import { alertUser, bytes, copyText, errorText, theme } from '../ui'
+import { alertUser, bytes, copyText, errorText, prefs, theme } from '../ui'
+import { splitDiff } from './diff'
 import { download, receive, upload } from './files'
 import type { WorkspaceDoc } from './types'
 
@@ -22,7 +24,6 @@ const saving = ref(false)
 const error = ref('')
 const progress = ref('')
 const mode = ref('')
-const wrapped = ref(false)
 const conflict = ref(false)
 const external = shallowRef<string>()
 const source = shallowRef<string>()
@@ -31,12 +32,19 @@ const delta = ref('')
 const location = ref('')
 const panel = ref<HTMLDivElement>()
 const diff = computed(() => props.doc.kind === 'diff')
-const lines = computed(() => delta.value.split('\n'))
+const defaultWrap = computed(() => diff.value ? prefs.gitWrap : prefs.editorWrap)
+const wrapped = ref(defaultWrap.value)
+const split = computed(() => prefs.gitDiff === 'split')
+const lines = computed(() => {
+  const lines = delta.value.split('\n')
+  return split.value ? splitDiff(lines) : lines
+})
 const mime: Record<string, string> = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', png: 'image/png', gif: 'image/gif', avif: 'image/avif',
 }
 const coloring = new Compartment()
 const wrapping = new Compartment()
+const indentation = new Compartment()
 const grammar = new Compartment()
 const lifetime = new AbortController()
 const editor = shallowRef<EditorView>()
@@ -44,14 +52,23 @@ const maxSize = 8 * 1024 * 1024
 let version: string | undefined
 let timer = 0
 let syncing = false
+let queuedDiff = false
 let original: Blob | undefined
 let bom = false
 let separator = '\n'
 
 watch(changed, value => emit('dirty', value))
 watch(theme, value => editor.value?.dispatch({ effects: coloring.reconfigure(value === 'dark' ? oneDark : []) }))
+watch(defaultWrap, value => { wrapped.value = value })
 watch(wrapped, value => editor.value?.dispatch({ effects: wrapping.reconfigure(value ? EditorView.lineWrapping : []) }))
+watch(() => prefs.editorIndent, value => editor.value?.dispatch({ effects: indentation.reconfigure(indent(value)) }))
+watch([() => prefs.editorSize, () => prefs.editorLines], () => editor.value?.requestMeasure(), { flush: 'post' })
 watch(() => props.doc.line, line => goTo(line))
+watch(() => props.doc, doc => { if (doc.kind === 'diff') refreshDiff() })
+
+function indent(width: number) {
+  return [EditorState.tabSize.of(width), indentUnit.of(' '.repeat(width))]
+}
 
 function goTo(n?: number) {
   const view = editor.value
@@ -73,7 +90,9 @@ function createEditor(text: string) {
       EditorView.contentAttributes.of({ 'aria-label': '代码编辑器', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
       coloring.of(theme.value === 'dark' ? oneDark : []),
       wrapping.of(wrapped.value ? EditorView.lineWrapping : []),
+      indentation.of(indent(prefs.editorIndent)),
       grammar.of([]),
+      keymap.of([indentWithTab]),
       Prec.high(keymap.of([{ key: 'Mod-s', run: () => { save(); return true } }])),
       EditorView.updateListener.of(update => {
         if (update.docChanged) changed.value = update.state.sliceDoc() !== source.value
@@ -102,16 +121,27 @@ function release() {
 function transferring(done: number, total: number) { progress.value = bytes(done) + ' / ' + bytes(total) }
 
 async function refreshDiff() {
-  if (syncing) return
+  if (syncing) {
+    queuedDiff = true
+    return
+  }
   syncing = true
+  queuedDiff = false
+  const doc = props.doc
   try {
     const result = await rpc<{ text: string }>(props.hostId, 'git.diff', {
-      path: props.doc.project, file: props.doc.file, staged: props.doc.staged,
+      path: doc.project, file: doc.file, staged: doc.staged,
     })
+    if (queuedDiff || doc !== props.doc) return
     delta.value = result.text
     error.value = ''
-  } catch (e) { error.value = errorText(e) }
-  finally { syncing = false }
+  } catch (e) {
+    if (!queuedDiff && doc === props.doc) error.value = errorText(e)
+  } finally {
+    syncing = false
+    // 读取期间的多次重开或手动刷新只补读最后一次。
+    if (queuedDiff && diff.value && !lifetime.signal.aborted) refreshDiff()
+  }
 }
 
 async function load() {
@@ -215,7 +245,7 @@ onMounted(() => {
   load()
   if (diff.value) {
     timer = window.setInterval(() => {
-      if (!document.hidden && panel.value?.getClientRects().length) refreshDiff()
+      if (!syncing && prefs.gitRefresh === 'auto' && !document.hidden && panel.value?.getClientRects().length) refreshDiff()
     }, 4000)
   }
 })
@@ -245,13 +275,21 @@ defineExpose({ save })
       <button v-if="conflict" class="btn small" @click="compare"><Columns2 />查看磁盘版本</button>
     </div>
     <div v-if="diff && delta" class="diff mono" :class="{ wrapped }">
-      <div class="diff-body"><div v-for="(line, n) in lines" :key="n" :class="kind(line)">{{ line || ' ' }}</div></div>
+      <div class="diff-body" :class="{ split }">
+        <template v-for="(line, n) in lines" :key="n">
+          <div v-if="typeof line === 'string'" class="full" :class="kind(line)">{{ line || ' ' }}</div>
+          <template v-else>
+            <div :class="{ removed: line.before?.startsWith('-') }">{{ line.before || ' ' }}</div>
+            <div :class="{ added: line.after?.startsWith('+') }">{{ line.after || ' ' }}</div>
+          </template>
+        </template>
+      </div>
     </div>
     <div v-else-if="diff && !loading && !error" class="empty muted">该文件没有可显示的变更</div>
     <div v-else-if="image" class="preview"><img :src="image" :alt="doc.name" @error="error = '无法显示此图片'" /></div>
     <div v-else-if="binary" class="empty"><p>二进制文件或其他编码</p><button class="btn" @click="downloadFile">下载文件</button></div>
-    <div v-show="source !== undefined" class="panes">
-      <div ref="editorRoot" class="code" />
+    <div v-show="source !== undefined" class="panes" :style="{ '--editor-size': prefs.editorSize + 'px' }">
+      <div ref="editorRoot" class="code" :class="{ 'hide-numbers': !prefs.editorLines }" />
       <div v-if="external !== undefined" class="disk">
         <div class="row"><span class="grow">磁盘版本 · 只读</span><button class="icon" aria-label="关闭磁盘版本" @click="external = undefined"><X /></button></div>
         <pre>{{ external }}</pre>
@@ -273,9 +311,11 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 .panes, .code, .disk { display:flex; flex:1; min-width:0; min-height:0; overflow:hidden; }
 .disk { flex-direction:column; border-left:1px solid var(--border); }
 .disk .row { padding: 4px 10px; border-bottom:1px solid var(--border); color:var(--muted); }
-.disk pre { overflow:auto; padding:8px; }
+.disk pre { overflow:auto; padding:8px; font-size:var(--editor-size); }
 .code :deep(.cm-editor) { flex:1; min-width:0; height:100%; background:var(--surface); color:var(--text); outline:none; }
-.code :deep(.cm-scroller) { font-family:var(--mono); font-size:var(--reading); line-height:1.65; }
+.code :deep(.cm-scroller) { font-family:var(--mono); font-size:var(--editor-size); line-height:1.65; }
+/* CodeMirror 的 .cm-gutter 使用 display:flex !important。保留其余折叠栏。 */
+.code.hide-numbers :deep(.cm-lineNumbers) { display:none !important; }
 .code :deep(.cm-gutters) { background:var(--panel); color:var(--subtle); border-color:var(--border); }
 .code :deep(.cm-activeLine), .code :deep(.cm-activeLineGutter) { background:color-mix(in srgb,var(--hover),transparent 35%); }
 .code :deep(.cm-panel) { background:var(--panel); color:var(--text); }
@@ -285,8 +325,10 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 .diff { flex:1; min-width:0; overflow:auto; white-space:pre; line-height:1.65; tab-size:4; font-size:var(--reading); }
 .diff-body { min-width:100%; width:max-content; }
 .diff-body > div { padding:0 14px; color:var(--muted); }
+.diff-body.split { display:grid; grid-template-columns:1fr 1fr; column-gap:1px; background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat; }
+.split > .full { grid-column:1/-1; background:var(--surface); }
 .diff.wrapped { white-space:pre-wrap; overflow-wrap:anywhere; }
-.diff.wrapped .diff-body { width:100%; }
+.diff.wrapped .diff-body { width:100%; grid-template-columns:repeat(2,minmax(0,1fr)); }
 .diff .added { background:color-mix(in srgb,var(--success),transparent 87%); color:var(--success); }
 .diff .removed { background:color-mix(in srgb,var(--danger),transparent 88%); color:var(--danger); }
 .diff .hunk { background:var(--accent-soft); color:var(--accent); }
@@ -294,6 +336,6 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 @media(max-width:760px) { .panes { flex-direction:column; } .disk { border-top:1px solid var(--border); } }
 html[data-touch] header { overflow-x:auto; gap:0; padding:2px 5px; }
 html[data-touch] header .btn { min-height:40px; }
-html[data-touch] .code :deep(.cm-scroller) { font-size:max(16px, calc(16px / var(--zoom)), var(--reading)); }
+html[data-touch] .code :deep(.cm-scroller) { font-size:max(16px, calc(16px / var(--zoom)), var(--editor-size)); }
 html[data-keyboard] footer { display:none; }
 </style>

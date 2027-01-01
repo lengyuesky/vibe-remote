@@ -8,6 +8,7 @@ import AccountSettings from './components/AccountSettings.vue'
 import UsernameField from './components/UsernameField.vue'
 import VerificationCode from './components/VerificationCode.vue'
 
+watch(() => state.site.name, name => { document.title = name }, { immediate: true })
 const location = window.location
 const platform = /iPhone|iPad|Android|Windows|Macintosh|Linux/.exec(navigator.userAgent)?.[0] || 'Web'
 const browser = /Firefox|Edg|Chrome|Safari/.exec(navigator.userAgent)?.[0] || '浏览器'
@@ -60,6 +61,8 @@ function submit() {
       <div class="login stack">
         <div class="heading">
           <h1>{{ title }}</h1>
+          <p v-if="state.phase === 'login' && state.site.welcome" class="welcome">{{ state.site.welcome }}</p>
+          <p v-if="state.phase === 'login' && state.site.announcement" class="welcome note">{{ state.site.announcement }}</p>
           <p v-if="creating">使用服务端的一次性凭据创建账号，然后绑定验证器。</p>
           <p v-else-if="binding">为管理员账号开启双重验证后，即可进入工作台。</p>
           <p v-else-if="state.phase === 'login'">管理员需双重验证，普通账号首次在此浏览器登录需授权。不同账号请使用独立的浏览器配置。</p>
@@ -113,6 +116,8 @@ function submit() {
   background: var(--surface);
 }
 .panel { display: flex; flex-direction: column; min-width: 0; padding: 56px 40px 26px; }
+.welcome { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.welcome.note { display: block; max-height: 8em; overflow: auto; }
 .login { width: min(100%, 372px); margin: auto; gap: 26px; }
 h1 { font-size: 28px; font-weight: 620; line-height: 1.35; letter-spacing: -.5px; }
 p { font-size: 14px; color: var(--muted); margin-top: 10px; line-height: 1.75; }
