@@ -46,8 +46,8 @@ const idle = computed(() => {
 })
 const idleSessions = computed(() => idle.value.targets)
 const idleHint = computed(() => {
-  if (stoppingIdle.value) return '正在停止空闲聊天进程…'
-  if (idleSessions.value.length) return '仅停止当前设备控制的空闲聊天进程，保留记录和历史。'
+  if (stoppingIdle.value) return '正在释放空闲聊天进程…'
+  if (idleSessions.value.length) return '仅释放当前设备控制的空闲聊天进程。会话休眠后，发送消息即可续聊。'
   if (!state.connected) return '工作台连接中断，正在重连。'
   if (!hosts.value.length) return pendingHosts.value.length ? '主机尚未确认配对。' : '尚未接入主机。'
   if (!hosts.value.some(h => online(h.id))) return '没有在线主机，请先连接接入端。'
@@ -59,7 +59,7 @@ const idleHint = computed(() => {
 async function stopIdleSessions() {
   const targets = idleSessions.value
   if (!targets.length || stoppingIdle.value) return
-  if (!confirm(`确定停止 ${targets.length} 个空闲对话的后台进程？会话记录和原生历史会保留，常驻会话不会被处理。`)) return
+  if (!confirm(`确定释放 ${targets.length} 个空闲聊天进程？会话记录和原生历史会保留，常驻会话不会被处理。`)) return
   stoppingIdle.value = true
   try {
     const results = await Promise.allSettled(targets.map(({ host: h, session: s }) =>
@@ -67,8 +67,8 @@ async function stopIdleSessions() {
     ))
     const failed = results.filter(result => result.status === 'rejected').length
     const stopped = results.length - failed
-    if (failed) alertUser(`已停止 ${stopped} 个空闲对话，${failed} 个会话状态已变化或操作失败。`, true)
-    else alertUser(`已停止 ${stopped} 个空闲对话`)
+    if (failed) alertUser(`已释放 ${stopped} 个空闲进程，${failed} 个会话状态已变化或操作失败。`, true)
+    else alertUser(`已释放 ${stopped} 个空闲进程。会话已休眠，发送消息时自动恢复。`)
   } catch (error) {
     report(error)
   } finally {
@@ -84,7 +84,7 @@ async function stopIdleSessions() {
         <p :id="hintId" class="small muted" role="status">{{ idleHint }}</p>
       </div>
       <button class="btn small danger" :aria-describedby="hintId" :disabled="stoppingIdle || !idleSessions.length" @click="stopIdleSessions">
-        <LoaderCircle v-if="stoppingIdle" class="spin" /><Square v-else />一键停止空闲对话（{{ idleSessions.length }}）
+        <LoaderCircle v-if="stoppingIdle" class="spin" /><Square v-else />一键释放空闲进程（{{ idleSessions.length }}）
       </button>
     </div>
     <button class="note warning" v-if="state.admin && (requests.length || pendingHosts.length)" @click="show('devices')"><ShieldCheck />有 {{ requests.length + pendingHosts.length }} 个设备等待确认，前往设备管理</button>

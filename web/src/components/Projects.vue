@@ -78,8 +78,8 @@ function openFiles() {
             <AgentIcon :id="s.agent" />
             <span class="grow ellipsis">{{ s.title }}</span>
             <Pin v-if="s.pinned" class="pin" />
-            <Status v-if="s.status !== 'idle' || s.unread" :session="s" />
-            <span v-else class="stamp">{{ relative(s.updatedAt) }}</span>
+            <Status :session="s" />
+            <span v-if="s.status === 'idle' && !s.unread" class="stamp">{{ relative(s.updatedAt) }}</span>
           </button>
           <p v-if="!p.items.length && !filter" class="no-sessions small subtle">暂无会话</p>
         </template>

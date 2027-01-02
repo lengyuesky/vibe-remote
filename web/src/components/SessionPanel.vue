@@ -19,6 +19,9 @@ const props = defineProps<{ hostId: string; id: string; active: boolean; shell?:
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
 const { messages, turns: turnCount, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
+function tokens(value: number) {
+  return Number.isFinite(value) && value >= 0 ? `${value / 1000}k` : '—'
+}
 const timeline = computed(() => {
   const items: { msg: Message; tools?: Message[] }[] = []
   for (const msg of messages.value) {
@@ -319,7 +322,7 @@ async function trust() {
           :title="partialTurns ? '用户轮数 / 已知总轮数，旧版接入端或缓存可能缺少部分回复' : '用户轮数 / 总轮数（用户发起的轮次加助手回复条数）'"
           :aria-label="`用户 ${turnCount} 轮，${partialTurns ? '已知' : ''}总计 ${totalTurns} 轮`"
         >对话 {{ turnCount }}/{{ totalTurns }} 轮</span>
-        <span v-if="s.usage?.total" class="grow">输入 {{ s.usage.input }} · 输出 {{ s.usage.output }} · {{ s.usage.total }} Token<span v-if="s.usage.context"> / {{ s.usage.context }}</span></span>
+        <span v-if="s.usage?.total" class="grow">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span></span>
       </div>
       <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
     </template>

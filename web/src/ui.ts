@@ -4,9 +4,18 @@ import { prefs } from './preferences'
 export { prefs }
 import type { Session } from './groups'
 
-export const statusLabel: Record<Session['status'], string> = {
+// 协议中的 idle 只表示没有前台任务，不代表聊天进程仍在运行。
+export function displayStatus(s: Session) {
+  if (s.status !== 'idle' || s.mode !== 'chat') return s.status
+  if (!s.pid) return s.nativeId ? 'sleeping' : 'unstarted'
+  if (s.background) return 'background'
+  if (s.pinned) return 'pinned'
+  return 'idle'
+}
+export const statusLabel: Record<ReturnType<typeof displayStatus>, string> = {
   idle: '空闲', running: '运行中', approval: '等待审批', question: '等待回答',
   error: '出错', interrupted: '已中断', ended: '已结束',
+  sleeping: '已休眠', unstarted: '未启动', pinned: '常驻', background: '后台任务',
 }
 export function canChange(s: Session) {
   return !['running', 'approval', 'question'].includes(s.status)

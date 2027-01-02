@@ -105,7 +105,7 @@ function transmit(host: string, data: string, hello = false) {
 // Store only operation names and IDs. On reconnect query their outcome, never replay input.
 const operations = new Map(Object.entries({
   'session.send': '发送消息', 'session.answer': '提交答复', 'session.create': '新建会话',
-  'session.releaseIdle': '停止空闲对话', 'session.stop': '停止任务', 'session.end': '结束进程', 'session.mode': '切换会话模式',
+  'session.releaseIdle': '释放空闲进程', 'session.stop': '停止任务', 'session.end': '结束进程', 'session.mode': '切换会话模式',
   'session.fork': '复制会话', 'session.rollback': '回退会话', 'session.queue': '修改队列',
   'session.delete': '删除会话记录', 'session.compact': '压缩上下文', 'history.delete': '删除原生历史',
   'history.attach': '接入终端', 'fs.upload': '保存文件', 'fs.mkdir': '创建目录',

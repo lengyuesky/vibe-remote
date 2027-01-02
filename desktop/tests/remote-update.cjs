@@ -96,7 +96,7 @@ async function startChats(web) {
   await pane.locator('.session-status.running').waitFor()
   await web.getByLabel('收件箱', { exact: true }).click()
   const inbox = web.getByRole('dialog', { name: '任务收件箱' })
-  await inbox.getByRole('button', { name: '一键停止空闲对话（1）' }).waitFor()
+  await inbox.getByRole('button', { name: '一键释放空闲进程（1）' }).waitFor()
   return inbox
 }
 
@@ -155,7 +155,7 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, a
       step('校验完成后只回收空闲进程，保持运行中的任务和原连接')
       pending.end(bytes)
       await inbox.getByText('1 个任务运行中。').waitFor()
-      assert(await inbox.getByRole('button', { name: '一键停止空闲对话（0）' }).isDisabled())
+      assert(await inbox.getByRole('button', { name: '一键释放空闲进程（0）' }).isDisabled())
       assert.equal(losses(), previous)
       assert.equal(desktop.exitCode, null)
       step('管理员检查等待原因不会重置自动更新，也不会再次下载')

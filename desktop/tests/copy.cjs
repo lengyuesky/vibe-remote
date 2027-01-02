@@ -1,7 +1,7 @@
 // 仅在临时 HOME 中安装 Codex 协议夹具，整个工作台测试无需原生 CLI 或模型服务。
 const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
-const { existsSync, writeFileSync } = require('node:fs')
+const { existsSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { createInterface } = require('node:readline')
 const { setTimeout: delay } = require('node:timers/promises')
@@ -37,15 +37,24 @@ async function codex() {
   }
   for await (const line of createInterface({ input: process.stdin })) {
     const { id, method, params } = JSON.parse(line)
-    if (!id) continue
-    if (method === 'thread/start' || method === 'thread/fork') {
+    if (id == null) continue
+    // 休眠后的预检和续聊会分别启动新进程，按原 ID 校验首次启动的目录。
+    const saved = join(process.env.HOME, 'source-thread.json')
+    if (method === 'thread/read' || method === 'thread/resume') {
+      const thread = JSON.parse(readFileSync(saved, 'utf8'))
+      assert.equal(params.threadId, thread.id)
+      threadId = thread.id
+      send({ id, result: { thread } })
+    } else if (method === 'thread/start' || method === 'thread/fork') {
       if (method === 'thread/fork') {
         assert.equal(params.threadId, source)
         const signal = AbortSignal.timeout(15000)
         while (!existsSync(join(process.env.HOME, 'finish-copy'))) await delay(20, null, { signal })
       }
       threadId = method === 'thread/start' ? source : randomUUID()
-      send({ id, result: { thread: { id: threadId } } })
+      const thread = { id: threadId, cwd: params.cwd }
+      if (method === 'thread/start') writeFileSync(saved, JSON.stringify(thread))
+      send({ id, result: { thread } })
     } else if (method === 'turn/start') {
       assert.equal(params.threadId, threadId)
       const text = (threadId === source ? '原文' : '副本') + '回复 ' + params.input[0].text
@@ -63,6 +72,9 @@ async function codex() {
         continue
       }
       item({ type: 'agentMessage', text })
+      send({ method: 'thread/tokenUsage/updated', params: { threadId, tokenUsage: {
+        total: { inputTokens: 12345, outputTokens: 7, totalTokens: 12352 }, modelContextWindow: 200000,
+      } } })
       send({ method: 'turn/completed', params: { threadId, turn } })
     } else if (method === 'turn/steer') {
       assert.equal(params.expectedTurnId, turns[0].id)
@@ -114,6 +126,7 @@ async function test(web, env, step) {
   const copy = panel.locator('.copy-session')
   await panel.locator('textarea:not([readonly])').waitFor()
   await turns(0, 0)
+  await panel.getByText('未启动', { exact: true }).waitFor()
   await menu.click()
   assert(await copy.isDisabled())
   await menu.click()
@@ -127,9 +140,13 @@ async function test(web, env, step) {
   step('完成首轮后在手机布局复制，等待独立线程期间禁止输入')
   await send('起点', '原文')
   await turns(1, 2)
+  const usage = panel.getByText('输入 12.345k · 输出 0.007k · 合计 12.352k Token · 窗口 200k', { exact: true })
+  await usage.waitFor()
   const desktop = web.viewportSize()
   await web.setViewportSize({ width: 320, height: 568 })
   await web.locator('.mobile-title').filter({ hasText: '原会话' }).waitFor()
+  await usage.waitFor()
+  assert(await panel.locator('.usage').evaluate(el => el.scrollWidth <= el.clientWidth))
   await menu.click()
   await copy.waitFor()
   const bounds = await copy.boundingBox()
