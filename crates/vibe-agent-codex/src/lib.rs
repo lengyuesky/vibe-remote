@@ -54,6 +54,13 @@ pub struct Codex {
     reviews: review::Reviews,
     revert: Option<Revert>,
     compacting: bool,
+    reported_model: Option<String>,
+    reported_effort: Option<String>,
+    step: Option<String>,
+    step_is_reasoning: bool,
+    step_had_tool: bool,
+    step_finished: bool,
+    item_steps: HashMap<String, String>,
 }
 
 impl Codex {
@@ -69,7 +76,83 @@ impl Codex {
             reviews: review::Reviews::default(),
             revert: None,
             compacting: false,
+            reported_model: None,
+            reported_effort: None,
+            step: None,
+            step_is_reasoning: false,
+            step_had_tool: false,
+            step_finished: false,
+            item_steps: HashMap::new(),
         }
+    }
+    fn reset_steps(&mut self) {
+        self.step = None;
+        self.step_is_reasoning = false;
+        self.step_had_tool = false;
+        self.step_finished = false;
+        self.item_steps.clear();
+    }
+    fn step_for(&mut self, item_id: &str, role: &str) -> Option<String> {
+        if !matches!(role, "reasoning" | "assistant" | "tool") {
+            return None;
+        }
+        if !item_id.is_empty()
+            && let Some(existing) = self.item_steps.get(item_id).cloned()
+        {
+            return Some(existing);
+        }
+        let step = match role {
+            "reasoning" => {
+                if self.step.is_some()
+                    && self.step_is_reasoning
+                    && !self.step_had_tool
+                    && !self.step_finished
+                {
+                    self.step.clone().unwrap()
+                } else {
+                    let next = id();
+                    self.step = Some(next.clone());
+                    self.step_is_reasoning = true;
+                    self.step_had_tool = false;
+                    self.step_finished = false;
+                    next
+                }
+            }
+            "assistant" => {
+                if self.step.is_some()
+                    && self.step_is_reasoning
+                    && !self.step_had_tool
+                    && !self.step_finished
+                {
+                    self.step_is_reasoning = false;
+                    self.step.clone().unwrap()
+                } else {
+                    let next = id();
+                    self.step = Some(next.clone());
+                    self.step_is_reasoning = false;
+                    self.step_had_tool = false;
+                    self.step_finished = false;
+                    next
+                }
+            }
+            _ => {
+                let next = if self.step.is_none() || self.step_finished {
+                    let fresh = id();
+                    self.step = Some(fresh.clone());
+                    fresh
+                } else {
+                    self.step.clone().unwrap()
+                };
+                self.step_is_reasoning = false;
+                self.step_had_tool = true;
+                self.step_finished = false;
+                next
+            }
+        };
+        if !item_id.is_empty() {
+            self.item_steps.insert(item_id.to_owned(), step.clone());
+        }
+        Some(step)
     }
     fn open(&self) -> Value {
         let mut params = json!({"cwd":self.launch.cwd});
@@ -109,6 +192,9 @@ impl Codex {
                 message_id,
                 turn_id: turn_id.to_owned(),
             });
+        }
+        if self.turn_id.as_deref() != Some(turn_id) {
+            self.reset_steps();
         }
         self.turn_id = Some(turn_id.to_string());
         if std::mem::take(&mut self.stop_on_start) {
@@ -177,7 +263,16 @@ impl Codex {
                     .or_else(|| thread["model"].as_str())
                     .filter(|s| !s.is_empty())
                 {
+                    self.reported_model = Some(model.to_owned());
                     out.emit(Event::Model(model.to_owned()));
+                }
+                if let Some(effort) = result["reasoningEffort"]
+                    .as_str()
+                    .or_else(|| thread["reasoningEffort"].as_str())
+                    .filter(|s| Options::supports_effort("codex", s))
+                {
+                    self.reported_effort = Some(effort.to_owned());
+                    out.emit(Event::Effort(effort.to_owned()));
                 }
                 out.send(json!({"id":"models","method":"model/list","params":{}}));
                 out.send(json!({"id":"skills","method":"skills/list","params":{"cwds":[self.launch.cwd]}}));
@@ -190,9 +285,28 @@ impl Codex {
                         let mut catalog = ModelCatalog::default();
                         models::add_page(&mut catalog, &result["data"]);
                         if self.launch.options.model.is_empty()
-                            && let Some(default) = catalog.default_model
+                            && self.reported_model.is_none()
+                            && let Some(default) = catalog.default_model.clone()
                         {
+                            self.reported_model = Some(default.clone());
                             out.emit(Event::Model(default));
+                        }
+                        if self.launch.options.effort.is_empty() && self.reported_effort.is_none() {
+                            let target = self
+                                .reported_model
+                                .as_deref()
+                                .or_else(|| {
+                                    (!self.launch.options.model.is_empty())
+                                        .then_some(self.launch.options.model.as_str())
+                                })
+                                .or(catalog.default_model.as_deref());
+                            if let Some(effort) = target
+                                .and_then(|model| catalog.models.iter().find(|m| m.model == model))
+                                .and_then(|info| info.default_effort.clone())
+                            {
+                                self.reported_effort = Some(effort.clone());
+                                out.emit(Event::Effort(effort));
+                            }
                         }
                         catalog.models.into_iter().map(|m| m.model).collect()
                     }
@@ -299,9 +413,13 @@ impl Adapter for Codex {
                 params["clientUserMessageId"] = json!(input.id);
                 if !options.model.is_empty() {
                     params["model"] = json!(options.model);
+                    self.reported_model = Some(options.model.clone());
+                    out.emit(Event::Model(options.model.clone()));
                 }
                 if !options.effort.is_empty() {
                     params["effort"] = json!(options.effort);
+                    self.reported_effort = Some(options.effort.clone());
+                    out.emit(Event::Effort(options.effort.clone()));
                 }
                 ("turn".to_owned(), "turn/start")
             }
@@ -379,6 +497,7 @@ impl Adapter for Codex {
                 }
                 self.last_completed = p["turn"]["id"].as_str().map(str::to_owned);
                 self.reviews.clear();
+                self.reset_steps();
                 self.turn_id = None;
                 self.starting = None;
                 self.stop_on_start = false;
@@ -399,6 +518,9 @@ impl Adapter for Codex {
                 out.emit(Event::Finished);
             }
             "thread/tokenUsage/updated" => {
+                if self.step.is_some() {
+                    self.step_finished = true;
+                }
                 let total = &p["tokenUsage"]["total"];
                 out.emit(Event::Usage(json!({"input":total["inputTokens"],"output":total["outputTokens"],"total":total["totalTokens"],"context":p["tokenUsage"]["modelContextWindow"]})));
             }
@@ -409,7 +531,8 @@ impl Adapter for Codex {
             "item/fileChange/patchUpdated" => {
                 let item = json!({"id":p["itemId"],"type":"fileChange","changes":p["changes"]});
                 self.reviews.record(p, &item, out);
-                if let Some(message) = items::message(&item) {
+                if let Some(mut message) = items::message(&item) {
+                    message.assistant_turn = self.step_for(&message.id, &message.role);
                     out.message(message);
                 }
             }
@@ -442,19 +565,20 @@ impl Adapter for Codex {
                     }
                 }
                 if item["type"] != "userMessage"
-                    && let Some(message) = items::message(item)
+                    && let Some(mut message) = items::message(item)
                 {
+                    message.assistant_turn = self.step_for(&message.id, &message.role);
                     out.message(message);
                 }
             }
             "turn/diff/updated" => {
                 let diff = str_at(p, "diff");
                 if !diff.is_empty() {
-                    out.message(
-                        Message::new("tool", diff)
-                            .title("Diff")
-                            .identified(&format!("diff-{}", str_at(p, "turnId"))),
-                    );
+                    let mut message = Message::new("tool", diff)
+                        .title("Diff")
+                        .identified(&format!("diff-{}", str_at(p, "turnId")));
+                    message.assistant_turn = self.step.clone();
+                    out.message(message);
                 }
             }
             "item/agentMessage/delta"
@@ -467,11 +591,13 @@ impl Adapter for Codex {
                     "item/agentMessage/delta" | "item/plan/delta" => "assistant",
                     _ => "tool",
                 };
+                let item_id = str_at(p, "itemId");
+                let assistant_turn = self.step_for(item_id, role);
                 out.emit(Event::Delta {
-                    id: str_at(p, "itemId").to_owned(),
+                    id: item_id.to_owned(),
                     role,
                     text: str_at(p, "delta").into(),
-                    assistant_turn: None,
+                    assistant_turn,
                 });
             }
             "error" => {

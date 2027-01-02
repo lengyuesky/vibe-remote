@@ -371,6 +371,7 @@ pub enum Event {
     ReadyWithoutSession,
     Ready(String),
     Model(String),
+    Effort(String),
     Features(&'static str, Vec<String>),
     Message(Message),
     Delta {

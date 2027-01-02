@@ -122,7 +122,15 @@ async function codex() {
       turns.splice(0, 2)
       send({ id, result: {} })
     } else if (method === 'model/list') {
-      send({ id, result: { data: [{ model: 'gpt-5-codex', isDefault: true }] } })
+      send({
+        id,
+        result: {
+          data: [
+            { model: 'gpt-5-codex', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            { model: 'gpt-5-mini', defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+          ],
+        },
+      })
     } else send({ id, result: { data: [] } })
   }
 }
@@ -393,7 +401,8 @@ async function test(web, env, step) {
   assert.equal(await input.inputValue(), '')
   assert.equal(await prompts.count(), 0)
   await panel.locator('.empty .path').filter({ hasText: '项目 A' }).waitFor()
-  await press(panel.getByLabel('切换模型与思考强度'))
+  await press(panel.getByLabel('切换模型'))
+  await press(panel.getByRole('menuitem', { name: '模型与权限…' }))
   const options = web.getByRole('dialog', { name: '模型与权限' })
   assert.equal(await options.getByLabel(/^沙箱/).inputValue(), 'read-only')
   await press(options.getByText('取消'))
@@ -497,9 +506,24 @@ async function test(web, env, step) {
   await press(tabs.getByText('副本 · 原会话', { exact: true }))
   await turns(7, 14)
 
-  step('输入框显示当前实际模型，左侧项目超过 5 条会话自动折叠并可展开收起')
+  step('输入框分别显示当前模型与思考强度并支持各自快捷切换，左侧项目超过 5 条会话自动折叠并可展开收起')
   if (await web.locator('.dismiss').isVisible()) await press(web.locator('.dismiss'))
-  await panel.getByLabel('切换模型与思考强度').filter({ hasText: 'gpt-5-codex' }).waitFor()
+  const modelPicker = panel.getByLabel('切换模型')
+  const effortPicker = panel.getByLabel('切换思考强度')
+  await modelPicker.filter({ hasText: 'gpt-5-codex' }).waitFor()
+  await effortPicker.filter({ hasText: 'high' }).waitFor()
+  await press(effortPicker)
+  await press(panel.getByRole('menuitemradio', { name: '低 · low' }))
+  await effortPicker.filter({ hasText: 'low' }).waitFor()
+  await press(modelPicker)
+  await press(panel.getByRole('menuitemradio', { name: 'gpt-5-mini' }))
+  await modelPicker.filter({ hasText: 'gpt-5-mini' }).waitFor()
+  await press(modelPicker)
+  await press(panel.getByRole('menuitemradio', { name: /^本机默认/ }))
+  await modelPicker.filter({ hasText: 'gpt-5-codex' }).waitFor()
+  await press(effortPicker)
+  await press(panel.getByRole('menuitemradio', { name: /^本机默认/ }))
+  await effortPicker.filter({ hasText: 'high' }).waitFor()
   if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
   const groupEntries = projects.locator('.group').first().locator('.entry')
   const extraCount = Math.max(0, 6 - await groupEntries.count())

@@ -235,15 +235,14 @@ export function useTrace(hostId: string, id: string) {
     messages.value = trace.messages
     const visible = countTurns(trace.messages)
     const fullTurns = trace.turns ?? visible.turns
+    const legacyReplies = trace.totalTurns != null ? Math.max(0, trace.totalTurns - fullTurns) : 0
     const fullReplies = trace.assistantTurns != null
       ? trace.assistantTurns
-      : trace.totalTurns != null
-        ? Math.max(0, trace.totalTurns - fullTurns)
-        : visible.replies
+      : Math.max(visible.replies, legacyReplies)
     baseTurns.value = Math.max(0, fullTurns - visible.turns)
     baseReplies.value = Math.max(0, fullReplies - visible.replies)
-    // 旧接入端只返回用户轮数；尾部快照和离线缓存不保证包含全部回复。
-    partialTurns.value = (trace.assistantTurns == null && trace.totalTurns == null) || !!trace.partialTurns
+    // 旧接入端不返回 assistantTurns；尾部快照和离线缓存不保证包含全部回复。
+    partialTurns.value = trace.assistantTurns == null || !!trace.partialTurns
   }
   const terminal = ref('')
   const terminalOffset = ref(0)

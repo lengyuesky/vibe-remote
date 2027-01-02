@@ -17,7 +17,7 @@ import { useChatMenu } from './useChatMenu'
 import { useCopyFeedback } from './useCopyFeedback'
 const Markdown = defineAsyncComponent(() => import('./Markdown.vue'))
 const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
-const props = defineProps<{ hostId: string; id: string; active: boolean; shell?: boolean }>()
+const props = defineProps<{ hostId: string; id: string; active: boolean; visible?: boolean; shell?: boolean }>()
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
 const currentTab = computed(() => tabFor(props.hostId, props.id))
@@ -429,7 +429,7 @@ async function confirmRequest() {
           <i :style="{ width: Math.min(100, contextPercent) + '%' }" />
         </span>
       </div>
-      <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :trusted="!!trusted" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
+      <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :visible="visible ?? active" :trusted="!!trusted" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
     </template>
     <TerminalView v-else :host-id="hostId" :session="s" :content="terminal" :offset="terminalOffset" :reset="reset" :active="active" :loaded="loaded" />
   </div>

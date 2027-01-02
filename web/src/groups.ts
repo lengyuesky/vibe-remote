@@ -38,7 +38,9 @@ export interface Session {
   revision?: number
   options: Options
   defaultModel?: string
+  defaultEffort?: string
   activeModel?: string
+  activeEffort?: string
   status: 'idle' | 'running' | 'approval' | 'question' | 'error' | 'interrupted' | 'ended'
   approvals: Approval[]
   queue: { id: string; text: string; attachments: string[] }[]

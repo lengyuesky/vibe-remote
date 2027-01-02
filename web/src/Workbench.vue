@@ -350,7 +350,7 @@ onUnmounted(() => {
             @pointerdown="resizeSplit" @keydown="resizeKey" @dblclick="fractions[axis] = .5" />
           <section class="pane" :class="{ second: t.key === view.secondary, focused: view.focus === t.key }" v-for="t in view.tabs" :key="t.key"
             v-show="split ? [view.primary,view.secondary].includes(t.key) : view.focus === t.key" @pointerdown.capture="view.focus !== t.key && activate(t)">
-            <SessionPanel v-if="t.id" :id="t.id" :host-id="t.hostId" :active="showCenter && view.focus === t.key" />
+            <SessionPanel v-if="t.id" :id="t.id" :host-id="t.hostId" :active="showCenter && view.focus === t.key" :visible="showCenter && (split ? [view.primary, view.secondary].includes(t.key) : view.focus === t.key)" />
             <WorkspaceEditor v-else-if="t.doc" :host-id="t.hostId" :doc="t.doc" @dirty="t.dirty = $event" @open="switchHost(t.hostId, t.cwd); openDocument($event)" />
           </section>
         </div>

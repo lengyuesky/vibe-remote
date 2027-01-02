@@ -276,3 +276,18 @@ fn extension_questions_keep_native_ids_local_and_have_a_cancel_path() -> Result<
     assert!(adapter(None, false).frame(request, &mut out).is_err());
     Ok(())
 }
+
+#[test]
+fn emits_thinking_level_from_state_when_supported() -> Result<()> {
+    let mut pi = adapter(None, false);
+    let mut out = Output::default();
+    let mut frame = state("init", "local");
+    frame["data"]["thinkingLevel"] = json!("high");
+    pi.frame(frame, &mut out)?;
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Model(m), Event::Effort(e), Event::ReadyWithoutSession]
+            if m == "fixture/demo" && e == "high"
+    ));
+    Ok(())
+}

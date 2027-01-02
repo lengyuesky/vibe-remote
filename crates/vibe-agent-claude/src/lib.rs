@@ -295,6 +295,13 @@ impl Adapter for Claude {
                 if let Some(model) = frame["model"].as_str().filter(|s| !s.is_empty()) {
                     out.emit(Event::Model(model.to_owned()));
                 }
+                if let Some(effort) = frame["effort"]
+                    .as_str()
+                    .or_else(|| frame["effortLevel"].as_str())
+                    .filter(|s| Options::supports_effort("claude", s))
+                {
+                    out.emit(Event::Effort(effort.to_owned()));
+                }
                 out.emit(Event::Features("mcp", names(&frame["mcp_servers"], "name")));
                 out.emit(Event::Features("skills", names(&frame["skills"], "name")));
                 if frame["slash_commands"].is_array() {

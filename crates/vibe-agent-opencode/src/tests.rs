@@ -102,7 +102,7 @@ fn configure_before_prompt_and_bound_images() -> Result<()> {
     let ready = frame(&mut c, configured("effort", "local/chat", "high"))?;
     assert!(matches!(
         &ready.events[..],
-        [Event::Model(m), Event::Ready(_)] if m == "local/chat"
+        [Event::Model(m), Event::Effort(e), Event::Ready(_)] if m == "local/chat" && e == "high"
     ));
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("pic.png");
@@ -283,5 +283,23 @@ fn assistant_steps_group_parallel_tools_and_advance_after_completion() -> Result
     assert_ne!(s1, s2);
     let s3 = step(&reply);
     assert_ne!(s2, s3);
+
+    // 同一助手回复的思考块（带 :reasoning:0 后缀）与正文块共享同一 assistant_turn，
+    // 已结束工具的延迟更新不新增消息也不多计轮数。
+    let t_chunk = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"agent_thought_chunk","messageId":"msg_1:reasoning:0","content":{"text":"思考"}})),
+    )?;
+    let a_chunk = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"agent_message_chunk","messageId":"msg_1","content":{"text":"答复"}})),
+    )?;
+    assert_eq!(step(&t_chunk), "msg_1");
+    assert_eq!(step(&a_chunk), "msg_1");
+    let late = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call_update","toolCallId":"t3","status":"completed","title":"edit A"})),
+    )?;
+    assert_eq!(step(&late), s2);
     Ok(())
 }

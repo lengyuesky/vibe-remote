@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vibe_agent_api::*;
+
+fn step_id(native: &str) -> &str {
+    native.split(':').next().unwrap_or(native)
+}
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -9,6 +13,8 @@ pub(super) struct Stream {
     step: Option<String>,
     step_had_tool: bool,
     tools: HashMap<String, Message>,
+    active_tools: HashSet<String>,
+    tool_meta: HashMap<String, (String, Option<String>)>,
     approvals: HashMap<String, Value>,
     context: Option<u64>,
     used: Option<u64>,
@@ -123,9 +129,10 @@ impl Stream {
                     return;
                 }
                 let native = str_at(update, "messageId");
-                if !native.is_empty() {
-                    if self.step.as_deref() != Some(native) {
-                        self.step = Some(native.to_owned());
+                let normalized = step_id(native);
+                if !normalized.is_empty() {
+                    if self.step.as_deref() != Some(normalized) {
+                        self.step = Some(normalized.to_owned());
                         self.step_had_tool = false;
                     }
                 } else if self.step.is_none() || self.step_had_tool {
@@ -153,15 +160,29 @@ impl Stream {
                 if call.is_empty() {
                     return;
                 }
-                if !self.tools.contains_key(call) {
-                    if self.step.is_none() || (self.step_had_tool && self.tools.is_empty()) {
+                let native = step_id(str_at(update, "messageId"));
+                if !native.is_empty() && self.step.as_deref() != Some(native) {
+                    self.step = Some(native.to_owned());
+                    self.step_had_tool = false;
+                }
+                let (msg_id, step) = if let Some(existing) = self.tool_meta.get(call) {
+                    existing.clone()
+                } else {
+                    if self.step.is_none() || (self.step_had_tool && self.active_tools.is_empty()) {
                         self.step = Some(id());
                     }
                     self.step_had_tool = true;
+                    let entry = (id(), self.step.clone());
+                    self.tool_meta.insert(call.into(), entry.clone());
+                    entry
+                };
+                let status = str_at(update, "status");
+                let finished = matches!(status, "completed" | "failed" | "cancelled");
+                if !finished {
+                    self.active_tools.insert(call.into());
                 }
-                let step = self.step.clone();
                 let msg = self.tools.entry(call.into()).or_insert_with(|| {
-                    let mut m = Message::new("tool", "");
+                    let mut m = Message::new("tool", "").identified(&msg_id);
                     m.assistant_turn = step;
                     m
                 });
@@ -174,7 +195,6 @@ impl Stream {
                     msg.text = clipped(&body, 96 * 1024);
                 }
                 let mut message = msg.clone();
-                let status = str_at(update, "status");
                 if status == "failed" {
                     message.title = Some(format!(
                         "失败 · {}",
@@ -182,8 +202,9 @@ impl Stream {
                     ));
                 }
                 out.message(message);
-                if matches!(status, "completed" | "failed" | "cancelled") {
+                if finished {
                     self.tools.remove(call);
+                    self.active_tools.remove(call);
                     if let Some(key) = self.approvals.remove(call) {
                         out.emit(Event::Resolved(key));
                     }
@@ -199,6 +220,10 @@ impl Stream {
 
     pub fn finish(&mut self, result: &Value, out: &mut Output) {
         self.approvals.clear();
+        self.chunk = None;
+        self.tools.clear();
+        self.active_tools.clear();
+        self.tool_meta.clear();
         self.step = None;
         self.step_had_tool = false;
         let usage = &result["usage"];

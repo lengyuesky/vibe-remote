@@ -404,6 +404,13 @@ impl Session {
                 }
                 self.active_model = Some(clipped(model, 250));
             }
+            Event::Effort(effort) => {
+                let effort = effort.trim();
+                if effort.is_empty() || self.active_effort.as_deref() == Some(effort) {
+                    return Ok(());
+                }
+                self.active_effort = Some(clipped(effort, 64));
+            }
             Event::Features(key, values) => {
                 self.features.insert(
                     key.into(),

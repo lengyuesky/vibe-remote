@@ -84,6 +84,12 @@ impl Pi {
             .context("Pi 暂无可用模型，请先在主机上完成模型配置和登录")?;
         self.stream.context = model["contextWindow"].as_u64();
         out.emit(Event::Model(model_name));
+        if let Some(effort) = data["thinkingLevel"]
+            .as_str()
+            .filter(|s| Options::supports_effort("pi", s))
+        {
+            out.emit(Event::Effort(effort.to_owned()));
+        }
         if self.initialized {
             // 扩展命令可能切换原生会话。先核对归属，再继续下一轮。
             self.finish(out, false);

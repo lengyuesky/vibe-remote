@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowUp, AtSign, ChevronDown, File, FileText, LoaderCircle, Paperclip, Pencil, Square, X } from 'lucide-vue-next'
+import { ArrowUp, AtSign, ChevronDown, File, FileText, FlaskConical, LoaderCircle, Paperclip, Pencil, RefreshCw, Square, X } from 'lucide-vue-next'
 import { cache, cached, rpc } from '../bridge'
 import { mention } from '../bench'
 import { online, updateSession } from '../catalog'
 import { basename, controls, keyboardOpen, mobile, prefs, report, touch } from '../ui'
-import type { Message, Session } from '../groups'
+import type { Message, Options, Session } from '../groups'
 import type { Search } from '../workspace/types'
 import { uploadAttachment } from '../workspace/files'
 import Modal from './Modal.vue'
@@ -13,46 +13,180 @@ import { useChatMenu } from './useChatMenu'
 
 type Suggestion = { value: string; title: string; path?: string }
 type Draft = { text: string; attachments: string[] }
-type ModelInfo = { defaultModel: string | null; defaultEffort: string | null }
-const defaultModels = new Map<string, string | null>()
-const pendingModels = new Map<string, Promise<string | null>>()
-const props = defineProps<{ hostId: string; session: Session; active: boolean; trusted?: boolean; enabled: boolean; canEdit: boolean }>()
+type ModelEntry = { model: string; efforts: string[] | null; defaultEffort?: string }
+type ModelCatalog = { models?: ModelEntry[]; defaultModel: string | null; defaultEffort: string | null }
+const catalogCache = new Map<string, ModelCatalog>()
+const pendingCatalogs = new Map<string, Promise<ModelCatalog | null>>()
+const effortNames: Record<string, string> = {
+  none: '关闭', off: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大',
+}
+const fallbackEfforts: Record<string, string[]> = {
+  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  opencode: ['low', 'medium', 'high'],
+  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+}
+const props = defineProps<{ hostId: string; session: Session; active: boolean; visible?: boolean; trusted?: boolean; enabled: boolean; canEdit: boolean }>()
 const emit = defineEmits<{ edit: [] }>()
-const detectedModel = ref('')
+const detectedCatalog = ref<ModelCatalog | null>(null)
+const catalogLoading = ref(false)
+const updating = ref<'' | 'model' | 'effort'>('')
 const explicitModel = computed(() => props.session.options.model || props.session.activeModel || props.session.defaultModel || '')
-const currentModel = computed(() => explicitModel.value || detectedModel.value)
-const modelLabel = computed(() => [currentModel.value || '本机默认', props.session.options.effort].filter(Boolean).join(' · '))
-const modelTitle = computed(() => {
-  if (!props.session.options.model && currentModel.value) {
-    return `当前模型：${modelLabel.value}（默认） · 切换模型与思考强度`
+const explicitEffort = computed(() => props.session.options.effort || props.session.activeEffort || props.session.defaultEffort || '')
+const currentModel = computed(() => explicitModel.value || detectedCatalog.value?.defaultModel || '')
+const currentModelEntry = computed(() => detectedCatalog.value?.models?.find(m => m.model === currentModel.value))
+const defaultEffort = computed(() => {
+  const entry = currentModelEntry.value
+  if (entry) {
+    if (entry.efforts && entry.efforts.length === 0) return ''
+    if (entry.defaultEffort) return entry.defaultEffort
   }
-  return `当前模型：${modelLabel.value} · 切换模型与思考强度`
+  const catalog = detectedCatalog.value
+  if (catalog?.defaultEffort && (!currentModel.value || !catalog.defaultModel || currentModel.value === catalog.defaultModel)) {
+    return catalog.defaultEffort
+  }
+  return ''
 })
-watch([() => props.hostId, () => props.session.agent, () => props.trusted ? props.session.cwd : '', () => props.active, explicitModel, () => online(props.hostId)],
-  ([host, agent, cwd, visible, known, ready], _, onCleanup) => {
-    detectedModel.value = ''
-    if (known || !visible || !ready || agent === 'shell') return
-    const key = JSON.stringify([host, agent, cwd])
-    if (defaultModels.has(key)) {
-      detectedModel.value = defaultModels.get(key) || ''
+const currentEffort = computed(() => explicitEffort.value || defaultEffort.value)
+const availableModels = computed(() => {
+  const names = new Set(detectedCatalog.value?.models?.map(m => m.model) ?? props.session.features?.models)
+  if (props.session.options.model) names.add(props.session.options.model)
+  if (currentModel.value) names.add(currentModel.value)
+  return [...names]
+})
+const availableEfforts = computed(() => {
+  const list = currentModelEntry.value?.efforts
+    ? [...currentModelEntry.value.efforts]
+    : [...(fallbackEfforts[props.session.agent] || [])]
+  const selected = props.session.options.effort
+  if (selected && !list.includes(selected)) list.push(selected)
+  return list
+})
+const showEffort = computed(() => props.session.agent !== 'shell' && (availableEfforts.value.length > 0 || !!currentEffort.value))
+const restartBlocked = computed(() => props.session.agent !== 'codex' && !!props.session.pid && props.session.queue.length > 0)
+const modelTitle = computed(() => {
+  const label = currentModel.value
+    ? `${currentModel.value}${props.session.options.model ? '' : '（默认）'}`
+    : '本机默认'
+  return `当前模型：${label} · 点击切换模型`
+})
+const effortTitle = computed(() => {
+  if (!currentEffort.value) return '思考强度：默认 · 点击切换思考强度'
+  const text = effortNames[currentEffort.value]
+    ? `${effortNames[currentEffort.value]} · ${currentEffort.value}`
+    : currentEffort.value
+  return `思考强度：${text}${props.session.options.effort ? '' : '（默认）'} · 点击切换思考强度`
+})
+const shown = computed(() => props.visible ?? props.active)
+let catalogSeq = 0
+async function loadCatalog(force = false) {
+  const host = props.hostId
+  const agent = props.session.agent
+  if (agent === 'shell' || !online(host)) return
+  const cwd = props.trusted ? props.session.cwd : ''
+  const key = JSON.stringify([host, agent, cwd])
+  if (!force) {
+    const cachedCatalog = catalogCache.get(key)
+    if (cachedCatalog) {
+      detectedCatalog.value = cachedCatalog
       return
     }
-    let stale = false
-    onCleanup(() => { stale = true })
-    let request = pendingModels.get(key)
+  }
+  const seq = ++catalogSeq
+  catalogLoading.value = true
+  try {
+    let request = force ? undefined : pendingCatalogs.get(key)
     if (!request) {
-      request = rpc<ModelInfo>(host, 'agent.models', { agent, cwd: cwd || undefined })
+      request = rpc<ModelCatalog>(host, 'agent.models', { agent, cwd: cwd || undefined })
         .then(result => {
-          const name = result.defaultModel || ''
-          defaultModels.set(key, name || null)
-          return name || null
+          const catalog: ModelCatalog = {
+            models: Array.isArray(result?.models) ? result.models : [],
+            defaultModel: result?.defaultModel || null,
+            defaultEffort: result?.defaultEffort || null,
+          }
+          if (catalog.defaultModel || catalog.defaultEffort || catalog.models?.length) {
+            catalogCache.set(key, catalog)
+          }
+          return catalog
         })
-        .catch(() => null)
-        .finally(() => pendingModels.delete(key))
-      pendingModels.set(key, request)
+        .catch(err => {
+          if (force) report(err)
+          return null
+        })
+        .finally(() => {
+          if (pendingCatalogs.get(key) === request) pendingCatalogs.delete(key)
+        })
+      pendingCatalogs.set(key, request)
     }
-    request.then(name => { if (!stale && name) detectedModel.value = name })
+    const catalog = await request
+    if (seq === catalogSeq && catalog) detectedCatalog.value = catalog
+  } finally {
+    if (seq === catalogSeq) catalogLoading.value = false
+  }
+}
+watch([() => props.hostId, () => props.session.agent, () => props.trusted ? props.session.cwd : '', shown, explicitModel, explicitEffort, () => online(props.hostId)],
+  ([host, agent, cwd, visible, knownModel, knownEffort, ready]) => {
+    catalogSeq++
+    catalogLoading.value = false
+    const key = JSON.stringify([host, agent, cwd])
+    detectedCatalog.value = catalogCache.get(key) || null
+    if ((knownModel && knownEffort) || !visible || !ready || agent === 'shell') return
+    if (!detectedCatalog.value) loadCatalog(false)
   }, { immediate: true })
+const { trigger: modelButton, open: modelOpen, toggle: toggleModelMenu, close: closeModel, keydown: modelKey } = useChatMenu()
+const { trigger: effortButton, open: effortOpen, toggle: toggleEffortMenu, close: closeEffort, keydown: effortKey } = useChatMenu()
+function toggleModel(event: MouseEvent) {
+  effortOpen.value = false
+  selecting.value = false
+  const opening = !modelOpen.value
+  toggleModelMenu(event)
+  if (opening && !detectedCatalog.value) loadCatalog(false)
+}
+function toggleEffort(event: MouseEvent) {
+  modelOpen.value = false
+  selecting.value = false
+  const opening = !effortOpen.value
+  toggleEffortMenu(event)
+  if (opening && !detectedCatalog.value) loadCatalog(false)
+}
+function openOptions() {
+  closeModel()
+  emit('edit')
+}
+async function applyOption(patch: { model?: string; effort?: string }) {
+  if (!props.canEdit || sending.value || updating.value || restartBlocked.value) return
+  const kind: 'model' | 'effort' = 'model' in patch ? 'model' : 'effort'
+  if (kind === 'model') closeModel()
+  else closeEffort()
+  const next: Options = Object.fromEntries(
+    Object.entries(props.session.options).filter(([, value]) => !!value),
+  ) as Options
+  if ('model' in patch) {
+    if (patch.model) next.model = patch.model
+    else delete next.model
+    const targetName = next.model || detectedCatalog.value?.defaultModel || ''
+    const targetEntry = detectedCatalog.value?.models?.find(m => m.model === targetName)
+    if (targetEntry?.efforts && next.effort && !targetEntry.efforts.includes(next.effort)) {
+      delete next.effort
+    }
+  }
+  if ('effort' in patch) {
+    if (patch.effort) next.effort = patch.effort
+    else delete next.effort
+  }
+  if ((next.model || '') === (props.session.options.model || '')
+    && (next.effort || '') === (props.session.options.effort || '')) {
+    return
+  }
+  updating.value = kind
+  try {
+    await updateSession(props.hostId, props.session, 'update', { options: next })
+  } catch (err) {
+    report(err)
+  } finally {
+    updating.value = ''
+  }
+}
 const unique = props.hostId + ':' + props.session.id
 const cacheKey = 'draft/' + props.hostId + '/' + props.session.id
 const field = ref<HTMLTextAreaElement>()
@@ -129,9 +263,10 @@ watch([text, attachments], () => {
 }, { deep: true })
 watch(() => props.active, visible => {
   if (visible) nextTick(resize)
-  else { dragDepth.value = 0; selecting.value = false }
+  else { dragDepth.value = 0; selecting.value = false; modelOpen.value = false; effortOpen.value = false }
 })
 watch(() => props.enabled, enabled => { if (!enabled) { dragDepth.value = 0; selecting.value = false } })
+watch(() => props.canEdit, editable => { if (!editable) { modelOpen.value = false; effortOpen.value = false } })
 watch(mention, m => {
   if (m?.tab !== unique) return
   addAttachment(m.path)
@@ -139,7 +274,7 @@ watch(mention, m => {
   nextTick(() => field.value?.focus())
 })
 watch(active, running => { if (!running) { selecting.value = false; mode.value = 'steer' } })
-function dismiss() { selecting.value = false; suggestions.value = []; searchId++ }
+function dismiss() { selecting.value = false; modelOpen.value = false; effortOpen.value = false; suggestions.value = []; searchId++ }
 async function suggest(event?: Event) {
   if (touch.value && event instanceof InputEvent && event.isComposing) return
   const id = ++searchId
@@ -335,11 +470,59 @@ async function saveQueued() {
       <div class="row toolbar">
         <button class="icon" title="上传附件" aria-label="上传附件" :disabled="!enabled || uploading || attachments.length >= maxFiles" @click="file?.click()"><LoaderCircle v-if="uploading" class="spin" /><Paperclip v-else /></button>
         <button class="icon" title="引用项目文件" aria-label="引用项目文件" :disabled="!enabled" @mousedown.prevent @click="at"><AtSign /></button>
-        <div class="grow">
-          <button class="row small muted model" :title="modelTitle" aria-label="切换模型与思考强度"
-            :disabled="!canEdit || sending" @click="emit('edit')">
-            <span class="ellipsis">{{ modelLabel }}</span><ChevronDown />
-          </button>
+        <div class="grow row pickers">
+          <div class="picker" @keydown="modelKey">
+            <button ref="modelButton" class="row small muted model" :title="modelTitle" aria-label="切换模型"
+              aria-haspopup="menu" :aria-expanded="modelOpen"
+              :disabled="!canEdit || sending || !!updating" @click="toggleModel">
+              <LoaderCircle v-if="updating === 'model'" class="spin" />
+              <span class="ellipsis">{{ currentModel || '本机默认' }}</span>
+              <ChevronDown />
+            </button>
+            <div v-if="modelOpen" class="menu" role="menu" aria-label="选择模型">
+              <div v-if="restartBlocked" class="menu-caption warning">请等当前队列结束后切换模型</div>
+              <button role="menuitemradio" tabindex="-1" :aria-checked="!session.options.model"
+                :disabled="restartBlocked || !!updating" @click="applyOption({ model: '' })">
+                <span class="ellipsis">{{ session.agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ detectedCatalog?.defaultModel ? ' · ' + detectedCatalog.defaultModel : '' }}</span>
+              </button>
+              <button v-for="name in availableModels" :key="name" role="menuitemradio" tabindex="-1"
+                :aria-checked="session.options.model === name"
+                :disabled="restartBlocked || !!updating" @click="applyOption({ model: name })">
+                <span class="ellipsis">{{ name }}</span>
+              </button>
+              <div v-if="catalogLoading" class="menu-caption row"><LoaderCircle class="spin" />正在读取本机模型…</div>
+              <div class="menu-sep" role="separator" />
+              <button role="menuitem" tabindex="-1" :disabled="catalogLoading" @click="loadCatalog(true)">
+                <RefreshCw :class="{ spin: catalogLoading }" />刷新模型
+              </button>
+              <button role="menuitem" tabindex="-1" @click="openOptions">
+                模型与权限…
+              </button>
+            </div>
+          </div>
+          <div v-if="showEffort" class="picker effort-picker" @keydown="effortKey">
+            <button ref="effortButton" class="row small muted model effort-btn" :title="effortTitle" aria-label="切换思考强度"
+              aria-haspopup="menu" :aria-expanded="effortOpen"
+              :disabled="!canEdit || sending || !!updating" @click="toggleEffort">
+              <LoaderCircle v-if="updating === 'effort'" class="spin" />
+              <FlaskConical v-else />
+              <span class="ellipsis">{{ currentEffort || '默认' }}</span>
+              <ChevronDown />
+            </button>
+            <div v-if="effortOpen" class="menu" role="menu" aria-label="选择思考强度">
+              <div v-if="restartBlocked" class="menu-caption warning">请等当前队列结束后切换思考强度</div>
+              <button role="menuitemradio" tabindex="-1" :aria-checked="!session.options.effort"
+                :disabled="restartBlocked || !!updating" @click="applyOption({ effort: '' })">
+                <span class="ellipsis">{{ defaultEffort ? '本机默认 · ' + defaultEffort : session.agent === 'opencode' ? '沿用 OpenCode 设置' : '沿用本机默认' }}</span>
+              </button>
+              <button v-for="e in availableEfforts" :key="e" role="menuitemradio" tabindex="-1"
+                :aria-checked="session.options.effort === e"
+                :disabled="restartBlocked || !!updating" @click="applyOption({ effort: e })">
+                <span class="ellipsis">{{ effortNames[e] ? effortNames[e] + ' · ' + e : e }}</span>
+              </button>
+              <div v-if="catalogLoading" class="menu-caption row"><LoaderCircle class="spin" />正在读取支持范围…</div>
+            </div>
+          </div>
         </div>
         <div class="modes" v-if="active" @keydown="modeKey">
           <button ref="modeButton" class="row small muted" aria-haspopup="menu" :aria-expanded="selecting" @click="toggleModes" :disabled="!enabled">{{ modes[mode] }}<ChevronDown /></button>
@@ -375,8 +558,16 @@ async function saveQueued() {
 .drop-hint { position: absolute; inset: 0; z-index: 51; pointer-events: none; justify-content: center; border: 2px dashed var(--accent); color: var(--accent); border-radius: inherit; background: color-mix(in srgb, var(--accent-soft) 90%, transparent); font-weight: 600; }
 .compose-status { grid-column: 1 / -1; order: 1; margin: 3px; row-gap: 1px; }
 .toolbar { margin-top: 7px; gap: 3px; }
+.pickers { gap: 4px; }
+.picker { position: relative; min-width: 0; max-width: 100%; flex: 0 1 auto; }
+.effort-picker { flex: none; }
+.picker .menu { left: 0; bottom: calc(100% + 5px); min-width: 180px; }
+.picker .menu [aria-checked=true] { color: var(--accent); background: var(--accent-soft); }
+.picker .menu .menu-sep { height: 1px; margin: 4px 6px; background: var(--border); }
+.picker .menu .menu-caption svg { width: 13px; height: 13px; }
 .model { max-width: 100%; gap: 5px; padding: 6px 8px; background: var(--panel); border-radius: 8px; }
 .model:enabled:hover { color: var(--text); background: var(--hover); }
+.effort-btn { flex: none; white-space: nowrap; }
 .model svg { width: 13px; height: 13px; }
 .toolbar .send { background: var(--primary); color: var(--on-primary); width: 33px; height: 33px; border-radius: 10px; }
 .send svg { width: 19px; height: 19px; stroke-width: 2.2; }
@@ -400,6 +591,10 @@ html[data-density=compact]:not([data-touch]) .toolbar { margin-top: 3px; }
   .compose textarea { font-size: 16px; min-height: 36px; }
   .toolbar { margin-top: 3px; }
 }
+@media (max-width:520px) {
+  .picker { position: static; }
+  .picker .menu { left: 0; right: 0; max-width: none; }
+}
 html[data-touch] .compose-area { container-type: inline-size; }
 html[data-touch] .compose textarea {
   font-size: max(16px, calc(16px / var(--zoom)), var(--reading));
@@ -418,6 +613,10 @@ html[data-touch] .toolbar .send { gap: 4px; }
 @container (min-width: 380px) {
   html[data-touch] .toolbar .send { width: auto; padding-inline: 12px; font-weight: 500; }
   .send span { display: inline; }
+}
+@container (max-width: 440px) {
+  .picker { position: static; }
+  .picker .menu { left: 0; right: 0; max-width: none; }
 }
 @container (max-width: 330px) {
   .toolbar { gap: 1px; }

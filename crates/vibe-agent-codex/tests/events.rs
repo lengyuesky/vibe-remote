@@ -201,3 +201,113 @@ fn quick_stop_only_targets_the_starting_turn() -> Result<()> {
     assert_eq!(starts, [("q", "t1")]);
     Ok(())
 }
+
+#[test]
+fn reports_active_model_and_effort_without_overwriting_open_model() -> Result<()> {
+    let mut codex = adapter();
+    let mut out = Output::default();
+    codex.frame(
+        json!({"id":"open","result":{"thread":{"id":"thread","model":"custom-model"}}}),
+        &mut out,
+    )?;
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, Event::Model(m) if m == "custom-model"))
+    );
+    out.events.clear();
+    codex.frame(
+        json!({"id":"models","result":{"data":[
+            {"model":"other-default","isDefault":true,"defaultReasoningEffort":"low"},
+            {"model":"custom-model","defaultReasoningEffort":"high"}
+        ]}}),
+        &mut out,
+    )?;
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, Event::Model(m) if m == "other-default"))
+    );
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, Event::Effort(e) if e == "high"))
+    );
+    Ok(())
+}
+
+#[test]
+fn groups_parallel_codex_tools_and_counts_consecutive_tool_steps() -> Result<()> {
+    let mut codex = adapter();
+    let mut out = Output::default();
+    codex.frame(
+        json!({"method":"turn/started","params":{"turn":{"id":"turn-1"}}}),
+        &mut out,
+    )?;
+    // 第 1 步：思考 + 并行两个命令
+    codex.frame(
+        json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r1","delta":"先检查"}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","command":"ls","status":"inProgress"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/started","params":{"item":{"id":"c2","type":"commandExecution","command":"pwd","status":"inProgress"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/completed","params":{"item":{"id":"c1","type":"commandExecution","command":"ls","status":"completed"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/completed","params":{"item":{"id":"c2","type":"commandExecution","command":"pwd","status":"completed"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}}}),
+        &mut out,
+    )?;
+    // 第 2 步：无思考，直接执行下一条命令
+    codex.frame(
+        json!({"method":"item/started","params":{"item":{"id":"c3","type":"commandExecution","command":"cat a","status":"inProgress"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/completed","params":{"item":{"id":"c3","type":"commandExecution","command":"cat a","status":"completed"}}}),
+        &mut out,
+    )?;
+    // 第 3 步：连续多段思考 + 最终回复合并为同一步
+    codex.frame(
+        json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r2","delta":"整理答复"}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r3","delta":"继续整理"}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"item/agentMessage/delta","params":{"itemId":"a1","delta":"完成"}}),
+        &mut out,
+    )?;
+    let mut by_id = std::collections::HashMap::new();
+    for event in &out.events {
+        match event {
+            Event::Delta { id, assistant_turn, .. } => {
+                by_id.insert(id.clone(), assistant_turn.clone().unwrap());
+            }
+            Event::Message(m) => {
+                by_id.insert(m.id.clone(), m.assistant_turn.clone().unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(by_id["r1"], by_id["c1"]);
+    assert_eq!(by_id["r1"], by_id["c2"]);
+    assert_ne!(by_id["r1"], by_id["c3"]);
+    assert_ne!(by_id["c3"], by_id["r2"]);
+    assert_eq!(by_id["r2"], by_id["r3"]);
+    assert_eq!(by_id["r2"], by_id["a1"]);
+    Ok(())
+}

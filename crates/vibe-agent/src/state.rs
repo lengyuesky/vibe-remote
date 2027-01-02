@@ -84,9 +84,11 @@ pub(crate) struct Session {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
-    // 最近一次启动或运行中实际使用的模型，供界面在未显式指定模型时展示。
+    // 最近一次启动或运行中实际使用的模型与思考强度，供界面在未显式指定时展示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_effort: Option<String>,
     pub native_id: Option<String>,
     // 即使接入端在收到新原生 ID 前退出，也不能把未完成的副本当作空白会话续聊。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -202,6 +204,7 @@ impl Session {
         options: Options,
     ) -> Self {
         let active_model = (!options.model.is_empty()).then(|| options.model.clone());
+        let active_effort = (!options.effort.is_empty()).then(|| options.effort.clone());
         Self {
             id: id(),
             cwd,
@@ -217,6 +220,7 @@ impl Session {
             default_model: None,
             default_effort: None,
             active_model,
+            active_effort,
             native_id: None,
             fork_pending: false,
             copying_from: None,

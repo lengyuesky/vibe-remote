@@ -121,15 +121,22 @@ impl Session {
                         );
                     }
                     self.resolve_defaults(&next, catalog.as_ref())?;
+                    let model_changed = next.model != self.options.model;
+                    let effort_changed = next.effort != self.options.effort;
                     if restart && next != self.options {
                         self.release();
                     }
                     self.options = next;
-                    self.active_model = if !self.options.model.is_empty() {
-                        Some(self.options.model.clone())
-                    } else {
-                        self.default_model.clone()
-                    };
+                    if !self.options.model.is_empty() {
+                        self.active_model = Some(self.options.model.clone());
+                    } else if model_changed || self.default_model.is_some() {
+                        self.active_model = self.default_model.clone();
+                    }
+                    if !self.options.effort.is_empty() {
+                        self.active_effort = Some(self.options.effort.clone());
+                    } else if effort_changed || model_changed || self.default_effort.is_some() {
+                        self.active_effort = self.default_effort.clone();
+                    }
                 }
                 if let Some(title) = p["title"].as_str().filter(|s| !s.trim().is_empty()) {
                     self.title = clipped(title.trim(), 220);

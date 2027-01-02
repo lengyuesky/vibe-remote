@@ -143,8 +143,23 @@ fn part(role: &str, data: &Value) -> Option<Message> {
                 .unwrap_or("工具");
             let output = state["output"]
                 .as_str()
+                .or(state["content"].as_str())
                 .or(state["error"].as_str())
-                .or(state["error"]["message"].as_str());
+                .or(state["error"]["message"].as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    state["content"].as_array().map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                item["text"]
+                                    .as_str()
+                                    .or_else(|| item["content"]["text"].as_str())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                });
             let input = if state["input"].is_object() {
                 state["input"].to_string()
             } else {

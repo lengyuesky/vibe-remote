@@ -27,7 +27,9 @@ pub(super) fn catalog(entries: &Value, settings: &Value) -> ModelCatalog {
         result.add(str_at(default, "resolvedModel"), None);
     }
     result.default_model = result.models.first().map(|m| m.model.clone());
-    result.default_effort = effort(&applied["effort"]);
+    result.default_effort = effort(&applied["effort"])
+        .or_else(|| effort(&settings["effective"]["effortLevel"]))
+        .or_else(|| effort(&settings["effective"]["effort"]));
     for entry in array(entries) {
         let model = entry.as_str().unwrap_or_else(|| str_at(entry, "value"));
         let resolved = str_at(entry, "resolvedModel");

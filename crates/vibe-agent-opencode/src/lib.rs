@@ -29,6 +29,12 @@ fn current_model<'a>(result: &'a Value) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+fn current_effort<'a>(result: &'a Value) -> Option<&'a str> {
+    config(result, "effort")
+        .and_then(|o| o["currentValue"].as_str())
+        .filter(|s| Options::supports_effort("opencode", s))
+}
+
 pub struct OpenCode {
     launch: Launch,
     // 只有初始化、选项设置和 prompt 使用客户端请求 ID；服务端请求有独立的编号空间。
@@ -163,6 +169,11 @@ impl OpenCode {
             out.emit(Event::Model(current.to_owned()));
         } else if !self.launch.options.model.is_empty() {
             out.emit(Event::Model(self.launch.options.model.clone()));
+        }
+        if let Some(current) = current_effort(result) {
+            out.emit(Event::Effort(current.to_owned()));
+        } else if !self.launch.options.effort.is_empty() {
+            out.emit(Event::Effort(self.launch.options.effort.clone()));
         }
         self.ready = true;
         out.emit(Event::Ready(self.session.clone()));
