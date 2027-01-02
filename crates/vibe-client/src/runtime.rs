@@ -78,13 +78,14 @@ impl Runtime {
             restarting: RwLock::default(),
         }))
     }
-    pub async fn begin_desktop_update(&self) -> bool {
+    pub async fn begin_desktop_update(&self) -> vibe_agent::UpdateActivity {
+        // 等在途命令写完回执。在同一把写锁内回收、复查并停止接单，不依赖窗口的旧快照。
         let mut restarting = self.restarting.write().await;
-        if self.agents.busy().await {
-            return false;
+        let activity = self.agents.update_activity(true).await;
+        if !activity.active() {
+            *restarting = true;
         }
-        *restarting = true;
-        true
+        activity
     }
     fn claim(&self, browser: &str, cmd: &Command) -> Result<Option<Value>> {
         let db = self.store.lock().unwrap();
@@ -225,7 +226,7 @@ impl Runtime {
             "host.info" => self.info().await,
             "host.update" => {
                 let op = params["op"].as_str().context("请指定操作")?;
-                if op == "install" {
+                if op == "install" && !matches!(self.updates, Updates::Desktop(_)) {
                     ensure!(!self.agents.busy().await, "请先结束仍在运行的任务和终端");
                 }
                 match &self.updates {
@@ -340,7 +341,7 @@ mod tests {
             .await?;
         assert_eq!(install["error"], "请在本机更新 Vibe Remote 桌面应用");
         // 退出前即使有新命令到达，也不能再启动任务或写入数据。
-        assert!(runtime.begin_desktop_update().await);
+        assert!(!runtime.begin_desktop_update().await.active());
         for op in ["check", "install"] {
             let error = runtime
                 .handle("desktop.first", true, update(op))

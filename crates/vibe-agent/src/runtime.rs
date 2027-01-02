@@ -424,12 +424,15 @@ impl Session {
                 }
             }
             Event::Background(name, live) => {
-                if live {
-                    self.background.insert(name);
+                // 最后一个后台任务结束时可能没有新的回合事件，必须唤醒更新等待者。
+                let changed = if live {
+                    self.background.insert(name)
                 } else {
-                    self.background.remove(&name);
+                    self.background.remove(&name)
+                };
+                if !changed {
+                    return Ok(());
                 }
-                return Ok(());
             }
             Event::SteerAccepted(input) => self.user_message(ctx, &input, true)?,
             Event::SteerRejected(input) => {
@@ -545,8 +548,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn only_release_resumable_idle_chat() -> Result<()> {
+    fn chat_process() -> Result<Session> {
         let mut session = Session::new(
             "pc",
             "/".into(),
@@ -565,6 +567,101 @@ mod tests {
             task,
             control: mpsc::channel(1).0,
         }));
+        Ok(session)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_releases_only_safe_chats_and_wakes_after_background_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let manager = crate::Manager::new(
+            dir.path(),
+            vibe_workspace::Workspace::new(dir.path(), vec![])?,
+            false,
+            Default::default(),
+            events,
+        )?;
+        let mut idle = chat_process()?;
+        idle.native_id = Some(id());
+        idle.pid = Some(11);
+        let idle_id = idle.id.clone();
+        let mut busy = chat_process()?;
+        busy.native_id = Some(id());
+        busy.pid = Some(12);
+        busy.status = "running".into();
+        let busy_id = busy.id.clone();
+        {
+            let mut store = manager.state.lock().await;
+            store.sessions.insert(idle_id.clone(), idle);
+            store.sessions.insert(busy_id.clone(), busy);
+        }
+        let blocked = manager.update_activity(true).await;
+        assert!(blocked.reason().contains("无法安全续聊"));
+        manager
+            .state
+            .lock()
+            .await
+            .ctx
+            .agents
+            .push(serde_json::json!({"id":"codex","available":true,"capabilities":["resume"]}));
+        assert_eq!(manager.update_activity(false).await.idle_chats, 1);
+        assert!(rx.try_recv().is_err());
+        let waiting = manager.update_activity(true).await;
+        assert_eq!(waiting.reason(), "1 个任务运行中");
+        let released = rx.try_recv()?;
+        assert_eq!(released["session"]["id"], idle_id);
+        assert!(released["session"]["pid"].is_null());
+        assert!(released["session"]["nativeId"].is_string());
+        {
+            let mut store = manager.state.lock().await;
+            let Store { sessions, ctx } = &mut *store;
+            let busy = sessions.get_mut(&busy_id).unwrap();
+            assert_eq!(busy.pid, Some(12));
+            busy.apply_event(ctx, Event::Background("child".into(), true))?;
+            busy.apply_event(ctx, Event::Finished)?;
+        }
+        assert_eq!(rx.try_recv()?["session"]["background"], 1);
+        assert_eq!(rx.try_recv()?["kind"], "complete");
+        assert_eq!(rx.try_recv()?["session"]["status"], "idle");
+        assert_eq!(
+            manager.update_activity(true).await.reason(),
+            "1 个对话有后台任务"
+        );
+        {
+            let mut store = manager.state.lock().await;
+            let Store { sessions, ctx } = &mut *store;
+            let busy = sessions.get_mut(&busy_id).unwrap();
+            busy.apply_event(ctx, Event::Background("child".into(), false))?;
+            busy.pinned = true;
+        }
+        let wake = rx.try_recv()?;
+        assert_eq!(wake["type"], "session");
+        assert!(wake["session"]["background"].is_null());
+        assert!(
+            manager
+                .update_activity(true)
+                .await
+                .reason()
+                .contains("常驻")
+        );
+        manager
+            .state
+            .lock()
+            .await
+            .sessions
+            .get_mut(&busy_id)
+            .unwrap()
+            .pinned = false;
+        assert!(!manager.update_activity(true).await.active());
+        assert!(!manager.busy().await);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_release_resumable_idle_chat() -> Result<()> {
+        let mut session = chat_process()?;
         session.updated_at = now() - 31 * 60_000;
         assert!(!session.releasable(30));
         session.native_id = Some(id());

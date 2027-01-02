@@ -52,6 +52,10 @@ async function codex() {
       const turn = { id: randomUUID(), status: 'completed' }
       turns.unshift(turn)
       send({ id, result: { turn } })
+      if (params.input[0].text === '等待更新测试') {
+        const signal = AbortSignal.timeout(60000)
+        while (!existsSync(join(process.env.HOME, 'finish-update-task'))) await delay(20, null, { signal })
+      }
       if (params.input[0].text === '查看工具') {
         commandId = randomUUID()
         item({ type: 'mcpToolCall', server: '测试', tool: '长名称'.repeat(60), result: { text: '记录'.repeat(2000) } })
@@ -105,11 +109,11 @@ async function test(web, env, step) {
   } finally { await reopened.close() }
   step('空白会话禁止复制')
   const panel = web.locator('.pane.focused')
-  const turns = n => panel.locator('.turn-count').filter({ hasText: '对话 ' + n + ' 轮' }).waitFor()
+  const turns = (user, total) => panel.getByText(`对话 ${user}/${total} 轮`, { exact: true }).waitFor()
   const menu = panel.getByLabel('会话操作')
   const copy = panel.locator('.copy-session')
   await panel.locator('textarea:not([readonly])').waitFor()
-  await turns(0)
+  await turns(0, 0)
   await menu.click()
   assert(await copy.isDisabled())
   await menu.click()
@@ -122,7 +126,7 @@ async function test(web, env, step) {
   }
   step('完成首轮后在手机布局复制，等待独立线程期间禁止输入')
   await send('起点', '原文')
-  await turns(1)
+  await turns(1, 2)
   const desktop = web.viewportSize()
   await web.setViewportSize({ width: 320, height: 568 })
   await web.locator('.mobile-title').filter({ hasText: '原会话' }).waitFor()
@@ -138,9 +142,9 @@ async function test(web, env, step) {
 
   step('副本继承首轮，原会话和副本分别续聊')
   await panel.getByText('原文回复 起点', { exact: true }).waitFor()
-  await turns(1)
+  await turns(1, 2)
   await send('分支', '副本')
-  await turns(2)
+  await turns(2, 4)
   await web.setViewportSize(desktop)
   const tabs = web.locator('.tabs')
   await tabs.getByText('原会话', { exact: true }).click()
@@ -165,7 +169,7 @@ async function test(web, env, step) {
   await press(submit)
   const group = panel.locator('.tool-toggle.group')
   await group.filter({ hasText: '运行中' }).waitFor()
-  await turns(3)
+  await turns(3, 5)
   assert.equal(await group.getAttribute('aria-expanded'), 'false')
   assert((await group.boundingBox()).height <= 44)
   await press(group)
@@ -184,9 +188,9 @@ async function test(web, env, step) {
   assert(await detail.isVisible())
   await press(group)
   await panel.locator('.session-status.idle').waitFor()
-  await turns(3)
+  await turns(3, 6)
   await send('下一轮', '副本')
-  await turns(4)
+  await turns(4, 8)
 
   step('轮内补充仅能保留历史编辑，取消不替换草稿')
   const edit = text => press(panel.locator('article.user').filter({ hasText: text }).getByRole('button', { name: '编辑', exact: true }))
@@ -211,7 +215,7 @@ async function test(web, env, step) {
   await dialog.getByText(/共 2 轮/).waitFor()
   await press(dialog.getByRole('button', { name: '回退并编辑' }))
   await panel.getByText(/已回退 2 轮对话/).waitFor()
-  await turns(2)
+  await turns(2, 4)
   assert.equal(await input.inputValue(), '查看工具')
   await attachment.waitFor()
   assert.equal(await attachment.count(), 1)
@@ -219,7 +223,7 @@ async function test(web, env, step) {
   assert.equal(await panel.locator('article.tool').count(), 0)
   await send('已修改', '副本')
   await attachment.waitFor({ state: 'hidden' })
-  await turns(3)
+  await turns(3, 6)
 
   step('会话栏一键新建沿用当前项目与上次只读沙箱，原标签草稿和轮数保持不变')
   await input.fill('副本草稿')
@@ -228,7 +232,7 @@ async function test(web, env, step) {
   assert(await bar.evaluate(el => el.scrollWidth <= el.clientWidth))
   await press(quick)
   await web.locator('.mobile-title').filter({ hasText: '新会话' }).waitFor()
-  await turns(0)
+  await turns(0, 0)
   assert.equal(await form.count(), 0)
   assert.equal(await input.inputValue(), '')
   assert.equal(await prompts.count(), 0)
@@ -239,7 +243,7 @@ async function test(web, env, step) {
   await press(options.getByText('取消'))
   await web.setViewportSize(desktop)
   await press(tabs.getByText('副本 · 原会话', { exact: true }))
-  await turns(3)
+  await turns(3, 6)
   assert.equal(await input.inputValue(), '副本草稿')
 }
 

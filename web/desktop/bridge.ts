@@ -25,6 +25,8 @@ export interface State {
   error: string
   working: boolean
   activeTasks: boolean
+  idleChats: number
+  activityReason: string
   tray: boolean
   since: number
   retryAt: number
@@ -33,6 +35,7 @@ export interface State {
     checking: boolean
     installing: boolean
     ready: boolean
+    pending: boolean
     version: string
     error: string
     checkedAt: number

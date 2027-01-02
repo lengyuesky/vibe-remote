@@ -162,6 +162,8 @@ export function useCatalog() {
 interface Trace {
   messages: Message[]
   turns?: number
+  totalTurns?: number
+  partialTurns?: boolean
 }
 function startsTurn(message?: Message) {
   return message?.role === 'user' && !message.supplement
@@ -184,9 +186,17 @@ export function useTrace(hostId: string, id: string) {
   const key = 'trace/' + hostId + '/' + id
   const messages = ref<Message[]>([])
   const turns = ref(0)
+  const replies = ref(0)
+  const totalTurns = computed(() => turns.value + replies.value)
+  const partialTurns = ref(false)
   function restore(trace: Trace) {
     messages.value = trace.messages
     turns.value = trace.turns ?? trace.messages.filter(startsTurn).length
+    // 旧接入端只返回用户轮数；尾部快照和离线缓存不保证包含全部回复。
+    partialTurns.value = trace.totalTurns == null || !!trace.partialTurns
+    replies.value = trace.totalTurns == null
+      ? trace.messages.filter(m => m.role === 'assistant').length
+      : trace.totalTurns - turns.value
   }
   const terminal = ref('')
   const terminalOffset = ref(0)
@@ -200,15 +210,20 @@ export function useTrace(hostId: string, id: string) {
   let retryTimer: number | undefined
   let repeat = false
   function persist() {
-    storeLater(key, () => session(hostId, id) ? { messages: messages.value.slice(-160), turns: turns.value, lastSync: lastSync.value } : null)
+    storeLater(key, () => session(hostId, id) ? {
+      messages: messages.value.slice(-160), turns: turns.value,
+      totalTurns: totalTurns.value, partialTurns: partialTurns.value, lastSync: lastSync.value,
+    } : null)
   }
   function apply(e: Delta) {
     if (e.seq <= sequence.value) return
     if (e.seq > sequence.value + 1) { buffer(e); scheduleSync(); return }
     if (e.type === 'message') {
       const idx = messages.value.findIndex(m => m.id === e.message.id)
-      // 同一条用户消息可能随后补齐原生轮次 ID，只计一次。
-      turns.value += Number(startsTurn(e.message)) - Number(startsTurn(messages.value[idx]))
+      // 补齐原生轮次 ID 和流式更新会覆盖同一条记录，只计角色变化的差额。
+      const previous = messages.value[idx]
+      turns.value += Number(startsTurn(e.message)) - Number(startsTurn(previous))
+      replies.value += Number(e.message.role === 'assistant') - Number(previous?.role === 'assistant')
       if (idx < 0) messages.value.push(e.message)
       else messages.value[idx] = e.message
       persist()
@@ -275,5 +290,5 @@ export function useTrace(hostId: string, id: string) {
   })
   watch(() => online(hostId), ready => { if (ready) sync() })
   onUnmounted(() => { disposed = true; unsubscribe(); clearTimeout(retryTimer) })
-  return { messages, turns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence }
+  return { messages, turns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence }
 }

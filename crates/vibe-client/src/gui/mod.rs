@@ -138,12 +138,11 @@ impl App {
 
     fn check(&mut self, automatic: bool) -> bool {
         let update = &mut self.state.update;
-        if update.installing || update.checking || (automatic && !update.auto) {
+        if update.installing || update.checking || update.pending || (automatic && !update.auto) {
             return false;
         }
         update.checking = true;
         update.error.clear();
-        update.pending = false;
         let proxy = self.proxy.clone();
         tokio::spawn(async move {
             let _ = proxy.send_event(Event::Checked(updates::check().await, automatic));
@@ -160,6 +159,17 @@ impl App {
             return Some(json!({"error":"请使用解压后的正式桌面应用进行更新"}));
         }
         match data["op"].as_str() {
+            Some("check") if self.state.update.installing || self.state.update.pending => {
+                let note = if self.state.activity_reason.is_empty() {
+                    "客户端正在更新，安装后将自动重启并重连".to_owned()
+                } else {
+                    format!(
+                        "客户端等待更新：{}。处理完成后自动安装并重连",
+                        self.state.activity_reason
+                    )
+                };
+                Some(json!({"current":vibe_protocol::VERSION,"available":false,"note":note}))
+            }
             Some("check") if self.check(false) => {
                 self.child.as_mut()?.remote_check = Some(id);
                 None
@@ -172,12 +182,15 @@ impl App {
                 Some(json!({"current":vibe_protocol::VERSION, "available":false,
                     "note":"客户端已接受更新请求，校验通过后将自动重启并重连"}))
             }
-            _ => Some(json!({"error":"客户端正在更新、编辑设置或运行任务，请稍后重试"})),
+            Some("install") if !self.state.activity_reason.is_empty() => {
+                Some(json!({"error":format!("暂不能手动安装：{}",self.state.activity_reason)}))
+            }
+            _ => Some(json!({"error":"客户端正在更新或编辑设置，请稍后重试"})),
         }
     }
 
     fn install(&mut self) -> bool {
-        if self.quitting || !self.state.can_install() {
+        if self.quitting || !self.state.can_prepare() {
             return false;
         }
         let update = &mut self.state.update;

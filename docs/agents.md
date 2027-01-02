@@ -40,7 +40,7 @@
 ## 状态和容量
 
 - 每次接管或释放控制权都会更新 `epoch`。断开连接时只收回控制权，原生进程与审批按 CLI 的取消和超时规则继续。接入端重启时会清除旧审批、进程和控制权，将仍在执行或有排队消息的记录标为中断。原有队列保留供用户核对。
-- 默认最多同时运行 8 个任务。可按原生 ID 恢复的空闲聊天默认在 30 分钟后回收，每 20 秒检查一次。常驻会话、待处理请求、已报告的后台工作、排队消息和交互终端会阻止自动回收。仍占用资源的会话也会阻止自动重启和删除对应工作树。
+- 默认最多同时运行 8 个任务。可按原生 ID 恢复的空闲聊天默认在 30 分钟后回收，每 20 秒检查一次。常驻会话、待处理请求、已报告的后台工作、排队消息和交互终端会阻止自动回收。删除工作树仍要求其中没有占用资源的会话。桌面版校验更新包后，跳过空闲计时，立即回收可安全续聊的空闲聊天；复制中的源会话及其他受保护的会话仍会阻止重启。
 - 历史索引缓存 20 秒，每次列表最多返回 2,000 条。打开原生记录时读取最近约 1 MiB 消息。网页会话快照最多返回最近 1,024 条、合计 1.5 MiB 消息。每个终端保留最多 512 KiB 内存回放，重启后清空。清理缓存会移除索引和已结束终端的回放。
 - 每条输入最多 96 KiB 文本、16 个附件，图片合计最多 16 MiB。图片通过原生图片接口传递，普通附件按本机路径引用。待发送队列上限 32 条。接入端在出队时重新校验项目信任和附件路径。
 - 审批卡使用原生请求标识关联本回合的命令或补丁。目标路径或详情尚未到达时显示提示，收到差异后更新同一张卡片。接入端拒绝无法识别的请求及超过 80 KiB 的审批详情。原生取消、回合结束或已答复的请求失效。
@@ -93,8 +93,8 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | agent.settings | {} | Settings |
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
-| session.list | {} | Session[]，含归档 |
-| session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number,turns:number}，turns 统计接入端已保存的对话轮数，不限于快照尾部。标记 supplement 的轮内补充不单独计数 |
+| session.list | {} | Session[]，含归档。v0.4.3 起可带临时字段 background（后台任务数）和 copyingFrom（复制中的源会话 ID）；重启时不会恢复这些运行状态 |
+| session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number,turns:number,totalTurns?:number}，turns 为用户发起的轮数（不含 supplement），totalTurns 为 turns 加去重后的 assistant 消息数，均按接入端保存的完整历史统计。旧版不返回 totalTurns |
 | session.create | {agent,cwd,mode,title?,options?,cols?,rows?} | Session，默认取得控制权。普通终端 agent=shell，mode=terminal |
 | session.take | {id} | Session，控制权变更时 epoch 增加 |
 | session.read | {id} | Session |

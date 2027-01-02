@@ -1,4 +1,4 @@
-// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch | --settings | --remote-update] [--native-restart] [--sandbox]。
+// 构建两端和 desktop/dist 并安装 desktop 依赖后，运行 node desktop/tests/e2e.cjs [--workbench | --touch | --settings | --remote-update | --auto-update] [--native-restart] [--sandbox]。
 // --server-only 仅测站点 API。其余默认使用 Chrome，或设置 VIBE_DESKTOP_CHROMIUM / VIBE_DESKTOP_WEBKIT。
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
@@ -13,7 +13,8 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { clientBinary, serverBinary, start, onceOnly } = require('./pipe.cjs')
 const touch = process.argv.includes('--touch') && require('./touch.cjs')
 const settings = process.argv.includes('--settings') && require('./settings.cjs')
-const remoteUpdate = process.argv.includes('--remote-update') && require('./remote-update.cjs')
+const automatic = process.argv.includes('--auto-update')
+const remoteUpdate = (automatic || process.argv.includes('--remote-update')) && require('./remote-update.cjs')
 const testWorkbench = touch || settings || remoteUpdate || process.argv.includes('--workbench')
 const copy = testWorkbench && !settings && !remoteUpdate && process.platform !== 'win32' && require('./copy.cjs')
 const chromiumSandbox = process.argv.includes('--sandbox')
@@ -251,6 +252,10 @@ async function test(dir) {
       const nav = mobile.getByRole('navigation', { name: '主导航' })
       await nav.waitFor()
       assert.deepEqual(await nav.getByRole('button').allInnerTexts(), ['动态', '项目', '设备管理', '设置'])
+      const idle = mobile.getByRole('button', { name: '一键停止空闲对话（0）' })
+      await idle.waitFor()
+      assert(await idle.isDisabled())
+      await mobile.getByText(/没有正在运行的聊天进程/).waitFor()
       await nav.getByRole('button', { name: '项目' }).tap()
       await nav.getByRole('button', { name: '设备管理' }).tap()
       const topology = mobile.locator('.topology')
@@ -372,7 +377,9 @@ async function test(dir) {
     await web.getByRole('button', { name: '启动终端' }).click()
     const terminal = web.locator('.xterm-helper-textarea')
     await terminal.waitFor({ state: 'attached' })
-    assert.equal((await client.next(['activity'])).active, true)
+    const activity = await client.next(['activity'])
+    assert.equal(activity.active, true)
+    assert.equal(activity.reason, '1 个终端未关闭')
     if (touch) await touch.terminal(web, text => { step = text })
 
     async function writePid(file) {
@@ -456,7 +463,7 @@ async function test(dir) {
     if (remoteUpdate) {
       await client.stop()
       await hostState(false, host)
-      await remoteUpdate({ dir, env, web, host, hostState, losses: () => disconnects, waitFor, step: text => { step = text } })
+      await remoteUpdate({ dir, env, web, host, hostState, automatic, losses: () => disconnects, waitFor, step: text => { step = text } })
       return
     }
     if (web) await testMobileAdmin(host)
@@ -548,7 +555,10 @@ async function test(dir) {
       web.once('dialog', prompt => prompt.accept())
       await stop.click()
       await web.getByText('已停止 1 个空闲对话', { exact: true }).waitFor()
-      await stop.waitFor({ state: 'hidden' })
+      const disabled = inbox.getByRole('button', { name: '一键停止空闲对话（0）' })
+      await disabled.waitFor()
+      assert(await disabled.isDisabled())
+      await inbox.getByText('1 个已设为常驻。').waitFor()
       await inbox.getByText('原会话', { exact: true }).click()
       await pane.getByText('原文回复 主线', { exact: true }).waitFor()
     }

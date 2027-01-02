@@ -285,19 +285,23 @@ pub fn emit(event: Value) -> Result<()> {
     Ok(())
 }
 
-/// 即使中继暂时离线，本机任务仍在运行。只向桌面传递是否需要提醒。
+/// 即使中继暂时离线，本机任务仍在运行。安装包就绪后，每次任务变化都重新核对。
 async fn watch_activity(runtime: &Runtime, update: &Notify) -> Result<()> {
     let mut events = runtime.events.subscribe();
-    let mut active = false;
+    let mut last = vibe_agent::UpdateActivity::default();
     let mut updating = false;
     loop {
-        let busy = runtime.agents.busy().await;
-        if busy != active {
-            active = busy;
-            emit(json!({"event":"activity","active":active}))?;
+        let activity = if updating {
+            runtime.begin_desktop_update().await
+        } else {
+            runtime.agents.update_activity(false).await
+        };
+        if activity != last {
+            emit(json!({"event":"activity", "active":activity.active(),
+                "idleChats":activity.idle_chats, "reason":activity.reason()}))?;
+            last = activity;
         }
-        // 桌面收到的活动快照可能已经过时。等在途命令结束，再原子地检查并停止接单。
-        if updating && !busy && runtime.begin_desktop_update().await {
+        if updating && !last.active() {
             return Ok(());
         }
         loop {

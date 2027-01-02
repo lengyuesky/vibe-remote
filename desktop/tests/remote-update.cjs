@@ -1,4 +1,4 @@
-// macOS 图形桌面：node desktop/tests/e2e.cjs --remote-update
+// macOS 图形桌面：node desktop/tests/e2e.cjs --remote-update 或 --auto-update
 // 仅在测试目录编译两个版本，不给正式应用增加可配置的下载源或跳过校验的开关。
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
@@ -71,7 +71,36 @@ function fixtures(dir, env, origin, install) {
   return readFileSync(buildApp(next))
 }
 
-module.exports = async function remoteUpdate({ dir, env, web, host, hostState, losses, waitFor, step }) {
+// 先让两个独立聊天进程进入空闲、运行中两种状态，再返回自动检查结果。
+async function startChats(web) {
+  const start = web.locator('.start-view')
+  await start.getByRole('button', { name: '添加项目' }).click()
+  await web.getByText('此处没有子目录').waitFor()
+  await web.getByRole('dialog').getByRole('button', { name: '添加项目' }).click()
+  await start.getByRole('button', { name: '新建会话' }).click()
+  const form = web.locator('#create-session')
+  await form.locator('.agent').filter({ hasText: 'Codex' }).click()
+  await form.locator('input[type=checkbox]').check()
+  await web.getByRole('button', { name: '创建会话', exact: true }).click()
+  const pane = web.locator('.pane.focused')
+  async function send(text) {
+    await pane.getByLabel('消息', { exact: true }).fill(text)
+    await pane.getByLabel('发送', { exact: true }).click()
+  }
+  await send('空闲更新测试')
+  await pane.getByText('原文回复 空闲更新测试', { exact: true }).waitFor()
+  await pane.locator('.session-status.idle').waitFor()
+  await pane.getByRole('button', { name: '在当前项目新建会话', exact: true }).click()
+  await pane.getByText('对话 0/0 轮', { exact: true }).waitFor()
+  await send('等待更新测试')
+  await pane.locator('.session-status.running').waitFor()
+  await web.getByLabel('收件箱', { exact: true }).click()
+  const inbox = web.getByRole('dialog', { name: '任务收件箱' })
+  await inbox.getByRole('button', { name: '一键停止空闲对话（1）' }).waitFor()
+  return inbox
+}
+
+module.exports = async function remoteUpdate({ dir, env, web, host, hostState, automatic, losses, waitFor, step }) {
   step('创建 macOS 隔离更新源，需普通用户、图形桌面、OpenSSL 和已缓存的 Rust 依赖')
   assert(process.platform === 'darwin' && process.getuid() !== 0)
   assert.equal(host.version, current)
@@ -80,7 +109,8 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, l
   const clientDir = join(dir, 'client')
   const auto = join(clientDir, 'desktop/auto-update.json')
   mkdirSync(join(clientDir, 'desktop'), { recursive: true })
-  writeFileSync(auto, 'false')
+  writeFileSync(auto, String(automatic))
+  if (automatic) require('./copy.cjs').install(env)
   const site = createServer(certificates(dir))
   let desktop
   try {
@@ -95,9 +125,13 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, l
     ] })
     const repo = '/lengyuesky/vibe-remote/releases'
     const download = `${repo}/download/v${next}`
-    let checks = 0, lists = 0, pending, published = meta
+    let checks = 0, lists = 0, pending, firstCheck, published = meta
     site.on('request', (req, res) => {
-      if (req.url === `/repos${repo}/latest`) { checks++; res.end(published) }
+      if (req.url === `/repos${repo}/latest`) {
+        checks++
+        if (automatic && checks === 1) firstCheck = res
+        else res.end(published)
+      }
       else if (req.url === `${download}/SHA256SUMS`) { lists++; res.end(sums) }
       else if (req.url === `${download}/${name}` && !pending) pending = res
       else res.writeHead(404).end()
@@ -109,6 +143,48 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, l
       env: { ...env, SSL_CERT_FILE: join(dir, 'ca.pem'), VIBE_DATA_DIR: clientDir } })
     await once(desktop, 'spawn')
     await hostState(true, host)
+    if (automatic) {
+      const previous = losses()
+      step('启动时自动检查，准备一个空闲聊天和一个运行中的聊天')
+      const inbox = await startChats(web)
+      await waitFor(() => firstCheck)
+      firstCheck.end(meta)
+      await waitFor(() => pending)
+      assert.equal(checks, 2)
+      assert.equal(lists, 1)
+      step('校验完成后只回收空闲进程，保持运行中的任务和原连接')
+      pending.end(bytes)
+      await inbox.getByText('1 个任务运行中。').waitFor()
+      assert(await inbox.getByRole('button', { name: '一键停止空闲对话（0）' }).isDisabled())
+      assert.equal(losses(), previous)
+      assert.equal(desktop.exitCode, null)
+      step('管理员检查等待原因不会重置自动更新，也不会再次下载')
+      await web.keyboard.press('Escape')
+      await inbox.waitFor({ state: 'hidden' })
+      await web.getByRole('button', { name: '偏好设置', exact: true }).click()
+      const settings = web.getByRole('dialog', { name: '偏好设置' })
+      await settings.getByRole('button', { name: '主机管理', exact: true }).click()
+      await settings.locator('.update').getByRole('button', { name: '检查更新' }).click()
+      await settings.getByText(/客户端等待更新：1 个任务运行中/).waitFor()
+      assert.equal(checks, 2)
+      assert.equal(lists, 1)
+      await web.keyboard.press('Escape')
+      await settings.waitFor({ state: 'hidden' })
+      step('最后一轮任务完成后无须手动安装，自动替换程序并重连')
+      writeFileSync(join(env.HOME, 'finish-update-task'), '')
+      await waitFor(() => desktop.exitCode !== null)
+      assert.equal(desktop.exitCode, 0)
+      assert.equal((await hostState(true, host)).version, next)
+      const after = await onceOnly(dir, env, { action: 'status' })
+      assert(after.busy && !before.busy)
+      assert.deepEqual(after.config, before.config)
+      await web.getByText('端到端加密', { exact: true }).waitFor()
+      await web.locator('.pane.focused').getByText('原文回复 等待更新测试', { exact: true }).waitFor()
+      await web.locator('.pane.focused').getByText('对话 1/2 轮', { exact: true }).waitFor()
+      assert.equal(read(auto), 'true')
+      console.log('自动更新通过：空闲进程释放、运行中任务完成、旧版退出、新版恢复绑定并保留回复和轮数')
+      return
+    }
     await web.getByRole('button', { name: '偏好设置', exact: true }).click()
     const dialog = web.getByRole('dialog', { name: '偏好设置' })
     await dialog.getByRole('button', { name: '主机管理', exact: true }).click()

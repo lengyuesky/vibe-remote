@@ -315,7 +315,7 @@ pub fn report(result: &Result<Option<Release>>) -> serde_json::Value {
         Ok(Some(release)) => json!({
             "current":VERSION, "available":true, "version":release.version,
             "source":"GitHub 稳定版（桌面客户端）",
-            "note":"安装前自动断开，重启后自动重连。运行中的任务和终端不会被强制关闭。"
+            "note":"校验后自动释放可续聊的空闲聊天进程，保留历史。等待任务和终端结束后安装，重启后自动重连。"
         }),
     }
 }

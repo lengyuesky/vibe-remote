@@ -42,16 +42,31 @@ watch(editing, value => desktop.editing(value))
 const connected = computed(() => phase.value === 'online' || phase.value === 'retrying')
 const stopDisabled = computed(() => phase.value === 'stopping' ||
   (update.value?.installing && !(update.value.ready && state.value?.activeTasks)))
-const installHint = computed(() => {
+const tasks = computed(() => {
+  const s = state.value
+  if (!s?.activeTasks) return ''
+  return s.activityReason || (s.idleChats ? '' : '仍有任务或终端运行中')
+})
+const waitReason = computed(() => {
   if (editing.value) return '请先完成或取消正在编辑的设置。'
-  if (state.value?.activeTasks) return '请先结束正在运行的任务和终端。'
   if (phase.value === 'busy') return '请先停止其他接入端，再刷新状态。'
+  if (phase.value === 'failed') return '未能读取配置，请刷新状态。'
+  if (phase.value === 'loading') return '正在读取本机配置。'
+  if (phase.value === 'starting') return '正在建立连接。'
+  if (phase.value === 'stopping') return '正在断开连接。'
+  if (state.value?.working) return '正在保存本机配置。'
+  return tasks.value
+})
+const installHint = computed(() => {
+  if (waitReason.value) return waitReason.value
+  if (state.value?.idleChats) return `将自动释放 ${state.value.idleChats} 个空闲聊天进程，保留历史，重启后自动重连。`
   if (connected.value) return '安装前会自动断开连接，重启后自动重连。'
   return '安装完成后，桌面版将自动重启。'
 })
 const updateStatus = computed(() => {
   const u = update.value
-  if (u?.ready && state.value?.activeTasks) return '等待任务和终端结束后自动安装…'
+  if ((u?.pending || u?.ready) && waitReason.value) return `等待更新 v${u.version}：${waitReason.value}`
+  if (u?.ready && state.value?.idleChats) return `正在释放 ${state.value.idleChats} 个空闲聊天进程…`
   if (u?.ready && connected.value) return '正在断开连接，重启后将自动重连…'
   if (u?.ready) return '正在安装更新，完成后将自动重启…'
   if (u?.installing && connected.value) return '正在下载并校验安装包，安装后将自动重连…'
@@ -89,7 +104,7 @@ const elapsed = computed(() => {
 const summary = computed(() => {
   switch (phase.value) {
     case 'idle': return '绑定已保存，连接后可在网页访问这台电脑。'
-    case 'online': return (state.value?.activeTasks ? '任务或终端运行中' : '已连接服务端') + ' · ' + elapsed.value
+    case 'online': return (tasks.value ? '任务或终端运行中' : '已连接服务端') + ' · ' + elapsed.value
     case 'busy': return '请先停止命令行或后台接入端，再刷新状态。'
     case 'retrying': {
       const seconds = Math.max(0, Math.ceil(((state.value?.retryAt || 0) - now.value) / 1000))
@@ -253,22 +268,23 @@ function time(value: number) {
                 <RefreshCw v-else/>
                 <span class="grow" role="status" data-testid="update-status">
                   <strong>{{ updateStatus }}</strong>
+                  <small v-if="(update.pending || update.ready) && waitReason">等待条件解除后自动安装并重启{{ connected ? '，恢复当前连接' : '' }}。</small>
                   <small v-if="update.checkedAt">上次检查 {{ new Date(update.checkedAt).toLocaleString('zh-CN') }}</small>
                 </span>
-                <button class="button compact" data-testid="check-update" :disabled="update.checking || update.installing" @click="perform(desktop.checkUpdate)">检查更新</button>
+                <button class="button compact" data-testid="check-update" :disabled="update.checking || update.installing || update.pending" @click="perform(desktop.checkUpdate)">检查更新</button>
               </div>
               <label class="row">
                 <Download/>
                 <span class="grow"><strong>自动更新</strong>
-                  <small>启动时和每 6 小时检查 GitHub 稳定版。任务和终端结束后自动安装，重启后恢复原连接。</small>
+                  <small>启动时和每 6 小时检查 GitHub 稳定版。校验后释放可续聊的空闲进程，等待任务和终端结束，再自动安装、重启并恢复原连接。</small>
                 </span>
                 <input type="checkbox" role="switch" aria-label="自动更新" class="toggle" data-testid="auto-update"
                   :checked="update.auto" :disabled="update.installing" @change="perform(() => desktop.autoUpdate(!update!.auto))">
               </label>
             </div>
-            <div v-if="update.version && !update.installing" class="row actions">
+            <div v-if="update.version && !update.installing && !update.pending" class="row actions">
               <p class="grow">{{ installHint }}</p>
-              <button class="button primary" data-testid="install-update" :disabled="locked || editing || update.checking || state.activeTasks || !(connected || ['idle', 'unpaired'].includes(phase))"
+              <button class="button primary" data-testid="install-update" :disabled="locked || update.checking || !!waitReason"
                 @click="perform(desktop.installUpdate)">安装并重启</button>
             </div>
           </template>

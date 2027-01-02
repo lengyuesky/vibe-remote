@@ -260,7 +260,7 @@ onUnmounted(() => {
     <div class="note error offline" v-else-if="state.error">{{ state.error }}</div>
     <div class="layout" ref="layout">
       <section class="mobile-page" v-if="mobile" v-show="view.screen === 'activity'">
-        <Activity v-if="hosts.length || pending" /><StartView v-else />
+        <Activity><StartView v-if="!hosts.length && !pending" /></Activity>
       </section>
       <section class="mobile-page" v-if="mobile && view.screen === 'devices'"><Devices /></section>
       <aside class="left" :class="{ overlay: floatLeft }" v-show="left" :style="{ width: mobile ? '100%' : prefs.leftSize + 'px' }">

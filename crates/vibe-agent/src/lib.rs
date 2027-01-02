@@ -27,6 +27,27 @@ struct CachedHistory {
 }
 type Index = HashMap<(String, String), CachedHistory>;
 
+/// 只向桌面窗口报告数量和原因，不携带会话标题、路径或消息。
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct UpdateActivity {
+    pub idle_chats: usize,
+    blockers: BTreeMap<&'static str, usize>,
+}
+
+impl UpdateActivity {
+    pub fn active(&self) -> bool {
+        self.idle_chats > 0 || !self.blockers.is_empty()
+    }
+
+    pub fn reason(&self) -> String {
+        self.blockers
+            .iter()
+            .map(|(reason, count)| format!("{count} 个{reason}"))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
 pub struct Manager {
     state: Shared,
     probe: Mutex<()>,
@@ -158,6 +179,49 @@ impl Manager {
             .sessions
             .values()
             .any(Session::occupied)
+    }
+    /// 仅在桌面安装包校验通过后传入 release_idle。等待期间仍允许接管、答复和发送消息。
+    pub async fn update_activity(&self, release_idle: bool) -> UpdateActivity {
+        let mut store = self.state.lock().await;
+        let Store { sessions, ctx } = &mut *store;
+        let copying: HashSet<_> = sessions
+            .values()
+            .filter_map(|s| s.copying_from.clone())
+            .collect();
+        let mut activity = UpdateActivity::default();
+        for s in sessions.values_mut().filter(|s| s.occupied()) {
+            let reason = if s.mode == "terminal" {
+                "终端未关闭"
+            } else if s.status == "question" {
+                "对话等待回答"
+            } else if s.status == "approval" || !s.approvals.is_empty() {
+                "对话等待审批"
+            } else if s.fork_pending || copying.contains(&s.id) {
+                "对话正在复制"
+            } else if s.running() {
+                "任务运行中"
+            } else if !s.queue.is_empty() {
+                "对话有排队消息"
+            } else if !s.background.is_empty() {
+                "对话有后台任务"
+            } else if s.pinned {
+                "常驻对话需取消常驻或结束进程"
+            } else if !s.releasable(0) || !ctx.supports(&s.agent, "resume") {
+                "对话无法安全续聊，请手动结束进程"
+            } else {
+                if release_idle {
+                    s.release();
+                    if s.publish(ctx).is_err() {
+                        tracing::warn!("保存更新前的空闲会话状态失败");
+                    }
+                } else {
+                    activity.idle_chats += 1;
+                }
+                continue;
+            };
+            *activity.blockers.entry(reason).or_default() += 1;
+        }
+        activity
     }
     pub async fn busy_in(&self, path: &Path) -> bool {
         self.state

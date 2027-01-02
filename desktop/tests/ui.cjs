@@ -41,8 +41,8 @@ module.exports = async function testUI(browser, status, step) {
     let state = {
       phase: 'unpaired', version, config: null, hostname: '开发主机', history: [],
       tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }, { name: 'pi', path: '/tools/pi' }],
-      error: '', working: false, activeTasks: false, tray: true, since: 0, retryAt: 0,
-      update: { auto: true, checking: false, installing: false, ready: false, version: '', error: '', checkedAt: 0 },
+      error: '', working: false, activeTasks: false, idleChats: 0, activityReason: '', tray: true, since: 0, retryAt: 0,
+      update: { auto: true, checking: false, installing: false, ready: false, pending: false, version: '', error: '', checkedAt: 0 },
     }
     window.pushStateChange = ({ update, ...patch }) => {
       state = { ...state, ...patch, update: { ...state.update, ...update } }
@@ -91,6 +91,10 @@ module.exports = async function testUI(browser, status, step) {
   assert.deepEqual(await requests('editing'), [{ method: 'editing', payload: true }])
   await ui('updates').click()
   assert(await ui('auto-update').isChecked())
+  await send({ update: { pending: true, version: '9.8.7' } })
+  assert.match(await ui('update-status').innerText(), /等待更新 v9.8.7：请先完成或取消正在编辑的设置/)
+  assert(await ui('check-update').isDisabled())
+  await send({ update: { pending: false, version: '' } })
   await ui('auto-update').uncheck({ force: true })
   assert.deepEqual(await requests('auto-update'), [{ method: 'auto-update', payload: false }])
   await ui('check-update').click()
@@ -128,8 +132,12 @@ module.exports = async function testUI(browser, status, step) {
     await send({ phase, activeTasks: false })
     assert(await ui('install-update').isEnabled())
     await page.getByText('安装前会自动断开连接，重启后自动重连。').waitFor()
-    await send({ activeTasks: true })
+    await send({ activeTasks: true, idleChats: 2, activityReason: '' })
+    assert(await ui('install-update').isEnabled())
+    await page.getByText(/将自动释放 2 个空闲聊天进程/).waitFor()
+    await send({ idleChats: 0, activityReason: '1 个对话等待审批' })
     assert(await ui('install-update').isDisabled())
+    await page.getByText('1 个对话等待审批', { exact: true }).waitFor()
   }
   for (const phase of ['stopping', 'busy', 'failed', 'starting', 'loading']) {
     await send({ phase, activeTasks: false })
@@ -158,10 +166,16 @@ module.exports = async function testUI(browser, status, step) {
   assert.match(await ui('update-status').innerText(), /正在下载并校验安装包.*自动重连/)
   await ui('overview').click()
   assert(await ui('stop').isDisabled())
-  await send({ activeTasks: true, update: { ready: true } })
+  await send({ activeTasks: true, activityReason: '1 个任务运行中、2 个终端未关闭', update: { ready: true } })
   assert(await ui('stop').isEnabled())
   await ui('updates').click()
-  assert.match(await ui('update-status').innerText(), /等待任务和终端结束/)
+  assert.match(await ui('update-status').innerText(), /等待更新 v9.8.8：1 个任务运行中、2 个终端未关闭/)
+  await send({ activityReason: '1 个常驻对话需取消常驻或结束进程' })
+  assert.match(await ui('update-status').innerText(), /常驻对话需取消常驻/)
+  await capture('05-waiting')
+  await send({ activityReason: '', idleChats: 1 })
+  assert.match(await ui('update-status').innerText(), /正在释放 1 个空闲聊天进程/)
+  await send({ idleChats: 0 })
   await send({ activeTasks: false })
   assert.match(await ui('update-status').innerText(), /正在断开连接.*自动重连/)
   assert(await ui('check-update').isDisabled())

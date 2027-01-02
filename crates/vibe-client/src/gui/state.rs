@@ -61,7 +61,6 @@ pub struct Update {
     checked_at: u64,
     #[serde(skip)]
     pub release: Option<Release>,
-    #[serde(skip)]
     pub pending: bool,
 }
 
@@ -110,6 +109,8 @@ pub struct State {
     pub error: String,
     pub working: bool,
     pub active_tasks: bool,
+    pub idle_chats: u64,
+    pub activity_reason: String,
     pub tray: bool,
     pub since: u64,
     pub retry_at: u64,
@@ -132,6 +133,8 @@ impl State {
             error: String::new(),
             working: false,
             active_tasks: false,
+            idle_chats: 0,
+            activity_reason: String::new(),
             tray: false,
             since: 0,
             retry_at: 0,
@@ -154,13 +157,14 @@ impl State {
         self.update.installing && !(self.update.ready && self.active_tasks)
     }
 
-    pub fn can_install(&self) -> bool {
+    pub fn can_prepare(&self) -> bool {
         matches!(
             self.phase,
             Phase::Unpaired | Phase::Idle | Phase::Online | Phase::Retrying
         ) && !self.editing
             && !self.working
-            && !self.active_tasks
+            // 自动更新可以先下载；手动安装仍只允许没有任务或仅有可释放空闲进程时发起。
+            && (self.update.pending || !self.active_tasks || (self.idle_chats > 0 && self.activity_reason.is_empty()))
             && !self.update.checking
             && !self.update.installing
     }
@@ -216,7 +220,11 @@ impl State {
                     _ => {}
                 }
             }
-            "activity" => self.active_tasks = data["active"] == true,
+            "activity" => {
+                self.active_tasks = data["active"] == true;
+                self.idle_chats = data["idleChats"].as_u64().unwrap_or_default();
+                self.activity_reason = data["reason"].as_str().unwrap_or_default().into();
+            }
             "online" => {
                 self.phase = Phase::Online;
                 self.since = now();
@@ -273,6 +281,8 @@ impl State {
         self.retry_at = 0;
         self.working = false;
         self.active_tasks = false;
+        self.idle_chats = 0;
+        self.activity_reason.clear();
     }
 }
 
@@ -291,21 +301,49 @@ mod tests {
             Phase::Failed,
         ] {
             state.phase = phase;
-            assert!(!state.can_install(), "{phase:?}");
+            assert!(!state.can_prepare(), "{phase:?}");
         }
         for phase in [Phase::Idle, Phase::Unpaired, Phase::Online, Phase::Retrying] {
             state.phase = phase;
-            assert!(state.can_install());
+            assert!(state.can_prepare());
             state.editing = true;
-            assert!(!state.can_install());
+            assert!(!state.can_prepare());
             state.editing = false;
             state.active_tasks = true;
-            assert!(!state.can_install());
+            assert!(!state.can_prepare());
             state.active_tasks = false;
             state.working = true;
-            assert!(!state.can_install());
+            assert!(!state.can_prepare());
             state.working = false;
         }
+    }
+
+    #[test]
+    fn auto_update_prepares_while_busy_but_never_while_editing() {
+        let mut state = State::new(true);
+        state.phase = Phase::Retrying;
+        state.output(
+            json!({"event":"activity", "active":true, "idleChats":1, "reason":"1 个任务运行中"}),
+            "run",
+        );
+        assert!(!state.can_prepare());
+        state.update.pending = true;
+        assert!(state.can_prepare());
+        assert_eq!(json!(state)["activityReason"], "1 个任务运行中");
+        assert_eq!(json!(state)["update"]["pending"], true);
+        state.editing = true;
+        assert!(!state.can_prepare());
+        state.editing = false;
+        state.update.pending = false;
+        state.output(
+            json!({"event":"activity", "active":true, "idleChats":2, "reason":""}),
+            "run",
+        );
+        assert!(state.can_prepare());
+        assert!(state.active_tasks);
+        state.finish("run", Ok(()));
+        assert_eq!(state.idle_chats, 0);
+        assert!(state.activity_reason.is_empty());
     }
 
     #[test]
@@ -313,7 +351,7 @@ mod tests {
         let mut state = State::new(true);
         state.phase = Phase::Online;
         state.update.installing = true;
-        assert!(!state.can_install());
+        assert!(!state.can_prepare());
         assert!(state.update_locks_stop());
         state.output(json!({"event":"activity", "active":true}), "run");
         state.update.ready = true;
@@ -321,7 +359,7 @@ mod tests {
         state.output(json!({"event":"activity", "active":false}), "run");
         assert!(state.update_locks_stop());
         state.update.failed("更新失败");
-        assert!(state.can_install());
+        assert!(state.can_prepare());
         assert!(!state.update.ready);
         assert!(!state.update_locks_stop());
     }

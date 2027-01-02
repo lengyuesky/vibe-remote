@@ -25,6 +25,8 @@ export interface Session {
   mode: 'chat' | 'terminal'
   nativeId: string | null
   forkPending?: boolean
+  copyingFrom?: string
+  background?: number
   claudeFork?: [string, string]
   updatedAt: number
   archived: boolean

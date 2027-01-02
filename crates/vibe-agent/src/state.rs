@@ -85,7 +85,7 @@ pub(crate) struct Session {
     // 即使接入端在收到新原生 ID 前退出，也不能把未完成的副本当作空白会话续聊。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fork_pending: bool,
-    #[serde(skip)]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub copying_from: Option<String>,
     // Claude 在副本收到第一条消息后才写入原生历史。接入端重启前后均从此位置复制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,8 +105,20 @@ pub(crate) struct Session {
     pub process: Option<Process>,
     #[serde(skip)]
     pub run: String,
-    #[serde(skip)]
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "HashSet::is_empty",
+        serialize_with = "background_count"
+    )]
     pub background: HashSet<String>,
+}
+
+// 只公开后台任务数量，不把原生任务标识写入会话快照或在重启后恢复它们。
+fn background_count<S: serde::Serializer>(
+    tasks: &HashSet<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(tasks.len() as u64)
 }
 
 impl Session {
@@ -179,7 +191,8 @@ impl Session {
         self.status == "idle"
             && self.mode == "chat"
             && self.process.is_some()
-            && self.native_id.is_some()
+            && self.native_id.as_ref().is_some_and(|id| !id.is_empty())
+            && !self.fork_pending
             && self.background.is_empty()
             && !self.pinned
             && self.queue.is_empty()
@@ -241,21 +254,31 @@ impl Session {
         }
         messages.reverse();
         // 长会话的快照只发送尾部，轮数仍按接入端保存的完整对话统计。
-        let turns: usize = if messages.len() == 1024 || bytes > 1536 * 1024 {
+        let (turns, replies): (usize, usize) = if messages.len() == 1024 || bytes > 1536 * 1024 {
             ctx.db.query_row(
-                "SELECT count(*) FROM messages WHERE session_id=?1
-                 AND json_extract(data,'$.role')='user' AND NOT coalesce(json_extract(data,'$.supplement'),0)",
-                [&self.id], |row| row.get(0),
+                "SELECT count(*) FILTER (WHERE json_extract(data,'$.role')='user'
+                     AND NOT coalesce(json_extract(data,'$.supplement'),0)),
+                     count(*) FILTER (WHERE json_extract(data,'$.role')='assistant')
+                 FROM messages WHERE session_id=?1",
+                [&self.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
         } else {
-            messages
-                .iter()
-                .filter(|m| m["role"] == "user" && m["supplement"] != true)
-                .count()
+            let mut turns = 0;
+            let mut replies = 0;
+            for message in &messages {
+                match message["role"].as_str() {
+                    Some("user") if message["supplement"] != true => turns += 1,
+                    Some("assistant") => replies += 1,
+                    _ => {}
+                }
+            }
+            (turns, replies)
         };
-        Ok(
-            json!({"session":self,"seq":self.seq,"terminal":self.terminal,"messages":messages,"turns":turns}),
-        )
+        Ok(json!({
+            "session": self, "seq": self.seq, "terminal": self.terminal, "messages": messages,
+            "turns": turns, "totalTurns": turns + replies,
+        }))
     }
     pub fn record(&self, db: &Connection, message: &Message) -> Result<()> {
         db.execute("INSERT INTO messages(session_id, id, data) VALUES (?1,?2,?3) ON CONFLICT(session_id,id) DO UPDATE SET data=excluded.data",params![self.id,message.id,serde_json::to_string(message)?])?;
@@ -447,7 +470,16 @@ async fn turns_include_history_outside_the_snapshot_but_not_supplements() -> Res
     extra.supplement = true;
     session.record(&ctx.db, &Message::new("user", "首轮"))?;
     session.record(&ctx.db, &extra)?;
-    assert_eq!(session.snapshot(ctx)?["turns"], 1);
+    let mut reply = Message::new("assistant", "流式片段");
+    session.record(&ctx.db, &reply)?;
+    reply.text = "完整回复".into();
+    session.record(&ctx.db, &reply)?;
+    session.record(&ctx.db, &Message::new("reasoning", "思考"))?;
+    session.record(&ctx.db, &Message::new("system", "提示"))?;
+    session.record(&ctx.db, &Message::new("assistant", "另一条回复"))?;
+    let short = session.snapshot(ctx)?;
+    assert_eq!(short["turns"], 1);
+    assert_eq!(short["totalTurns"], 3);
     let tx = ctx.db.transaction()?;
     for _ in 0..1024 {
         session.record(&tx, &Message::new("tool", "工具结果"))?;
@@ -457,6 +489,7 @@ async fn turns_include_history_outside_the_snapshot_but_not_supplements() -> Res
     let snapshot = session.snapshot(ctx)?;
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1024);
     assert_eq!(snapshot["turns"], 2);
+    assert_eq!(snapshot["totalTurns"], 4);
     Ok(())
 }
 
