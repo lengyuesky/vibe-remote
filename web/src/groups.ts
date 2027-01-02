@@ -37,6 +37,8 @@ export interface Session {
   epoch: number
   revision?: number
   options: Options
+  defaultModel?: string
+  activeModel?: string
   status: 'idle' | 'running' | 'approval' | 'question' | 'error' | 'interrupted' | 'ended'
   approvals: Approval[]
   queue: { id: string; text: string; attachments: string[] }[]
@@ -51,6 +53,7 @@ export interface Message {
   createdAt: number
   title?: string
   turnId?: string
+  assistantTurn?: string
   supplement?: boolean
   attachments?: string[]
 }

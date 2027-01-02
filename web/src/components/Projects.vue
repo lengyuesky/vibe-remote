@@ -1,19 +1,24 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Archive, ChevronDown, ChevronRight, Ellipsis, FolderClosed, FolderOpen, FolderPlus, History, Pin, Plus, Search, SquarePen, Trash2 } from 'lucide-vue-next'
-import { create, currentMachine, currentHost, openSession, removeProject, show, switchHost, view } from '../bench'
-import { byRecent, online, syncMachine } from '../catalog'
+import { computed, ref, watch } from 'vue'
+import { Archive, ArchiveRestore, ChevronDown, ChevronRight, ChevronUp, Ellipsis, FolderClosed, FolderOpen, FolderPlus, History, LoaderCircle, Pin, Plus, Search, SquarePen, Trash2 } from 'lucide-vue-next'
+import { close, create, currentMachine, currentHost, openSession, removeProject, show, switchHost, tabFor, view } from '../bench'
+import { byRecent, online, syncMachine, updateSession } from '../catalog'
+import { confirmDialog } from '../dialog'
 import type { Session } from '../groups'
-import { basename, relative, mobile } from '../ui'
+import { alertUser, basename, controls, relative, report, mobile } from '../ui'
 import { shortcutLabel } from '../preferences'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
 const emit = defineEmits<{ opened: [] }>()
+const maxVisible = 5
 const filter = ref('')
 const archive = ref(false)
 const collapsed = ref<string[]>([])
+const expanded = ref<string[]>([])
 const managing = ref('')
+const archiving = ref('')
+watch([archive, () => view.hostId], () => { expanded.value = [] })
 const sessions = computed(() => currentMachine.value?.sessions || [])
 const enabled = computed(() => online(view.hostId))
 const entries = computed(() => {
@@ -36,6 +41,16 @@ function toggle(path: string) {
   else collapsed.value = collapsed.value.filter(s => s !== path)
   switchHost(view.hostId, path)
 }
+function isExpanded(path: string) {
+  return !!filter.value.trim() || expanded.value.includes(path)
+}
+function visibleItems(path: string, items: Session[]) {
+  return isExpanded(path) || items.length <= maxVisible ? items : items.slice(0, maxVisible)
+}
+function toggleExpand(path: string) {
+  if (expanded.value.includes(path)) expanded.value = expanded.value.filter(p => p !== path)
+  else expanded.value.push(path)
+}
 function openManagement(path: string) {
   switchHost(view.hostId, path)
   managing.value = path
@@ -48,6 +63,31 @@ function remove() {
 function openFiles() {
   managing.value = ''
   view.screen = 'files'
+}
+async function toggleArchive(s: Session) {
+  const hostId = view.hostId
+  if (!enabled.value || s.forkPending || archiving.value) return
+  const next = !s.archived
+  if (s.controller && !controls(s)) {
+    const label = next ? '归档会话' : '恢复到列表'
+    if (!await confirmDialog(`“${s.title}”正由另一台设备控制，接管并${label}？接管后，另一台设备将切换到观察模式。`,
+      { title: label, confirmText: '接管并' + (next ? '归档' : '恢复') })) return
+  }
+  archiving.value = s.id
+  try {
+    let target = s
+    if (!controls(target)) target = await updateSession(hostId, target, 'take')
+    await updateSession(hostId, target, 'update', { archived: next })
+    if (next) {
+      const opened = tabFor(hostId, s.id)
+      if (opened) close(opened, true)
+    }
+    alertUser(next ? '已归档会话' : '已恢复到列表')
+  } catch (reason) {
+    report(reason)
+  } finally {
+    archiving.value = ''
+  }
 }
 </script>
 <template>
@@ -74,12 +114,34 @@ function openFiles() {
           <button v-if="!archive && !p.history" class="icon" :disabled="!enabled || p.missing" title="在项目中新建会话" aria-label="在项目中新建会话" @click="create(view.hostId, p.path)"><Plus /></button>
         </div>
         <template v-if="!collapsed.includes(p.path) || filter">
-          <button class="entry row" v-for="s in p.items" :key="s.id" :class="{ selected: view.focus === view.hostId + ':' + s.id }" :title="s.title" @click="openSession(view.hostId, s); emit('opened')">
-            <AgentIcon :id="s.agent" />
-            <span class="grow ellipsis">{{ s.title }}</span>
-            <Pin v-if="s.pinned" class="pin" />
-            <Status :session="s" />
-            <span v-if="s.status === 'idle' && !s.unread" class="stamp">{{ relative(s.updatedAt) }}</span>
+          <div class="entry row" v-for="s in visibleItems(p.path, p.items)" :key="s.id" :class="{ selected: view.focus === view.hostId + ':' + s.id }">
+            <button class="grow row" :title="s.title" @click="openSession(view.hostId, s); emit('opened')">
+              <AgentIcon :id="s.agent" />
+              <span class="grow ellipsis">{{ s.title }}</span>
+              <Pin v-if="s.pinned" class="pin" />
+              <Status :session="s" />
+              <span v-if="s.status === 'idle' && !s.unread" class="stamp">{{ relative(s.updatedAt) }}</span>
+            </button>
+            <button
+              class="icon archive-action"
+              :title="s.archived ? '恢复到列表' : '归档会话'"
+              :aria-label="(s.archived ? '恢复到列表' : '归档会话') + ' · ' + s.title"
+              :disabled="!enabled || !!s.forkPending || archiving === s.id"
+              @click="toggleArchive(s)"
+            >
+              <LoaderCircle v-if="archiving === s.id" class="spin" />
+              <ArchiveRestore v-else-if="s.archived" />
+              <Archive v-else />
+            </button>
+          </div>
+          <button
+            v-if="!filter.trim() && p.items.length > maxVisible"
+            class="more-sessions row small subtle"
+            :aria-expanded="expanded.includes(p.path)"
+            @click="toggleExpand(p.path)"
+          >
+            <ChevronUp v-if="expanded.includes(p.path)" /><ChevronDown v-else />
+            <span>{{ expanded.includes(p.path) ? '收起多余会话' : `展开其余 ${p.items.length - maxVisible} 条会话` }}</span>
           </button>
           <p v-if="!p.items.length && !filter" class="no-sessions small subtle">暂无会话</p>
         </template>
@@ -121,13 +183,21 @@ html[data-touch] .new kbd { display: none; }
 .project > button.grow { text-align: left; padding: 8px 0 8px 5px; gap: 6px; }
 .project .arrow { width: 13px; height: 13px; color: var(--muted); }
 .project.selected > button.grow > svg:not(.arrow) { color: var(--accent); }
-.project:hover, .entry:enabled:hover { background: var(--hover); }
+.project:hover, .entry:hover { background: var(--hover); }
 .project .icon { width: 25px; height: 25px; }
-.entry { text-align: left; padding: 8px 9px 8px 23px; border-radius: 8px; width: 100%; gap: 8px; color: var(--muted); }
+.entry { border-radius: 8px; padding-right: 3px; gap: 0; color: var(--muted); }
+.entry > button.grow { text-align: left; padding: 8px 4px 8px 20px; gap: 6px; border-radius: 8px; }
 .entry.selected, .entry.selected:hover { background: var(--active); color: var(--accent); font-weight: 550; }
-.entry .stamp { font-weight: 400; }
-.entry .pin { width: 12px; height: 12px; }
+.entry .stamp { font-weight: 400; flex: none; }
+.entry .pin { width: 12px; height: 12px; flex: none; }
+.entry .archive-action { width: 24px; height: 24px; color: var(--subtle); opacity: .72; }
+.entry .archive-action svg { width: 13px; height: 13px; }
+.entry:hover .archive-action, .entry:focus-within .archive-action, .entry.selected .archive-action { opacity: 1; }
+.entry .archive-action:enabled:hover { color: var(--accent); background: color-mix(in srgb, var(--text) 8%, transparent); }
 .stamp { font-size: 11px; color: var(--subtle); }
+.more-sessions { width: 100%; text-align: left; padding: 6px 10px 6px 20px; gap: 6px; border-radius: 8px; }
+.more-sessions svg { width: 13px; height: 13px; }
+.more-sessions:hover { background: var(--hover); color: var(--text); }
 .no-sessions { margin-left: 40px; padding: 5px; }
 .bottom { padding: 8px 13px; border-top: 1px solid var(--border); }
 .bottom button { padding: 4px; font-size: 12px; }
@@ -137,12 +207,13 @@ html[data-density=compact] .new { margin-block: 8px 3px; padding-block: 6px; }
 html[data-density=compact] .caption { margin-block: 4px 2px; }
 html[data-density=compact] .group { margin-bottom: 4px; }
 html[data-density=compact]:not([data-touch]) .project > button.grow,
-html[data-density=compact]:not([data-touch]) .entry { padding-block: 4px; }
+html[data-density=compact]:not([data-touch]) .entry > button.grow { padding-block: 4px; }
 @media(hover:hover) { html:not([data-touch]) .project:not(:hover):not(:focus-within) .options { opacity: 0; } }
-html[data-touch] .project > button, html[data-touch] .entry, html[data-touch] .bottom button { min-height: 44px; }
-html[data-touch] .project .icon { width: 40px; }
+html[data-touch] .project > button, html[data-touch] .entry > button, html[data-touch] .more-sessions, html[data-touch] .bottom button { min-height: 44px; }
+html[data-touch] .project .icon, html[data-touch] .entry .archive-action { width: 40px; opacity: 1; }
 html[data-touch] .bottom { padding-block: 0; }
-html[data-touch] .entry { font-size: 14px; padding-left: 12px; }
+html[data-touch] .entry > button.grow { font-size: 14px; padding-left: 12px; }
+html[data-touch] .more-sessions { padding-left: 12px; font-size: 13px; }
 html[data-touch] .project-list { overscroll-behavior: contain; }
 html[data-compact] .new, html[data-keyboard][data-compact] .bottom { display: none; }
 html[data-keyboard][data-compact] .caption { margin-block: 0; }
@@ -151,6 +222,7 @@ html[data-keyboard][data-compact] .caption { margin-block: 0; }
   .finder input { font-size: 16px; }
   .project > button.grow { padding-block: 12px; font-size: 14px; }
   .project .icon { width: 36px; height: 36px; }
-  .entry { padding: 12px 10px 12px 28px; font-size: 14px; }
+  .entry > button.grow { padding: 12px 6px 12px 24px; font-size: 14px; }
+  .entry .archive-action { width: 36px; height: 36px; opacity: 1; }
 }
 </style>

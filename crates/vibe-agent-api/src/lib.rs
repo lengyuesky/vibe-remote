@@ -285,6 +285,9 @@ pub struct Message {
     // 仅标记原生轮次的第一条用户消息，不标记轮内补充。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    // 标识同一次助手模型响应产出的思考、正文与工具记录，便于准确统计助手轮数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_turn: Option<String>,
     // 同一轮追加的输入或分块展示的用户内容不单独计轮。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supplement: bool,
@@ -301,6 +304,7 @@ impl Message {
             created_at: now(),
             title: None,
             turn_id: None,
+            assistant_turn: None,
             supplement: false,
             attachments: vec![],
         }
@@ -313,6 +317,12 @@ impl Message {
     }
     pub fn title(mut self, title: &str) -> Self {
         self.title = Some(clipped(title, 250));
+        self
+    }
+    pub fn assistant_turn(mut self, turn: &str) -> Self {
+        if !turn.is_empty() {
+            self.assistant_turn = Some(turn.to_owned());
+        }
         self
     }
 }
@@ -360,12 +370,14 @@ pub enum Event {
     /// 已完成初始化，允许继续接收操作，首条原生消息持久化后再发送 Ready。
     ReadyWithoutSession,
     Ready(String),
+    Model(String),
     Features(&'static str, Vec<String>),
     Message(Message),
     Delta {
         id: String,
         role: &'static str,
         text: String,
+        assistant_turn: Option<String>,
     },
     Usage(Value),
     Request(Approval),

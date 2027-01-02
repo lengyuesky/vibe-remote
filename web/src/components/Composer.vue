@@ -13,9 +13,46 @@ import { useChatMenu } from './useChatMenu'
 
 type Suggestion = { value: string; title: string; path?: string }
 type Draft = { text: string; attachments: string[] }
-const props = defineProps<{ hostId: string; session: Session; active: boolean; enabled: boolean; canEdit: boolean }>()
+type ModelInfo = { defaultModel: string | null; defaultEffort: string | null }
+const defaultModels = new Map<string, string | null>()
+const pendingModels = new Map<string, Promise<string | null>>()
+const props = defineProps<{ hostId: string; session: Session; active: boolean; trusted?: boolean; enabled: boolean; canEdit: boolean }>()
 const emit = defineEmits<{ edit: [] }>()
-const modelLabel = computed(() => [props.session.options.model || '本机默认', props.session.options.effort].filter(Boolean).join(' · '))
+const detectedModel = ref('')
+const explicitModel = computed(() => props.session.options.model || props.session.activeModel || props.session.defaultModel || '')
+const currentModel = computed(() => explicitModel.value || detectedModel.value)
+const modelLabel = computed(() => [currentModel.value || '本机默认', props.session.options.effort].filter(Boolean).join(' · '))
+const modelTitle = computed(() => {
+  if (!props.session.options.model && currentModel.value) {
+    return `当前模型：${modelLabel.value}（默认） · 切换模型与思考强度`
+  }
+  return `当前模型：${modelLabel.value} · 切换模型与思考强度`
+})
+watch([() => props.hostId, () => props.session.agent, () => props.trusted ? props.session.cwd : '', () => props.active, explicitModel, () => online(props.hostId)],
+  ([host, agent, cwd, visible, known, ready], _, onCleanup) => {
+    detectedModel.value = ''
+    if (known || !visible || !ready || agent === 'shell') return
+    const key = JSON.stringify([host, agent, cwd])
+    if (defaultModels.has(key)) {
+      detectedModel.value = defaultModels.get(key) || ''
+      return
+    }
+    let stale = false
+    onCleanup(() => { stale = true })
+    let request = pendingModels.get(key)
+    if (!request) {
+      request = rpc<ModelInfo>(host, 'agent.models', { agent, cwd: cwd || undefined })
+        .then(result => {
+          const name = result.defaultModel || ''
+          defaultModels.set(key, name || null)
+          return name || null
+        })
+        .catch(() => null)
+        .finally(() => pendingModels.delete(key))
+      pendingModels.set(key, request)
+    }
+    request.then(name => { if (!stale && name) detectedModel.value = name })
+  }, { immediate: true })
 const unique = props.hostId + ':' + props.session.id
 const cacheKey = 'draft/' + props.hostId + '/' + props.session.id
 const field = ref<HTMLTextAreaElement>()
@@ -299,7 +336,7 @@ async function saveQueued() {
         <button class="icon" title="上传附件" aria-label="上传附件" :disabled="!enabled || uploading || attachments.length >= maxFiles" @click="file?.click()"><LoaderCircle v-if="uploading" class="spin" /><Paperclip v-else /></button>
         <button class="icon" title="引用项目文件" aria-label="引用项目文件" :disabled="!enabled" @mousedown.prevent @click="at"><AtSign /></button>
         <div class="grow">
-          <button class="row small muted model" :title="modelLabel + ' · 切换模型与思考强度'" aria-label="切换模型与思考强度"
+          <button class="row small muted model" :title="modelTitle" aria-label="切换模型与思考强度"
             :disabled="!canEdit || sending" @click="emit('edit')">
             <span class="ellipsis">{{ modelLabel }}</span><ChevronDown />
           </button>

@@ -172,7 +172,8 @@ fn messages(db: &Connection, id: &str) -> Result<Vec<Message>> {
             continue;
         }
         let data: Value = serde_json::from_slice(bytes).context("OpenCode 历史消息格式异常")?;
-        let Some(mut msg) = part(&row.get::<_, String>(1)?, &data) else {
+        let role: String = row.get(1)?;
+        let Some(mut msg) = part(&role, &data) else {
             continue;
         };
         if msg.text.len() > remaining {
@@ -180,8 +181,11 @@ fn messages(db: &Connection, id: &str) -> Result<Vec<Message>> {
         }
         remaining -= msg.text.len();
         msg.created_at = row.get(2)?;
+        let message_id: String = row.get(0)?;
         if msg.role == "user" {
-            msg.turn_id = Some(row.get(0)?);
+            msg.turn_id = Some(message_id);
+        } else if role == "assistant" {
+            msg.assistant_turn = Some(message_id);
         }
         result.push(msg);
     }

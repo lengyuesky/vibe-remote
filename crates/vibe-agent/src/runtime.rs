@@ -397,6 +397,13 @@ impl Session {
                     self.set_status();
                 }
             }
+            Event::Model(model) => {
+                let model = model.trim();
+                if model.is_empty() || self.active_model.as_deref() == Some(model) {
+                    return Ok(());
+                }
+                self.active_model = Some(clipped(model, 250));
+            }
             Event::Features(key, values) => {
                 self.features.insert(
                     key.into(),
@@ -408,7 +415,12 @@ impl Session {
                 );
             }
             Event::Message(message) => return self.message(ctx, message),
-            Event::Delta { id, role, text } => return self.delta(ctx, &id, role, &text),
+            Event::Delta {
+                id,
+                role,
+                text,
+                assistant_turn,
+            } => return self.delta(ctx, &id, role, &text, assistant_turn.as_deref()),
             Event::Usage(usage) => self.usage = Some(usage),
             Event::Request(approval) => {
                 if let Some(prior) = self.approvals.iter_mut().find(|a| a.id == approval.id) {

@@ -100,7 +100,10 @@ fn configure_before_prompt_and_bound_images() -> Result<()> {
     assert_eq!(changed.frames[0]["params"]["configId"], "effort");
     assert!(send(&mut c, "premature").is_err());
     let ready = frame(&mut c, configured("effort", "local/chat", "high"))?;
-    assert!(matches!(&ready.events[..], [Event::Ready(_)]));
+    assert!(matches!(
+        &ready.events[..],
+        [Event::Model(m), Event::Ready(_)] if m == "local/chat"
+    ));
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("pic.png");
     std::fs::write(&path, [1, 2, 3])?;
@@ -231,4 +234,54 @@ fn options_reject_foreign_permissions_and_invalid_models() {
         .validate("opencode")
         .is_ok()
     );
+}
+
+#[test]
+fn assistant_steps_group_parallel_tools_and_advance_after_completion() -> Result<()> {
+    let mut c = active()?;
+    let thought1 = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"先读文件"}})),
+    )?;
+    let tool1 = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"read A"})),
+    )?;
+    let tool2 = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call","toolCallId":"t2","title":"read B"})),
+    )?;
+    frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"})),
+    )?;
+    frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call_update","toolCallId":"t2","status":"completed"})),
+    )?;
+    let tool3 = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call","toolCallId":"t3","title":"edit A"})),
+    )?;
+    frame(
+        &mut c,
+        update(json!({"sessionUpdate":"tool_call_update","toolCallId":"t3","status":"completed"})),
+    )?;
+    let reply = frame(
+        &mut c,
+        update(json!({"sessionUpdate":"agent_message_chunk","content":{"text":"已完成"}})),
+    )?;
+    let step = |out: &Output| match &out.events[0] {
+        Event::Delta { assistant_turn, .. } => assistant_turn.clone().unwrap(),
+        Event::Message(m) => m.assistant_turn.clone().unwrap(),
+        _ => panic!("unexpected event"),
+    };
+    let s1 = step(&thought1);
+    assert_eq!(s1, step(&tool1));
+    assert_eq!(s1, step(&tool2));
+    let s2 = step(&tool3);
+    assert_ne!(s1, s2);
+    let s3 = step(&reply);
+    assert_ne!(s2, s3);
+    Ok(())
 }

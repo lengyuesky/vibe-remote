@@ -417,6 +417,7 @@ impl Manager {
         );
         copy.default_model = source.default_model.clone();
         copy.default_effort = source.default_effort.clone();
+        copy.active_model = source.active_model.clone();
         let id = source.id.clone();
         if source.agent == "claude" {
             let revision = source.revision;

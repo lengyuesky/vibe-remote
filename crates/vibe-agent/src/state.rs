@@ -84,6 +84,9 @@ pub(crate) struct Session {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    // 最近一次启动或运行中实际使用的模型，供界面在未显式指定模型时展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
     pub native_id: Option<String>,
     // 即使接入端在收到新原生 ID 前退出，也不能把未完成的副本当作空白会话续聊。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -116,6 +119,71 @@ pub(crate) struct Session {
     pub background: HashSet<String>,
 }
 
+// 统计完整对话中的用户轮数与助手轮数（含仅调用工具或仅思考的助手响应）。
+#[derive(Default)]
+struct TurnCounter {
+    turns: usize,
+    replies: usize,
+    seen_assistant: HashSet<String>,
+    fallback: FallbackTurn,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum FallbackTurn {
+    #[default]
+    None,
+    Explicit,
+    Reasoning,
+    Assistant,
+    Tool,
+}
+
+impl TurnCounter {
+    fn push(&mut self, role: &str, supplement: bool, assistant_turn: Option<&str>) {
+        match role {
+            "user" => {
+                if !supplement {
+                    self.turns += 1;
+                    self.fallback = FallbackTurn::None;
+                }
+            }
+            "assistant" | "reasoning" | "tool" => {
+                if let Some(key) = assistant_turn.filter(|s| !s.is_empty()) {
+                    if self.seen_assistant.insert(key.to_owned()) {
+                        self.replies += 1;
+                    }
+                    self.fallback = FallbackTurn::Explicit;
+                    return;
+                }
+                match role {
+                    "reasoning" => {
+                        if self.fallback != FallbackTurn::Reasoning {
+                            self.replies += 1;
+                            self.fallback = FallbackTurn::Reasoning;
+                        }
+                    }
+                    "assistant" => {
+                        if self.fallback != FallbackTurn::Reasoning {
+                            self.replies += 1;
+                        }
+                        self.fallback = FallbackTurn::Assistant;
+                    }
+                    "tool" => {
+                        if self.fallback == FallbackTurn::None {
+                            self.replies += 1;
+                            self.fallback = FallbackTurn::Tool;
+                        } else if self.fallback != FallbackTurn::Explicit {
+                            self.fallback = FallbackTurn::Tool;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // 只公开后台任务数量，不把原生任务标识写入会话快照或在重启后恢复它们。
 fn background_count<S: serde::Serializer>(
     tasks: &HashSet<String>,
@@ -133,6 +201,7 @@ impl Session {
         title: &str,
         options: Options,
     ) -> Self {
+        let active_model = (!options.model.is_empty()).then(|| options.model.clone());
         Self {
             id: id(),
             cwd,
@@ -147,6 +216,7 @@ impl Session {
             options,
             default_model: None,
             default_effort: None,
+            active_model,
             native_id: None,
             fork_pending: false,
             copying_from: None,
@@ -257,30 +327,39 @@ impl Session {
         }
         messages.reverse();
         // 长会话的快照只发送尾部，轮数仍按接入端保存的完整对话统计。
-        let (turns, replies): (usize, usize) = if messages.len() == 1024 || bytes > 1536 * 1024 {
-            ctx.db.query_row(
-                "SELECT count(*) FILTER (WHERE json_extract(data,'$.role')='user'
-                     AND NOT coalesce(json_extract(data,'$.supplement'),0)),
-                     count(*) FILTER (WHERE json_extract(data,'$.role')='assistant')
-                 FROM messages WHERE session_id=?1",
-                [&self.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-        } else {
-            let mut turns = 0;
-            let mut replies = 0;
-            for message in &messages {
-                match message["role"].as_str() {
-                    Some("user") if message["supplement"] != true => turns += 1,
-                    Some("assistant") => replies += 1,
-                    _ => {}
+        let mut counter = TurnCounter::default();
+        if messages.len() == 1024 || bytes > 1536 * 1024 {
+            let mut count_stmt = ctx.db.prepare_cached(
+                "SELECT json_extract(data,'$.role'),
+                        coalesce(json_extract(data,'$.supplement'),0),
+                        json_extract(data,'$.assistantTurn')
+                 FROM messages WHERE session_id=?1 ORDER BY rowid ASC",
+            )?;
+            let mut count_rows = count_stmt.query([&self.id])?;
+            while let Some(row) = count_rows.next()? {
+                let role: Option<String> = row.get(0)?;
+                let supplement: i64 = row.get(1)?;
+                let assistant_turn: Option<String> = row.get(2)?;
+                if let Some(role) = role.as_deref() {
+                    counter.push(role, supplement != 0, assistant_turn.as_deref());
                 }
             }
-            (turns, replies)
-        };
+        } else {
+            for message in &messages {
+                if let Some(role) = message["role"].as_str() {
+                    counter.push(
+                        role,
+                        message["supplement"] == true,
+                        message["assistantTurn"].as_str(),
+                    );
+                }
+            }
+        }
+        let turns = counter.turns;
+        let replies = counter.replies;
         Ok(json!({
             "session": self, "seq": self.seq, "terminal": self.terminal, "messages": messages,
-            "turns": turns, "totalTurns": turns + replies,
+            "turns": turns, "assistantTurns": replies, "totalTurns": turns + replies,
         }))
     }
     pub fn record(&self, db: &Connection, message: &Message) -> Result<()> {
@@ -304,10 +383,22 @@ impl Session {
             .optional()?;
         Ok(saved.map(|data| serde_json::from_str(&data)).transpose()?)
     }
-    pub fn delta(&mut self, ctx: &Context, id: &str, role: &str, text: &str) -> Result<()> {
+    pub fn delta(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+        role: &str,
+        text: &str,
+        assistant_turn: Option<&str>,
+    ) -> Result<()> {
         let mut message = self
             .saved_message(ctx, id)?
             .unwrap_or_else(|| Message::new(role, "").identified(id));
+        if message.assistant_turn.is_none()
+            && let Some(turn) = assistant_turn.filter(|s| !s.is_empty())
+        {
+            message.assistant_turn = Some(turn.to_owned());
+        }
         if message.text.len() >= 96 * 1024 {
             return Ok(());
         }
@@ -482,17 +573,26 @@ async fn turns_include_history_outside_the_snapshot_but_not_supplements() -> Res
     session.record(&ctx.db, &Message::new("assistant", "另一条回复"))?;
     let short = session.snapshot(ctx)?;
     assert_eq!(short["turns"], 1);
+    assert_eq!(short["assistantTurns"], 2);
     assert_eq!(short["totalTurns"], 3);
     let tx = ctx.db.transaction()?;
     for _ in 0..1024 {
         session.record(&tx, &Message::new("tool", "工具结果"))?;
     }
     session.record(&tx, &Message::new("user", "第二轮"))?;
+    // 仅调用工具而无正文文本的助手步骤，以及同一轮内并行调用的多个工具，均按助手步骤计轮。
+    session.record(&tx, &Message::new("reasoning", "步骤1思考").assistant_turn("step-1"))?;
+    session.record(&tx, &Message::new("tool", "读文件A").assistant_turn("step-1"))?;
+    session.record(&tx, &Message::new("tool", "读文件B").assistant_turn("step-1"))?;
+    // 工具执行结果不含 assistantTurn，紧随其后不应重复计数。
+    session.record(&tx, &Message::new("tool", "读文件结果"))?;
+    session.record(&tx, &Message::new("tool", "编辑文件").assistant_turn("step-2"))?;
     tx.commit()?;
     let snapshot = session.snapshot(ctx)?;
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1024);
     assert_eq!(snapshot["turns"], 2);
-    assert_eq!(snapshot["totalTurns"], 4);
+    assert_eq!(snapshot["assistantTurns"], 4);
+    assert_eq!(snapshot["totalTurns"], 6);
     Ok(())
 }
 

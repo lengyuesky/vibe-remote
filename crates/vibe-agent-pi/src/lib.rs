@@ -80,11 +80,10 @@ impl Pi {
             "Pi 会话正在忙，请稍后重试"
         );
         let model = &data["model"];
-        ensure!(
-            models::model_name(model).is_some(),
-            "Pi 暂无可用模型，请先在主机上完成模型配置和登录"
-        );
+        let model_name = models::model_name(model)
+            .context("Pi 暂无可用模型，请先在主机上完成模型配置和登录")?;
         self.stream.context = model["contextWindow"].as_u64();
+        out.emit(Event::Model(model_name));
         if self.initialized {
             // 扩展命令可能切换原生会话。先核对归属，再继续下一轮。
             self.finish(out, false);

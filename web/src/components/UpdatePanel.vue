@@ -35,10 +35,10 @@ async function run(action: 'install' | 'check' | 'auto') {
     <div class="row spread wrap"><strong>{{ hostId ? '客户端更新' : '服务端' }} {{ update?.current || version }}</strong><button class="btn small" :disabled="!ready" @click="run('check')"><RefreshCw :class="{ spin: busy }" />检查更新</button></div>
     <template v-if="update">
       <div class="muted small">{{ update.available ? '发现新版本 ' + update.version : (update.note || '当前已是最新版本') }}</div>
-      <p class="small muted" v-if="update.source">更新来源 {{ update.source }}</p>
+      <p class="small muted" v-if="update.source">更新来源 <a v-if="update.source.startsWith('https://')" :href="update.source" target="_blank" rel="noopener noreferrer">{{ update.source }}</a><template v-else>{{ update.source }}</template></p>
       <p v-if="update.available && update.note">{{ update.note }}</p>
       <div v-if="update.command" class="row box"><code class="grow">{{ update.command }}</code><button class="icon" title="复制命令" @click="copyText(update.command)"><Copy /></button></div>
-      <button v-if="update.available && !update.docker" class="btn primary" :disabled="!ready" @click="run('install')"><Download />安装并重启</button>
+      <button v-if="update.available && !update.docker && update.installable !== false" class="btn primary" :disabled="!ready" @click="run('install')"><Download />安装并重启</button>
       <label v-if="(hostId || !state.policy) && typeof update.auto === 'boolean'" class="check"><input type="checkbox" :checked="update.auto" :disabled="!ready" @click.prevent="run('auto')" />自动检查新版本</label>
     </template>
   </div>

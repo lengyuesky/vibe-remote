@@ -22,7 +22,7 @@ fn start_turn() -> Result<Pi> {
     pi.frame(state("init", "local"), &mut out)?;
     assert!(matches!(
         out.events.as_slice(),
-        [Event::ReadyWithoutSession]
+        [Event::Model(m), Event::ReadyWithoutSession] if m == "fixture/demo"
     ));
     assert_eq!(out.frames[0]["type"], "get_commands");
     let input = Input {
@@ -82,7 +82,10 @@ fn checks_session_identity_for_resume_fork_and_extension_commands() -> Result<()
         let mut out = Output::default();
         assert_eq!(pi.frame(state("init", sid), &mut out).is_ok(), valid);
         if valid {
-            assert!(matches!(&out.events[..], [Event::Ready(value)] if value == sid));
+            assert!(matches!(
+                &out.events[..],
+                [Event::Model(m), Event::Ready(value)] if m == "fixture/demo" && value == sid
+            ));
         } else {
             assert!(out.events.is_empty());
         }

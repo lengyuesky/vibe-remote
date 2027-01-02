@@ -162,11 +162,50 @@ export function useCatalog() {
 interface Trace {
   messages: Message[]
   turns?: number
+  assistantTurns?: number
   totalTurns?: number
   partialTurns?: boolean
 }
-function startsTurn(message?: Message) {
-  return message?.role === 'user' && !message.supplement
+function countTurns(list: Message[]) {
+  let turns = 0
+  let replies = 0
+  const seen = new Set<string>()
+  let fallback: 'none' | 'explicit' | 'reasoning' | 'assistant' | 'tool' = 'none'
+  for (const m of list) {
+    if (m.role === 'user') {
+      if (!m.supplement) {
+        turns++
+        fallback = 'none'
+      }
+      continue
+    }
+    if (m.role !== 'assistant' && m.role !== 'reasoning' && m.role !== 'tool') continue
+    if (m.assistantTurn) {
+      if (!seen.has(m.assistantTurn)) {
+        seen.add(m.assistantTurn)
+        replies++
+      }
+      fallback = 'explicit'
+      continue
+    }
+    if (m.role === 'reasoning') {
+      if (fallback !== 'reasoning') {
+        replies++
+        fallback = 'reasoning'
+      }
+    } else if (m.role === 'assistant') {
+      if (fallback !== 'reasoning') replies++
+      fallback = 'assistant'
+    } else if (m.role === 'tool') {
+      if (fallback === 'none') {
+        replies++
+        fallback = 'tool'
+      } else if (fallback !== 'explicit') {
+        fallback = 'tool'
+      }
+    }
+  }
+  return { turns, replies }
 }
 interface Snapshot extends Trace {
   session: Session
@@ -185,18 +224,26 @@ interface Delta {
 export function useTrace(hostId: string, id: string) {
   const key = 'trace/' + hostId + '/' + id
   const messages = ref<Message[]>([])
-  const turns = ref(0)
-  const replies = ref(0)
-  const totalTurns = computed(() => turns.value + replies.value)
+  const baseTurns = ref(0)
+  const baseReplies = ref(0)
+  const visibleCounts = computed(() => countTurns(messages.value))
+  const turns = computed(() => baseTurns.value + visibleCounts.value.turns)
+  const assistantTurns = computed(() => baseReplies.value + visibleCounts.value.replies)
+  const totalTurns = computed(() => turns.value + assistantTurns.value)
   const partialTurns = ref(false)
   function restore(trace: Trace) {
     messages.value = trace.messages
-    turns.value = trace.turns ?? trace.messages.filter(startsTurn).length
+    const visible = countTurns(trace.messages)
+    const fullTurns = trace.turns ?? visible.turns
+    const fullReplies = trace.assistantTurns != null
+      ? trace.assistantTurns
+      : trace.totalTurns != null
+        ? Math.max(0, trace.totalTurns - fullTurns)
+        : visible.replies
+    baseTurns.value = Math.max(0, fullTurns - visible.turns)
+    baseReplies.value = Math.max(0, fullReplies - visible.replies)
     // 旧接入端只返回用户轮数；尾部快照和离线缓存不保证包含全部回复。
-    partialTurns.value = trace.totalTurns == null || !!trace.partialTurns
-    replies.value = trace.totalTurns == null
-      ? trace.messages.filter(m => m.role === 'assistant').length
-      : trace.totalTurns - turns.value
+    partialTurns.value = (trace.assistantTurns == null && trace.totalTurns == null) || !!trace.partialTurns
   }
   const terminal = ref('')
   const terminalOffset = ref(0)
@@ -211,7 +258,7 @@ export function useTrace(hostId: string, id: string) {
   let repeat = false
   function persist() {
     storeLater(key, () => session(hostId, id) ? {
-      messages: messages.value.slice(-160), turns: turns.value,
+      messages: messages.value.slice(-160), turns: turns.value, assistantTurns: assistantTurns.value,
       totalTurns: totalTurns.value, partialTurns: partialTurns.value, lastSync: lastSync.value,
     } : null)
   }
@@ -220,10 +267,6 @@ export function useTrace(hostId: string, id: string) {
     if (e.seq > sequence.value + 1) { buffer(e); scheduleSync(); return }
     if (e.type === 'message') {
       const idx = messages.value.findIndex(m => m.id === e.message.id)
-      // 补齐原生轮次 ID 和流式更新会覆盖同一条记录，只计角色变化的差额。
-      const previous = messages.value[idx]
-      turns.value += Number(startsTurn(e.message)) - Number(startsTurn(previous))
-      replies.value += Number(e.message.role === 'assistant') - Number(previous?.role === 'assistant')
       if (idx < 0) messages.value.push(e.message)
       else messages.value[idx] = e.message
       persist()
@@ -290,5 +333,5 @@ export function useTrace(hostId: string, id: string) {
   })
   watch(() => online(hostId), ready => { if (ready) sync() })
   onUnmounted(() => { disposed = true; unsubscribe(); clearTimeout(retryTimer) })
-  return { messages, turns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence }
+  return { messages, turns, assistantTurns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence }
 }

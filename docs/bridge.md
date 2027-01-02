@@ -59,6 +59,8 @@ async function cached<T=any>(key:string):Promise<T|null>
 
 管理员更换验证器时，`startReplacement` 验证密码并消耗旧动态码或恢复码，`enableTwoFactor` 验证新动态码后才替换原验证器及恢复码。仅普通账号可调用 `disableTwoFactor`。开启、更换或关闭后，仅当前账号的其他登录会话失效。
 
+`state.version` 是服务端产品版本，`host.version` 是该主机的接入端产品版本，二者可以不同。更新检查只比较目标端的当前版本和该端可用版本。不要通过比较两端产品版本推断 `host.upgradeRequired` 或功能支持情况；Agent 功能以 `agent.list` 返回的能力为准。见[独立发版与异步升级设计](adr/0001-independent-releases.md)。
+
 网页、接入端和服务端使用协议 2。`pair` 的 `siteFingerprint` 对应命令中 `--verify` 指定的站点公钥指纹。`host.pending` 为真时核对主机指纹，再调用 `confirmHost`。`host.upgradeRequired` 表示接入端需升级并重连。`state.peer` 是当前标签控制连接 ID，重连时可能更新。
 
 管理员浏览器无需授权。状态为 `unverified` 的管理员浏览器须重新登录并完成双重验证。普通账号的浏览器处于 `pending` 时可用 `approve` 授权。新授权按站点默认值传入 `state.policy.grantHours`。调整已有授权时传 `replace=true`，`hours=-1` 可保留原截止时间。仅当站点允许长期授权时才能传 `0`。

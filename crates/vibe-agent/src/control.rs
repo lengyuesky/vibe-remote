@@ -125,6 +125,11 @@ impl Session {
                         self.release();
                     }
                     self.options = next;
+                    self.active_model = if !self.options.model.is_empty() {
+                        Some(self.options.model.clone())
+                    } else {
+                        self.default_model.clone()
+                    };
                 }
                 if let Some(title) = p["title"].as_str().filter(|s| !s.trim().is_empty()) {
                     self.title = clipped(title.trim(), 220);

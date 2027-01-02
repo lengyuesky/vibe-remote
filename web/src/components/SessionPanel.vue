@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Box, Check, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pencil, Pin, Plus, RefreshCw, SquareTerminal } from 'lucide-vue-next'
+import { Box, Check, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pencil, Pin, Plus, RefreshCw, SquareTerminal, X } from 'lucide-vue-next'
 import { rpc } from '../bridge'
 import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
-import { openSession, quickCreate, show, switchHost } from '../bench'
+import { close, openSession, quickCreate, show, switchHost, tabFor } from '../bench'
 import { basename, canChange, controls, copyText, date, prefs, report } from '../ui'
 import { agentNames, opencodePermissions, piPermissions, type Message, type Options, type Session } from '../groups'
 import ToolGroup from './ToolGroup.vue'
@@ -20,10 +20,23 @@ const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
 const props = defineProps<{ hostId: string; id: string; active: boolean; shell?: boolean }>()
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
-const { messages, turns: turnCount, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
-function tokens(value: number) {
-  return Number.isFinite(value) && value >= 0 ? `${value / 1000}k` : '—'
+const currentTab = computed(() => tabFor(props.hostId, props.id))
+function closeCurrent() {
+  if (currentTab.value) close(currentTab.value)
 }
+const { messages, turns: turnCount, assistantTurns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
+function tokens(value: number) {
+  return Number.isFinite(value) && value >= 0 ? `${Math.round(value / 1000)}k` : '—'
+}
+function exactTokens(value: number) {
+  return Number.isFinite(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'
+}
+const usageTitle = computed(() => {
+  const u = s.value?.usage
+  if (!u?.total) return ''
+  return `输入 ${exactTokens(u.input)} · 输出 ${exactTokens(u.output)} · 合计 ${exactTokens(u.total)} Token` +
+    (u.context ? ` · 窗口 ${exactTokens(u.context)}` : '')
+})
 const contextPercent = computed(() => {
   const usage = s.value?.usage
   if (!usage?.context || usage.context <= 0 || !Number.isFinite(usage.total)) return null
@@ -348,6 +361,7 @@ async function confirmRequest() {
           <button role="menuitem" tabindex="-1" :disabled="!allowed?.delete" class="danger" @click="ask('delete')">删除网页记录</button>
         </div>
       </div>
+      <button v-if="!shell && currentTab" class="icon close-session" title="关闭会话 · 后台任务继续运行" aria-label="关闭会话" @click="closeCurrent"><X /></button>
     </div>
     <div v-if="!connected" class="note warning">主机离线 · {{ lastSync ? '最近同步于 ' + date(lastSync) : '尚无本地记录' }}</div>
     <div v-else-if="error" class="note error">{{ error }}</div>
@@ -406,16 +420,16 @@ async function confirmRequest() {
       </details>
       <div class="usage row muted small">
         <span class="turn-count"
-          :title="partialTurns ? '用户轮数 / 已知总轮数，旧版接入端或缓存可能缺少部分回复' : '用户轮数 / 总轮数（用户发起的轮次加助手回复条数）'"
-          :aria-label="`用户 ${turnCount} 轮，${partialTurns ? '已知' : ''}总计 ${totalTurns} 轮`"
-        >对话 {{ turnCount }}/{{ totalTurns }} 轮</span>
-        <span v-if="s.usage?.total" class="grow">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span></span>
+          :title="partialTurns ? `用户 ${turnCount} 轮 · 已知助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮，旧版接入端或缓存可能缺少部分历史` : `用户 ${turnCount} 轮 · 助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮`"
+          :aria-label="`用户 ${turnCount} 轮，${partialTurns ? '已知' : ''}助手 ${assistantTurns} 轮，总计 ${totalTurns} 轮`"
+        >对话 {{ turnCount }}/{{ totalTurns }} 轮 · 助手 {{ assistantTurns }}</span>
+        <span v-if="s.usage?.total" class="grow" :title="usageTitle">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span></span>
         <span v-if="contextPercent != null" class="context-meter" :class="contextPercent >= 95 ? 'danger' : contextPercent >= 80 ? 'warning' : 'accent'"
           role="progressbar" aria-label="上下文窗口占比" :aria-valuenow="Math.min(100, Number(contextPercent.toFixed(1)))" :title="`累计 Token / 上下文窗口：${contextPercent.toFixed(1)}%`">
           <i :style="{ width: Math.min(100, contextPercent) + '%' }" />
         </span>
       </div>
-      <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
+      <Composer v-if="!s.forkPending" ref="composer" :session="s" :host-id="hostId" :active="active" :trusted="!!trusted" :enabled="writable && trusted && !rollingBack" :can-edit="canEdit && !working" @edit="edit" />
     </template>
     <TerminalView v-else :host-id="hostId" :session="s" :content="terminal" :offset="terminalOffset" :reset="reset" :active="active" :loaded="loaded" />
   </div>
@@ -533,6 +547,7 @@ article pre { margin-top: 9px; line-height: 1.65; max-height: 44dvh; overflow: a
 .context-meter i { display: block; height: 100%; background: currentColor; border-radius: inherit; }
 .session-panel { container: session / inline-size; }
 .session-bar .quick-create { width: auto; gap: 3px; padding: 0 8px; color: var(--accent); background: var(--accent-soft); font-size: 12px; }
+.session-bar .close-session:enabled:hover { color: var(--danger); }
 .jump { position: relative; }
 .jump button { position: absolute; top: -40px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); }
 .session-panel > .note { border-radius: 0; padding-block: 6px; }
@@ -565,8 +580,9 @@ html[data-touch] .messages { overflow-anchor: none; }
   .message-list { padding: 12px; gap: 12px; }
 }
 @container session (max-width: 380px) {
-  .session-bar:has(.btn) .quick-create span, .session-bar .pin { display: none; }
-  .session-bar:has(.btn) .quick-create { min-width: 40px; padding: 0; }
+  .session-bar .quick-create span, .session-bar .pin { display: none; }
+  .session-bar .quick-create { min-width: 34px; padding: 0; }
+  .session-bar .icon { width: 34px; height: 34px; }
 }
 @container session (max-height: 350px) {
   .features, .usage { display: none; }

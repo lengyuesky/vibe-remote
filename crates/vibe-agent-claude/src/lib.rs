@@ -13,6 +13,7 @@ pub struct Claude {
     session: String,
     fork: Option<(String, String)>,
     partials: HashMap<String, String>,
+    stream_turns: HashMap<String, String>,
     text_seen: bool,
     running: bool,
 }
@@ -23,6 +24,7 @@ impl Claude {
             session: launch.native_id.clone().unwrap_or_else(id),
             fork,
             partials: HashMap::new(),
+            stream_turns: HashMap::new(),
             text_seen: false,
             running: false,
         }
@@ -46,6 +48,7 @@ impl Claude {
         if !self.running {
             self.text_seen = false;
             self.partials.clear();
+            self.stream_turns.clear();
         }
         self.running = true;
         out.send(json!({"type":"user","uuid":input.id,"session_id":self.session,"parent_tool_use_id":null,
@@ -289,6 +292,9 @@ impl Adapter for Claude {
                 if self.fork.take().is_some() {
                     out.emit(Event::Ready(self.session.clone()));
                 }
+                if let Some(model) = frame["model"].as_str().filter(|s| !s.is_empty()) {
+                    out.emit(Event::Model(model.to_owned()));
+                }
                 out.emit(Event::Features("mcp", names(&frame["mcp_servers"], "name")));
                 out.emit(Event::Features("skills", names(&frame["skills"], "name")));
                 if frame["slash_commands"].is_array() {
@@ -309,7 +315,14 @@ impl Adapter for Claude {
             }
             "stream_event" => {
                 let event = &frame["event"];
-                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                if event["type"] == "message_start" {
+                    let turn = str_at(&event["message"], "id");
+                    if !turn.is_empty() {
+                        self.stream_turns
+                            .insert(assistant.to_owned(), turn.to_owned());
+                    }
+                } else if event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "text_delta"
                 {
                     let text = str_at(&event["delta"], "text");
                     let msg_id = self
@@ -321,6 +334,7 @@ impl Adapter for Claude {
                         id: msg_id,
                         role: "assistant",
                         text: text.to_owned(),
+                        assistant_turn: self.stream_turns.get(assistant).cloned(),
                     });
                     self.text_seen = true;
                 }
@@ -328,6 +342,15 @@ impl Adapter for Claude {
             "assistant" | "user" => {
                 if frame["is_api_error_message"] == true {
                     return Ok(());
+                }
+                if str_at(&frame, "type") == "assistant" {
+                    self.stream_turns.remove(assistant);
+                    if let Some(model) = frame["message"]["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.emit(Event::Model(model.to_owned()));
+                    }
                 }
                 for mut message in messages(&frame) {
                     if message.role == "assistant" {
@@ -367,9 +390,22 @@ fn messages(frame: &Value) -> Vec<Message> {
     if !matches!(role, "user" | "assistant") || frame["isMeta"] == true {
         return vec![];
     }
+    let step = if role == "assistant" {
+        let id = str_at(&frame["message"], "id");
+        let id = if id.is_empty() {
+            str_at(frame, "uuid")
+        } else {
+            id
+        };
+        (!id.is_empty()).then(|| id.to_owned())
+    } else {
+        None
+    };
     let content = &frame["message"]["content"];
     if let Some(text) = content.as_str() {
-        return vec![Message::new(role, text).identified(str_at(frame, "uuid"))];
+        let mut msg = Message::new(role, text).identified(str_at(frame, "uuid"));
+        msg.assistant_turn = step;
+        return vec![msg];
     }
     let mut messages = vec![];
     let mut seen_user = false;
@@ -403,6 +439,8 @@ fn messages(frame: &Value) -> Vec<Message> {
             if message.role == "user" {
                 message.supplement = seen_user;
                 seen_user = true;
+            } else if let Some(ref turn) = step {
+                message.assistant_turn = Some(turn.clone());
             }
             messages.push(message);
         }

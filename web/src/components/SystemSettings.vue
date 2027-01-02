@@ -74,7 +74,7 @@ async function save(reset = false) {
         <hr class="line" />
         <div>
           <label class="check"><input type="checkbox" v-model="draft.autoCheck" />自动检查服务端更新</label>
-          <p class="small muted">需在部署时配置签名发布源。每天检查一次，安装前仍需确认。</p>
+          <p class="small muted">未配置自定义签名发布源时，默认从 GitHub 项目（lengyuesky/vibe-remote）检查最新稳定版。每天检查一次，安装前仍需确认。</p>
         </div>
       </fieldset>
       <p v-if="error" role="alert" class="note error">{{ error }}</p>

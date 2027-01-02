@@ -172,6 +172,13 @@ impl Codex {
                     "该线程由其他进程运行中，请先结束原会话"
                 );
                 out.emit(Event::Ready(self.thread_id.clone()));
+                if let Some(model) = result["model"]
+                    .as_str()
+                    .or_else(|| thread["model"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.emit(Event::Model(model.to_owned()));
+                }
                 out.send(json!({"id":"models","method":"model/list","params":{}}));
                 out.send(json!({"id":"skills","method":"skills/list","params":{"cwds":[self.launch.cwd]}}));
                 out.send(json!({"id":"mcp","method":"mcpServerStatus/list","params":{}}));
@@ -182,6 +189,11 @@ impl Codex {
                     "models" => {
                         let mut catalog = ModelCatalog::default();
                         models::add_page(&mut catalog, &result["data"]);
+                        if self.launch.options.model.is_empty()
+                            && let Some(default) = catalog.default_model
+                        {
+                            out.emit(Event::Model(default));
+                        }
                         catalog.models.into_iter().map(|m| m.model).collect()
                     }
                     "skills" => entries
@@ -459,6 +471,7 @@ impl Adapter for Codex {
                     id: str_at(p, "itemId").to_owned(),
                     role,
                     text: str_at(p, "delta").into(),
+                    assistant_turn: None,
                 });
             }
             "error" => {

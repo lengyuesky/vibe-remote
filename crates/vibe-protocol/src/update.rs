@@ -15,6 +15,11 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub const DEFAULT_GITHUB_REPO: &str = "lengyuesky/vibe-remote";
+const DEFAULT_GITHUB_API: &str =
+    "https://api.github.com/repos/lengyuesky/vibe-remote/releases/latest";
+const DEFAULT_GITHUB_SOURCE: &str = "https://github.com/lengyuesky/vibe-remote/releases";
+
 #[derive(clap::Args, Default)]
 pub struct UpdateOptions {
     /// 此平台对应的签名清单地址
@@ -30,6 +35,7 @@ pub struct Updater(Arc<Source>);
 struct Source {
     client: reqwest::Client,
     options: UpdateOptions,
+    github_api: url::Url,
     program: &'static str,
     dir: PathBuf,
     docker: bool,
@@ -47,23 +53,17 @@ struct Release {
     signature: String,
 }
 
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
 impl Updater {
     pub fn new(dir: &Path, program: &'static str, options: UpdateOptions) -> Result<Self> {
-        if let Some(url) = &options.update_url {
-            check_url(url)?;
-        }
-        let source = Self(Arc::new(Source {
-            options,
-            program,
-            dir: dir.into(),
-            docker: std::env::var("VIBE_DOCKER").as_deref() == Ok("1"),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            installing: Mutex::new(()),
-            restarting: AtomicBool::new(false),
-        }));
+        let github_api = url::Url::parse(DEFAULT_GITHUB_API)?;
+        let source = Self::build(dir, program, options, github_api)?;
         let worker = source.clone();
         tokio::spawn(async move {
             loop {
@@ -82,9 +82,58 @@ impl Updater {
         Ok(source)
     }
 
+    fn build(
+        dir: &Path,
+        program: &'static str,
+        options: UpdateOptions,
+        github_api: url::Url,
+    ) -> Result<Self> {
+        if let Some(url) = &options.update_url {
+            check_url(url)?;
+        }
+        check_url(&github_api)?;
+        Ok(Self(Arc::new(Source {
+            options,
+            github_api,
+            program,
+            dir: dir.into(),
+            docker: std::env::var("VIBE_DOCKER").as_deref() == Ok("1"),
+            client: reqwest::Client::builder()
+                .user_agent(concat!("vibe-remote/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(180))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            installing: Mutex::new(()),
+            restarting: AtomicBool::new(false),
+        })))
+    }
+
     pub fn restarting(&self) -> bool {
         self.0.restarting.load(Ordering::Acquire)
     }
+
+    pub fn status(&self) -> Value {
+        let s = &self.0;
+        let mut report = json!({
+            "current": VERSION,
+            "available": false,
+            "docker": s.docker,
+            "auto": s.dir.join("auto-check").exists(),
+        });
+        if s.docker {
+            report["command"] = json!("docker compose up -d --pull always");
+        }
+        if let Some(url) = &s.options.update_url {
+            report["source"] = json!(url.as_str());
+            report["installable"] = json!(!s.docker);
+        } else if s.program == "vibe-server" {
+            report["source"] = json!(DEFAULT_GITHUB_SOURCE);
+            report["installable"] = json!(false);
+        }
+        report
+    }
+
     async fn fetch(&self, url: &url::Url, limit: usize) -> Result<Vec<u8>> {
         check_url(url)?;
         let mut resp = self
@@ -101,6 +150,40 @@ impl Updater {
         }
         Ok(bytes)
     }
+
+    async fn check_github(&self) -> Result<semver::Version> {
+        let url = &self.0.github_api;
+        check_url(url)?;
+        let mut resp = self
+            .0
+            .client
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .context("无法连接 GitHub 发布源，请检查网络后重试")?
+            .error_for_status()
+            .context("无法获取 GitHub 发布信息")?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= 1024 * 1024, "发布信息过大");
+            bytes.extend_from_slice(&chunk);
+        }
+        let meta: GithubRelease =
+            serde_json::from_slice(&bytes).context("GitHub 发布信息格式异常")?;
+        let version = meta
+            .tag_name
+            .strip_prefix('v')
+            .context("GitHub 发布标签格式异常")?;
+        let target = semver::Version::parse(version).context("GitHub 发布版本格式异常")?;
+        ensure!(
+            !meta.draft && !meta.prerelease && target.pre.is_empty() && target.build.is_empty(),
+            "仅支持稳定版更新检查"
+        );
+        Ok(target)
+    }
+
     pub async fn request(&self, op: &str, input: &Value) -> Result<Value> {
         let s = &self.0;
         ensure!(!self.restarting(), "正在重启，请稍后再试");
@@ -118,6 +201,25 @@ impl Updater {
             report["command"] = json!("docker compose up -d --pull always");
         }
         let (Some(url), Some(key)) = (&s.options.update_url, &s.options.update_public_key) else {
+            if s.program == "vibe-server" {
+                ensure!(
+                    op != "install",
+                    "当前使用默认 GitHub 发布源且未配置签名公钥，无法在线自动安装；请按发布页说明更新或配置 --update-url 和 --update-public-key"
+                );
+                report["auto"] = json!(flag.exists());
+                report["source"] = json!(DEFAULT_GITHUB_SOURCE);
+                report["installable"] = json!(false);
+                let target = self.check_github().await?;
+                let available = target > semver::Version::parse(VERSION)?;
+                report["version"] = json!(target.to_string());
+                report["available"] = json!(available);
+                if available && !s.docker {
+                    report["note"] = json!(
+                        "发现新版稳定发布。请前往 GitHub Release 更新，或在部署时配置 --update-url 和 --update-public-key 启用在线签名安装。"
+                    );
+                }
+                return Ok(report);
+            }
             ensure!(op != "install", "尚未配置签名发布源");
             report["note"] =
                 json!("尚未配置签名发布源，可在本机设置 --update-url 和 --update-public-key");
@@ -125,6 +227,7 @@ impl Updater {
         };
         report["auto"] = json!(flag.exists());
         report["source"] = json!(url.as_str());
+        report["installable"] = json!(!s.docker);
         let r: Release = serde_json::from_slice(&self.fetch(url, 64 * 1024).await?)?;
         ensure!(
             r.program == s.program
@@ -326,4 +429,92 @@ pub fn rollback_on_error(dir: &Path, program: &str) -> Result<()> {
     let mut restart = Command::new(original);
     restart.args(std::env::args_os().skip(1));
     Err(launch(restart).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn serve_once(body: String) -> Result<url::Url> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        Ok(url::Url::parse(&format!(
+            "http://127.0.0.1:{}/repos/{DEFAULT_GITHUB_REPO}/releases/latest",
+            addr.port()
+        ))?)
+    }
+
+    #[tokio::test]
+    async fn server_defaults_to_github_project_release_feed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let api = serve_once(
+            json!({"tag_name":"v9.9.9","draft":false,"prerelease":false}).to_string(),
+        )
+        .await?;
+        let updater = Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), api)?;
+        assert_eq!(updater.status()["source"], DEFAULT_GITHUB_SOURCE);
+        assert_eq!(updater.status()["installable"], false);
+
+        let report = updater.request("check", &Value::Null).await?;
+        assert_eq!(report["available"], true);
+        assert_eq!(report["version"], "9.9.9");
+        assert_eq!(report["source"], DEFAULT_GITHUB_SOURCE);
+        assert_eq!(report["installable"], false);
+        assert!(
+            updater
+                .request("install", &json!({"version":"9.9.9"}))
+                .await
+                .is_err()
+        );
+
+        let current_api = serve_once(
+            json!({"tag_name":format!("v{VERSION}"),"draft":false,"prerelease":false}).to_string(),
+        )
+        .await?;
+        let current =
+            Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), current_api)?;
+        let report = current.request("check", &Value::Null).await?;
+        assert_eq!(report["available"], false);
+        assert_eq!(report["version"], VERSION);
+
+        let pre_api = serve_once(
+            json!({"tag_name":"v9.9.9-rc.1","draft":false,"prerelease":true}).to_string(),
+        )
+        .await?;
+        let prerelease =
+            Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), pre_api)?;
+        assert!(prerelease.request("check", &Value::Null).await.is_err());
+
+        let cli = Updater::build(
+            dir.path(),
+            "vibe-client",
+            UpdateOptions::default(),
+            url::Url::parse(DEFAULT_GITHUB_API)?,
+        )?;
+        let cli_report = cli.request("check", &Value::Null).await?;
+        assert_eq!(cli_report["available"], false);
+        assert!(
+            cli_report["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("尚未配置签名发布源")
+        );
+        Ok(())
+    }
 }

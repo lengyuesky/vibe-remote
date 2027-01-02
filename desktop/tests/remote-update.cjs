@@ -91,7 +91,7 @@ async function startChats(web) {
   await pane.getByText('原文回复 空闲更新测试', { exact: true }).waitFor()
   await pane.locator('.session-status.idle').waitFor()
   await pane.getByRole('button', { name: '在当前项目新建会话', exact: true }).click()
-  await pane.getByText('对话 0/0 轮', { exact: true }).waitFor()
+  await pane.getByText('对话 0/0 轮 · 助手 0', { exact: true }).waitFor()
   await send('等待更新测试')
   await pane.locator('.session-status.running').waitFor()
   await web.getByLabel('收件箱', { exact: true }).click()
@@ -180,7 +180,7 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, a
       assert.deepEqual(after.config, before.config)
       await web.getByText('端到端加密', { exact: true }).waitFor()
       await web.locator('.pane.focused').getByText('原文回复 等待更新测试', { exact: true }).waitFor()
-      await web.locator('.pane.focused').getByText('对话 1/2 轮', { exact: true }).waitFor()
+      await web.locator('.pane.focused').getByText('对话 1/2 轮 · 助手 1', { exact: true }).waitFor()
       assert.equal(read(auto), 'true')
       console.log('自动更新通过：空闲进程释放、运行中任务完成、旧版退出、新版恢复绑定并保留回复和轮数')
       return

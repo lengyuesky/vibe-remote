@@ -22,6 +22,13 @@ fn config<'a>(result: &'a Value, key: &str) -> Option<&'a Value> {
         .find(|o| o["id"] == key)
 }
 
+fn current_model<'a>(result: &'a Value) -> Option<&'a str> {
+    config(result, "model")
+        .and_then(|o| o["currentValue"].as_str())
+        .or_else(|| result["models"]["currentModelId"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
 pub struct OpenCode {
     launch: Launch,
     // 只有初始化、选项设置和 prompt 使用客户端请求 ID；服务端请求有独立的编号空间。
@@ -151,6 +158,11 @@ impl OpenCode {
                 );
                 return Ok(());
             }
+        }
+        if let Some(current) = current_model(result) {
+            out.emit(Event::Model(current.to_owned()));
+        } else if !self.launch.options.model.is_empty() {
+            out.emit(Event::Model(self.launch.options.model.clone()));
         }
         self.ready = true;
         out.emit(Event::Ready(self.session.clone()));

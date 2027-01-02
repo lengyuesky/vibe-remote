@@ -600,7 +600,7 @@ async function test(dir) {
       await pane.getByLabel('发送', { exact: true }).click()
       await pane.getByText('原文回复 唤醒', { exact: true }).waitFor()
       await pane.getByText('空闲', { exact: true }).waitFor()
-      await pane.getByText('对话 3/6 轮', { exact: true }).waitFor()
+      await pane.getByText('对话 3/6 轮 · 助手 3', { exact: true }).waitFor()
     }
     await hostState(true, host)
     await client.stop()

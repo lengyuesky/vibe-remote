@@ -212,12 +212,10 @@ async fn dispatch(
             // An HTTP disconnect during the database snapshot must not cancel the restart.
             let updates = app.updates.clone();
             tokio::spawn(async move { updates.request("install", &input).await }).await??
+        } else if op == "auto" {
+            app.updates.status()
         } else {
-            // Legacy clients still toggle the policy here. Only the database
-            // write above may change the marker, even if the check is slow.
-            app.updates
-                .request(if op == "auto" { "check" } else { op }, &input)
-                .await?
+            app.updates.request(op, &input).await?
         };
         return Ok((report, None));
     }

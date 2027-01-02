@@ -6,6 +6,8 @@ use vibe_agent_api::*;
 pub(super) struct Stream {
     // 旧版 ACP 不提供 messageId。按连续的同类片段合并，不能跨工具或跨轮合并。
     chunk: Option<(&'static str, String, String)>,
+    step: Option<String>,
+    step_had_tool: bool,
     tools: HashMap<String, Message>,
     approvals: HashMap<String, Value>,
     context: Option<u64>,
@@ -121,6 +123,15 @@ impl Stream {
                     return;
                 }
                 let native = str_at(update, "messageId");
+                if !native.is_empty() {
+                    if self.step.as_deref() != Some(native) {
+                        self.step = Some(native.to_owned());
+                        self.step_had_tool = false;
+                    }
+                } else if self.step.is_none() || self.step_had_tool {
+                    self.step = Some(id());
+                    self.step_had_tool = false;
+                }
                 if self
                     .chunk
                     .as_ref()
@@ -133,6 +144,7 @@ impl Stream {
                     id: key.clone(),
                     role,
                     text: text.into(),
+                    assistant_turn: self.step.clone(),
                 });
             }
             "tool_call" | "tool_call_update" => {
@@ -141,10 +153,18 @@ impl Stream {
                 if call.is_empty() {
                     return;
                 }
-                let msg = self
-                    .tools
-                    .entry(call.into())
-                    .or_insert_with(|| Message::new("tool", ""));
+                if !self.tools.contains_key(call) {
+                    if self.step.is_none() || (self.step_had_tool && self.tools.is_empty()) {
+                        self.step = Some(id());
+                    }
+                    self.step_had_tool = true;
+                }
+                let step = self.step.clone();
+                let msg = self.tools.entry(call.into()).or_insert_with(|| {
+                    let mut m = Message::new("tool", "");
+                    m.assistant_turn = step;
+                    m
+                });
                 let title = str_at(update, "title");
                 if !title.is_empty() {
                     msg.title = Some(clipped(title, 250));
@@ -179,6 +199,8 @@ impl Stream {
 
     pub fn finish(&mut self, result: &Value, out: &mut Output) {
         self.approvals.clear();
+        self.step = None;
+        self.step_had_tool = false;
         let usage = &result["usage"];
         if usage.is_object() || self.used.is_some() {
             let input = usage["inputTokens"].as_u64().unwrap_or_default();

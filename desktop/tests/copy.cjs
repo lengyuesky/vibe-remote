@@ -121,6 +121,8 @@ async function codex() {
       assert.equal(params.beforeTurnId, turns[1].id)
       turns.splice(0, 2)
       send({ id, result: {} })
+    } else if (method === 'model/list') {
+      send({ id, result: { data: [{ model: 'gpt-5-codex', isDefault: true }] } })
     } else send({ id, result: { data: [] } })
   }
 }
@@ -152,7 +154,7 @@ async function test(web, env, step) {
   } finally { await reopened.close() }
   step('空白会话禁止复制')
   const panel = web.locator('.pane.focused')
-  const turns = (user, total) => panel.getByText(`对话 ${user}/${total} 轮`, { exact: true }).waitFor()
+  const turns = (user, total) => panel.getByText(`对话 ${user}/${total} 轮 · 助手 ${total - user}`, { exact: true }).waitFor()
   const menu = panel.getByLabel('会话操作')
   const copy = panel.locator('.copy-session')
   await panel.locator('textarea:not([readonly])').waitFor()
@@ -198,7 +200,7 @@ async function test(web, env, step) {
   step('完成首轮后在手机布局复制，等待独立线程期间禁止输入')
   await send('起点', '原文')
   await turns(1, 2)
-  const usage = panel.getByText('输入 12.345k · 输出 0.007k · 合计 12.352k Token · 窗口 200k', { exact: true })
+  const usage = panel.getByText('输入 12k · 输出 0k · 合计 12k Token · 窗口 200k', { exact: true })
   await usage.waitFor()
   const meter = panel.getByRole('progressbar', { name: '上下文窗口占比' })
   assert.equal(await meter.getAttribute('aria-valuenow'), '6.2')
@@ -285,7 +287,7 @@ async function test(web, env, step) {
   await press(submit)
   const group = panel.locator('.tool-toggle.group')
   await group.filter({ hasText: '运行中' }).waitFor()
-  await turns(3, 5)
+  await turns(3, 6)
   assert.equal(await group.getAttribute('aria-expanded'), 'false')
   assert((await group.boundingBox()).height <= 44)
   await press(group)
@@ -342,9 +344,9 @@ async function test(web, env, step) {
   await checkDiff(items.last().locator('pre'))
   await press(group)
   await panel.locator('.session-status.idle').waitFor()
-  await turns(3, 6)
+  await turns(3, 7)
   await send('下一轮', '副本')
-  await turns(4, 8)
+  await turns(4, 9)
 
   step('轮内补充仅能保留历史编辑，取消不替换草稿')
   const edit = text => press(panel.locator('article.user').filter({ hasText: text }).getByRole('button', { name: '编辑', exact: true }))
@@ -469,6 +471,65 @@ async function test(web, env, step) {
   await press(rewind)
   await dialog.getByText(/共 5 轮/).waitFor()
   await press(dialog.getByText('取消'))
+
+  step('顶部会话栏可关闭当前会话标签，侧边栏可直接归档与恢复会话')
+  await press(tabs.getByText('新会话', { exact: true }))
+  await panel.locator('.empty h2').filter({ hasText: '新会话' }).waitFor()
+  await press(panel.getByRole('button', { name: '关闭会话', exact: true }))
+  await tabs.getByText('新会话', { exact: true }).waitFor({ state: 'hidden' })
+  const projects = web.locator('.projects')
+  const newSessionEntry = projects.locator('.entry > button.grow').filter({ hasText: '新会话' })
+  if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
+  await newSessionEntry.waitFor()
+  await press(newSessionEntry)
+  await tabs.getByText('新会话', { exact: true }).waitFor()
+  if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
+  await press(projects.getByRole('button', { name: '归档会话 · 新会话', exact: true }))
+  await web.getByText('已归档会话', { exact: true }).waitFor()
+  await tabs.getByText('新会话', { exact: true }).waitFor({ state: 'hidden' })
+  await newSessionEntry.waitFor({ state: 'hidden' })
+  await press(projects.getByRole('button', { name: '归档', exact: true }))
+  await projects.getByRole('button', { name: '恢复到列表 · 新会话', exact: true }).waitFor()
+  await press(projects.getByRole('button', { name: '恢复到列表 · 新会话', exact: true }))
+  await web.getByText('已恢复到列表', { exact: true }).waitFor()
+  await press(projects.getByRole('button', { name: '返回活动会话', exact: true }))
+  await newSessionEntry.waitFor()
+  await press(tabs.getByText('副本 · 原会话', { exact: true }))
+  await turns(7, 14)
+
+  step('输入框显示当前实际模型，左侧项目超过 5 条会话自动折叠并可展开收起')
+  if (await web.locator('.dismiss').isVisible()) await press(web.locator('.dismiss'))
+  await panel.getByLabel('切换模型与思考强度').filter({ hasText: 'gpt-5-codex' }).waitFor()
+  if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
+  const groupEntries = projects.locator('.group').first().locator('.entry')
+  const extraCount = Math.max(0, 6 - await groupEntries.count())
+  if (await web.locator('.dismiss').isVisible()) await press(web.locator('.dismiss'))
+  for (let i = 0; i < extraCount; i++) {
+    await press(panel.getByRole('button', { name: '在当前项目新建会话', exact: true }))
+    await panel.locator('.empty h2').filter({ hasText: '新会话' }).waitFor()
+    await press(panel.getByRole('button', { name: '关闭会话', exact: true }))
+  }
+  if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
+  assert.equal(await groupEntries.count(), 5)
+  const expand = projects.getByRole('button', { name: '展开其余 1 条会话', exact: true })
+  await expand.waitFor()
+  await press(expand)
+  assert.equal(await groupEntries.count(), 6)
+  const collapse = projects.getByRole('button', { name: '收起多余会话', exact: true })
+  await collapse.waitFor()
+  await press(collapse)
+  assert.equal(await groupEntries.count(), 5)
+  for (let i = 0; i < extraCount; i++) {
+    await press(projects.getByRole('button', { name: '归档会话 · 新会话', exact: true }).first())
+  }
+  await expand.waitFor({ state: 'hidden' })
+  if (await web.locator('.dismiss').isVisible()) await press(web.locator('.dismiss'))
+  await press(tabs.getByText('副本 · 原会话', { exact: true }))
+  await turns(7, 14)
+  while (await web.locator('.notice:not([inert])').count()) {
+    await press(web.locator('.notice:not([inert])').first().getByLabel('关闭通知'))
+  }
+  await web.waitForFunction(() => !document.querySelector('.notice'))
 }
 
 async function checkDiff(pre) {

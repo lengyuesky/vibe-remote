@@ -30,7 +30,7 @@ interface LoginDevice { id: string; name: string; current: boolean; expires: num
 export interface QuietHours { start: number; end: number; offset: number }
 export interface Update {
   current: string; available: boolean; version?: string; source?: string; note?: string
-  docker?: boolean; command?: string; auto?: boolean
+  docker?: boolean; command?: string; auto?: boolean; installable?: boolean
 }
 type Phase = 'loading' | 'setup' | 'login' | 'twoFactorSetup' | 'pending' | 'ready'
 export const state = reactive({

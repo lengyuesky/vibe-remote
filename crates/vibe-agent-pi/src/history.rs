@@ -374,7 +374,8 @@ pub fn read(cwd: &Path, id: &str, path: PathBuf) -> Result<Vec<Message>> {
         );
         offset += len;
     }
-    let mut messages = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let mut pending_tools: Vec<usize> = Vec::new();
     let mut size = 0;
     while let Some(key) = leaf {
         let (parent, position) = nodes.remove(&key).context("Pi 原生历史分支不完整")?;
@@ -388,10 +389,24 @@ pub fn read(cwd: &Path, id: &str, path: PathBuf) -> Result<Vec<Message>> {
             frame["id"] == key && frame["type"] == "message",
             "Pi 原生历史已变化"
         );
-        if let Some(message) = visible(&frame) {
+        let role = str_at(&frame["message"], "role");
+        if role == "assistant" {
+            for idx in pending_tools.drain(..) {
+                messages[idx].assistant_turn = Some(key.clone());
+            }
+        } else if role != "toolResult" {
+            pending_tools.clear();
+        }
+        if let Some(mut message) = visible(&frame) {
+            if role == "assistant" {
+                message.assistant_turn = Some(key);
+            }
             size += message.text.len() + 200;
             if size > MIB || messages.len() >= 1024 {
                 break;
+            }
+            if role == "toolResult" {
+                pending_tools.push(messages.len());
             }
             messages.push(message);
         }
