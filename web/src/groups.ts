@@ -18,6 +18,15 @@ export interface Approval {
   detail: string
   questions: { id: string; text: string; options: string[]; multi: boolean }[]
 }
+export type TokenCounts = { input: number; output: number; total: number }
+// 仅收到会话累计时没有顶层计数，不能用 0 代替未知的当前用量。
+export type TokenUsage = (TokenCounts | { input?: never; output?: never; total?: never }) & {
+  context?: number | null
+  source?: 'last'
+  assistantTurn?: string
+  speed?: number
+  cumulative?: TokenCounts
+}
 export interface Session {
   id: string
   title: string
@@ -44,14 +53,7 @@ export interface Session {
   status: 'idle' | 'running' | 'approval' | 'question' | 'error' | 'interrupted' | 'ended'
   approvals: Approval[]
   queue: { id: string; text: string; attachments: string[] }[]
-  usage?: {
-    input: number
-    output: number
-    total: number
-    context?: number
-    speed?: number
-    cumulative?: { input: number; output: number; total: number }
-  }
+  usage?: TokenUsage | null
   pid?: number
   features?: { models?: string[]; commands?: string[]; skills?: string[]; mcp?: string[] }
 }

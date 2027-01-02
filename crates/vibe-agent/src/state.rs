@@ -482,6 +482,32 @@ impl Session {
     }
 }
 
+fn normalize_codex_usage(usage: &mut Value) {
+    let Some(total) = usage["total"].as_u64() else {
+        return;
+    };
+    // 旧版只保存线程累计；之后的版本在 last 缺失时也把累计抄到了顶层。
+    // 没有来源标记时，只有与累计分开的较小数值能确认是当次用量。
+    let cumulative = &usage["cumulative"];
+    let confirmed =
+        usage["source"] == "last" || cumulative["total"].as_u64().is_some_and(|sum| total < sum);
+    let window = usage["context"].as_u64().filter(|&n| n > 0);
+    let input = usage["input"].as_u64().unwrap_or_default();
+    let output = usage["output"].as_u64().unwrap_or_default();
+    if confirmed && window.is_none_or(|limit| total <= limit && input.saturating_add(output) <= limit)
+    {
+        return;
+    }
+    let mut restored = json!({"context":usage["context"]});
+    if cumulative.is_object() {
+        restored["cumulative"] = cumulative.clone();
+    } else if usage["source"] != "last" {
+        restored["cumulative"] =
+            json!({"input":usage["input"],"output":usage["output"],"total":total});
+    }
+    *usage = restored;
+}
+
 fn normalize_opencode_session(session: &mut Session) {
     if session.agent != "opencode" {
         return;
@@ -539,6 +565,11 @@ pub(crate) fn open(dir: &Path) -> Result<(Connection, Settings, HashMap<String, 
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
             let mut session: Session = serde_json::from_str(&row?)?;
             normalize_opencode_session(&mut session);
+            if session.agent == "codex"
+                && let Some(usage) = &mut session.usage
+            {
+                normalize_codex_usage(usage);
+            }
             session.control(None);
             session.revision += 1;
             if session.running() || !session.approvals.is_empty() || !session.queue.is_empty() {
@@ -664,6 +695,48 @@ fn interrupted_fork_remains_read_only_after_restart() -> Result<()> {
     assert!(restored.fork_pending);
     assert!(restored.copying_from.is_none());
     assert!(restored.native_id.is_none());
+    Ok(())
+}
+
+#[test]
+fn open_separates_legacy_codex_totals_from_current_usage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, _, _) = open(dir.path())?;
+    let counts = json!({"input":5494000,"output":58000,"total":5552000});
+    let mut flat = counts.clone();
+    flat["context"] = json!(828000);
+    let mut fallback = flat.clone();
+    fallback["cumulative"] = counts.clone();
+    fallback["speed"] = json!(58000);
+    let current =
+        json!({"input":210000,"output":1000,"total":211000,"context":828000,"cumulative":counts});
+    let first = json!({"input":12000,"output":50,"total":12050,"context":828000,"source":"last"});
+    let expected = json!({"context":828000,"cumulative":counts});
+    let mut cases = Vec::new();
+    for (agent, usage, restored) in [
+        ("codex", flat.clone(), expected.clone()),
+        ("codex", fallback, expected.clone()),
+        (
+            "codex",
+            json!({"input":5494000,"output":58000,"total":12050,"context":828000,"cumulative":counts}),
+            expected,
+        ),
+        ("codex", current.clone(), current),
+        ("codex", first.clone(), first),
+        ("pi", flat.clone(), flat),
+    ] {
+        let mut s = Session::new("pc", ".".into(), agent, "chat", "测试", Options::default());
+        s.usage = Some(usage);
+        s.persist(&db)?;
+        cases.push((s.id, restored));
+    }
+    drop(db);
+    for _ in 0..2 {
+        let (_, _, sessions) = open(dir.path())?;
+        for (id, expected) in &cases {
+            assert_eq!(sessions[id].usage.as_ref(), Some(expected));
+        }
+    }
     Ok(())
 }
 

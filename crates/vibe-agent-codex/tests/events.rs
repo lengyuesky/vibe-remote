@@ -303,6 +303,11 @@ fn groups_parallel_codex_tools_and_counts_consecutive_tool_steps() -> Result<()>
             _ => {}
         }
     }
+    let usage = out.events.iter().find_map(|event| match event {
+        Event::Usage(value) => Some(value),
+        _ => None,
+    }).unwrap();
+    assert_eq!(usage["assistantTurn"], by_id["r1"]);
     assert_eq!(by_id["r1"], by_id["c1"]);
     assert_eq!(by_id["r1"], by_id["c2"]);
     assert_ne!(by_id["r1"], by_id["c3"]);
@@ -357,10 +362,44 @@ fn token_usage_prefers_last_context_and_calculates_speed_excluding_tools() -> Re
     );
     // 扣除 120ms 工具耗时后，有效生成耗时约 65ms，1000 tokens 速度应显著大于 1000/0.185 ≈ 5400。
     let speed = usage["speed"].as_f64().unwrap();
-    assert!(speed > 6000.0, "expected tool duration excluded, got {speed}");
+    assert!(
+        speed > 6000.0,
+        "expected tool duration excluded, got {speed}"
+    );
 
-    // 缺少 last 时回退到 total，兼容旧协议与极简测试夹具。
-    out.events.clear();
+    Ok(())
+}
+
+#[test]
+fn token_usage_never_substitutes_thread_totals_for_current_context() -> Result<()> {
+    let mut codex = adapter();
+    let mut out = Output::default();
+    let total = json!({"inputTokens":5494000,"outputTokens":58000,"totalTokens":5552000});
+    for last in [
+        serde_json::Value::Null,
+        json!({"inputTokens":0,"outputTokens":0,"totalTokens":0}),
+        total.clone(),
+        json!({"inputTokens":5494000,"outputTokens":58000,"totalTokens":12050}),
+    ] {
+        codex.frame(
+            json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+                "last":last,"total":total,"modelContextWindow":828000
+            }}}),
+            &mut out,
+        )?;
+        let Some(Event::Usage(usage)) = out.events.pop() else {
+            panic!("应保留会话累计用量")
+        };
+        assert_eq!(usage["context"], 828000);
+        assert_eq!(
+            usage["cumulative"],
+            json!({"input":5494000,"output":58000,"total":5552000})
+        );
+        for key in ["input", "output", "total", "speed"] {
+            assert!(usage.get(key).is_none(), "{key}: {usage}");
+        }
+    }
+    // 即使累计值还没超过窗口，缺少 last 也不能当作当前用量。
     codex.frame(
         json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
             "total":{"inputTokens":12000,"outputTokens":50,"totalTokens":12050},
@@ -368,16 +407,24 @@ fn token_usage_prefers_last_context_and_calculates_speed_excluding_tools() -> Re
         }}}),
         &mut out,
     )?;
-    let fallback = out
-        .events
-        .iter()
-        .find_map(|e| match e {
-            Event::Usage(v) => Some(v.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(fallback["input"], 12000);
-    assert_eq!(fallback["output"], 50);
-    assert_eq!(fallback["total"], 12050);
+    let Some(Event::Usage(usage)) = out.events.pop() else {
+        panic!("缺少累计用量")
+    };
+    assert_eq!(usage["cumulative"]["total"], 12050);
+    assert!(usage.get("total").is_none());
+
+    // 有效 last 不依赖 total，也不重复加缓存和推理用量；恰好占满仍有效。
+    codex.frame(
+        json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "last":{"inputTokens":827000,"cachedInputTokens":800000,"outputTokens":1000,"reasoningOutputTokens":900},
+            "modelContextWindow":828000
+        }}}),
+        &mut out,
+    )?;
+    let Some(Event::Usage(usage)) = out.events.pop() else {
+        panic!("未恢复当前用量")
+    };
+    assert_eq!(usage["total"], 828000);
+    assert_eq!(usage["source"], "last");
     Ok(())
 }

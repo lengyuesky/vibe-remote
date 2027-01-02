@@ -87,7 +87,6 @@ pub struct Codex {
     active_tools: HashSet<String>,
     pending_approvals: HashSet<String>,
     timer: StepTimer,
-    last_total_output: u64,
 }
 
 impl Codex {
@@ -113,7 +112,6 @@ impl Codex {
             active_tools: HashSet::new(),
             pending_approvals: HashSet::new(),
             timer: StepTimer::default(),
-            last_total_output: 0,
         }
     }
     fn reset_steps(&mut self) {
@@ -588,37 +586,35 @@ impl Adapter for Codex {
                 if self.step.is_some() {
                     self.step_finished = true;
                 }
-                let last = usage_breakdown(&p["tokenUsage"]["last"]);
-                let cumulative = usage_breakdown(&p["tokenUsage"]["total"]);
-                let step_output = if let Some((_, out_tokens, _)) = last {
-                    if let Some((_, c_out, _)) = cumulative {
-                        self.last_total_output = c_out;
+                let usage = &p["tokenUsage"];
+                let window = usage["modelContextWindow"].as_u64().filter(|&n| n > 0);
+                let last = usage_breakdown(&usage["last"]);
+                let cumulative = usage_breakdown(&usage["total"]);
+                if last.is_some() || cumulative.is_some() {
+                    // total 会跨请求重复统计上下文，不能替代 last 或用来计算本次生成速度。
+                    let mut payload = json!({"context": window});
+                    // 与流式消息使用同一个步骤 ID，网页可在回合结束前用实数替换估算。
+                    if let Some(step) = &self.step {
+                        payload["assistantTurn"] = json!(step);
                     }
-                    out_tokens
-                } else if let Some((_, c_out, _)) = cumulative {
-                    let delta = c_out.saturating_sub(self.last_total_output);
-                    self.last_total_output = c_out;
-                    delta
-                } else {
-                    0
-                };
-                let speed = self
-                    .timer
-                    .elapsed()
-                    .and_then(|elapsed| token_speed(step_output, elapsed));
-                if let Some((input, output, total)) = last.or(cumulative) {
-                    let mut payload = json!({
-                        "input": input,
-                        "output": output,
-                        "total": total,
-                        "context": p["tokenUsage"]["modelContextWindow"]
-                    });
-                    if let Some((c_in, c_out, c_total)) = cumulative {
+                    if let Some((input, output, total)) = last
+                        && window.is_none_or(|limit| {
+                            total <= limit && input.saturating_add(output) <= limit
+                        })
+                    {
+                        payload["source"] = json!("last");
+                        payload["input"] = json!(input);
+                        payload["output"] = json!(output);
+                        payload["total"] = json!(total);
+                        if let Some(speed) =
+                            self.timer.elapsed().and_then(|d| token_speed(output, d))
+                        {
+                            payload["speed"] = json!(speed);
+                        }
+                    }
+                    if let Some((input, output, total)) = cumulative {
                         payload["cumulative"] =
-                            json!({"input": c_in, "output": c_out, "total": c_total});
-                    }
-                    if let Some(speed) = speed {
-                        payload["speed"] = json!(speed);
+                            json!({"input":input,"output":output,"total":total});
                     }
                     out.emit(Event::Usage(payload));
                 }

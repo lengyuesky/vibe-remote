@@ -15,44 +15,15 @@ import Composer from './Composer.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import { useChatMenu } from './useChatMenu'
 import { useCopyFeedback } from './useCopyFeedback'
+import { estimateStepOutput, sessionUsage } from '../usage'
 const Markdown = defineAsyncComponent(() => import('./Markdown.vue'))
 const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
 const props = defineProps<{ hostId: string; id: string; active: boolean; visible?: boolean; shell?: boolean }>()
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
 const { messages, turns: turnCount, assistantTurns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
-function tokens(value: number) {
-  return Number.isFinite(value) && value >= 0 ? `${Math.round(value / 1000)}k` : '—'
-}
-function exactTokens(value: number) {
-  return Number.isFinite(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'
-}
-function formatSpeed(value?: number) {
-  if (value == null || !Number.isFinite(value) || value <= 0) return ''
-  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} tok/s`
-}
-const tokenSpeed = computed(() => formatSpeed(s.value?.usage?.speed))
-const usageTitle = computed(() => {
-  const u = s.value?.usage
-  if (!u?.total) return ''
-  const parts = [
-    `输入 ${exactTokens(u.input)}`,
-    `输出 ${exactTokens(u.output)}`,
-    `合计 ${exactTokens(u.total)} Token`,
-  ]
-  if (u.context) parts.push(`窗口 ${exactTokens(u.context)}`)
-  if (tokenSpeed.value) parts.push(`速度 ${tokenSpeed.value}`)
-  let text = parts.join(' · ')
-  if (u.cumulative?.total && u.cumulative.total !== u.total) {
-    text += `（会话累计：输入 ${exactTokens(u.cumulative.input)} · 输出 ${exactTokens(u.cumulative.output)} · 合计 ${exactTokens(u.cumulative.total)} Token）`
-  }
-  return text
-})
-const contextPercent = computed(() => {
-  const usage = s.value?.usage
-  if (!usage?.context || usage.context <= 0 || !Number.isFinite(usage.total)) return null
-  return Math.max(0, usage.total / usage.context * 100)
-})
+const usage = computed(() => sessionUsage(s.value))
+const contextPercent = computed(() => usage.value?.percent)
 const batchSize = 120
 const first = ref(0)
 let expandedHistory = false
@@ -82,6 +53,19 @@ const options = ref<Options>({})
 const working = ref(false)
 const loaded = computed(() => !!lastSync.value && !loading.value && !error.value)
 const connected = computed(() => online(props.hostId))
+// 旧接入端未关联用量和步骤。仅当上报内容变化时才认定当前输出已校准，
+// 避免控制权、队列等无关的会话更新提前结束估算。
+const legacyReportedStep = ref<string>()
+watch(() => s.value?.usage, (next, prev) => {
+  if (!next || next.assistantTurn || s.value?.agent !== 'codex' || JSON.stringify(next) === JSON.stringify(prev)) return
+  const last = messages.value.at(-1)
+  legacyReportedStep.value = last?.assistantTurn || last?.id
+}, { flush: 'sync' })
+const liveOutput = computed(() => {
+  const current = s.value
+  if (current?.agent !== 'codex' || current.status !== 'running' || !connected.value || sequence.value < 0) return 0
+  return estimateStepOutput(messages.value, current.usage?.assistantTurn || legacyReportedStep.value)
+})
 const owns = computed(() => s.value && controls(s.value))
 const canManage = computed(() => !!owns.value && connected.value && loaded.value)
 const writable = computed(() => canManage.value && !s.value?.forkPending)
@@ -433,7 +417,10 @@ async function confirmRequest() {
           :title="partialTurns ? `用户 ${turnCount} 轮 · 已知助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮，旧版接入端或缓存可能缺少部分历史` : `用户 ${turnCount} 轮 · 助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮`"
           :aria-label="`用户 ${turnCount} 轮，${partialTurns ? '已知' : ''}助手 ${assistantTurns} 轮，总计 ${totalTurns} 轮`"
         >对话 {{ turnCount }}/{{ totalTurns }} 轮 · 助手 {{ assistantTurns }}</span>
-        <span v-if="s.usage?.total" class="grow" :title="usageTitle">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span><span v-if="tokenSpeed"> · {{ tokenSpeed }}</span></span>
+        <span v-if="liveOutput" class="grow" title="按本步可见文本估算，收到真实用量后自动校准。窗口占比仍以上次上报为准。">
+          <span class="live-output">本步输出约 {{ (liveOutput / 1000).toFixed(3) }}k</span><span v-if="usage?.lastContext"> · {{ usage.lastContext }}</span>
+        </span>
+        <span v-else-if="usage" class="grow" :title="usage.title">{{ usage.text }}</span>
         <span v-if="contextPercent != null" class="context-meter" :class="contextPercent >= 95 ? 'danger' : contextPercent >= 80 ? 'warning' : 'accent'"
           role="progressbar" aria-label="上下文窗口占比" :aria-valuenow="Math.min(100, Number(contextPercent.toFixed(1)))" :title="`当前上下文 Token / 上下文窗口：${contextPercent.toFixed(1)}%`">
           <i :style="{ width: Math.min(100, contextPercent) + '%' }" />

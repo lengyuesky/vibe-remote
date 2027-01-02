@@ -104,11 +104,23 @@ async function codex() {
       const total = params.input[0].text === '分支' ? 160000 : params.input[0].text === '主线' ? 190000 : 12352
       if (params.input[0].text === '主线') await delay(80)
       const outputTokens = params.input[0].text === '主线' ? 40 : 7
-      send({ method: 'thread/tokenUsage/updated', params: { threadId, tokenUsage: {
+      const tokenUsage = {
         last: { inputTokens: total - outputTokens, outputTokens, totalTokens: total },
         total: { inputTokens: (total - outputTokens) * 3, outputTokens: outputTokens * 3, totalTokens: total * 3 },
         modelContextWindow: 200000,
-      } } })
+      }
+      if (params.input[0].text === '下一轮' || params.input[0].text === '已修改') {
+        tokenUsage.modelContextWindow = 828000
+        tokenUsage.total = { inputTokens: 5494000, outputTokens: 58000, totalTokens: 5552000 }
+        if (params.input[0].text === '下一轮') delete tokenUsage.last
+        else tokenUsage.last = { inputTokens: 210000, outputTokens: 1000, totalTokens: 211000 }
+      }
+      send({ method: 'thread/tokenUsage/updated', params: { threadId, tokenUsage } })
+      if (params.input[0].text === '流式验证') {
+        // 让浏览器在回合仍运行时确认已被实数校准，而非等 idle 才隐藏估算。
+        const signal = AbortSignal.timeout(30000)
+        while (!existsSync(join(process.env.HOME, 'finish-usage'))) await delay(20, null, { signal })
+      }
       send({ method: 'turn/completed', params: { threadId, turn } })
     } else if (method === 'turn/steer') {
       assert.equal(params.expectedTurnId, turns[0].id)
@@ -212,7 +224,7 @@ async function test(web, env, step) {
   step('完成首轮后在手机布局复制，等待独立线程期间禁止输入')
   await send('起点', '原文')
   await turns(1, 2)
-  const usage = panel.getByText('输入 12k · 输出 0k · 合计 12k Token · 窗口 200k', { exact: true })
+  const usage = panel.locator('.usage .grow').filter({ hasText: '输入 12.345k · 输出 0.007k · 合计 12.352k Token · 窗口 200k' })
   await usage.waitFor()
   const meter = panel.getByRole('progressbar', { name: '上下文窗口占比' })
   assert.equal(await meter.getAttribute('aria-valuenow'), '6.2')
@@ -358,8 +370,13 @@ async function test(web, env, step) {
   await press(group)
   await panel.locator('.session-status.idle').waitFor()
   await turns(3, 7)
+  step('Codex 只上报线程累计时不占用当前窗口，不显示虚假满格和速度')
   await send('下一轮', '副本')
   await turns(4, 9)
+  const unknown = panel.getByText('当前上下文未知 · 窗口 828k', { exact: true })
+  await unknown.waitFor()
+  assert.match(await unknown.getAttribute('title'), /会话累计：输入 5,494,000 · 输出 58,000 · 合计 5,552,000 Token/)
+  assert.equal(await meter.count(), 0)
 
   step('轮内补充仅能保留历史编辑，取消不替换草稿')
   const edit = text => press(panel.locator('article.user').filter({ hasText: text }).getByRole('button', { name: '编辑', exact: true }))
@@ -393,6 +410,9 @@ async function test(web, env, step) {
   await send('已修改', '副本')
   await attachment.waitFor({ state: 'hidden' })
   await turns(3, 6)
+  step('收到有效当次用量后恢复上下文显示，进度按 211k / 828k 计算')
+  await panel.locator('.usage .grow').filter({ hasText: '输入 210k · 输出 1k · 合计 211k Token · 窗口 828k' }).waitFor()
+  assert.equal(await meter.getAttribute('aria-valuenow'), '25.5')
 
   step('会话栏一键新建沿用当前项目与上次只读沙箱，原标签草稿和轮数保持不变')
   await input.fill('副本草稿')
@@ -439,11 +459,23 @@ async function test(web, env, step) {
     getSelection().removeAllRanges()
     getSelection().addRange(range)
   })
+  step('流式生成时本步估算随输出增加，真实用量在回合结束前校准')
+  const live = panel.locator('.usage .live-output')
+  const firstEstimate = await live.innerText()
+  assert.match(firstEstimate, /^本步输出约 0\.\d{3}k$/)
+  assert.equal(await meter.getAttribute('aria-valuenow'), '25.5')
   writeFileSync(join(env.HOME, 'append-markdown'), '')
   await stream.locator('.prose strong').filter({ hasText: '新增文本' }).waitFor()
   assert(await prefix.evaluate(el => el.isConnected && getSelection().toString() === '选中的前文'))
+  assert(parseFloat((await live.innerText()).split(' ')[1]) > parseFloat(firstEstimate.split(' ')[1]))
+  assert.equal(await meter.getAttribute('aria-valuenow'), '25.5')
   writeFileSync(join(env.HOME, 'finish-markdown'), '')
   await stream.getByRole('link', { name: '文档' }).waitFor()
+  await usage.waitFor()
+  assert.equal(await live.count(), 0)
+  assert.equal(await meter.getAttribute('aria-valuenow'), '6.2')
+  writeFileSync(join(env.HOME, 'finish-usage'), '')
+  await panel.locator('.session-status.idle').waitFor()
   assert(await prefix.evaluate(el => el.isConnected && getSelection().toString() === '选中的前文'))
   assert.equal(await stream.locator('.prose em').count(), 0)
   await stream.getByText('<em>原样显示</em>').waitFor()
