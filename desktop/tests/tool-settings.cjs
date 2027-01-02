@@ -34,9 +34,10 @@ const fixture = `
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => window.copied.push(text) } })
   const codex = { id: 'codex', name: 'Codex', available: true, capabilities: ['chat'] }
   const claude = { id: 'claude', name: 'Claude Code', available: true, capabilities: ['chat'] }
+  const opencode = { id: 'opencode', name: 'OpenCode', available: true, capabilities: ['chat', 'terminal', 'approval'] }
   const pi = { id: 'pi', name: 'Pi', available: true, capabilities: ['chat', 'terminal'] }
   machines.local = { sessions: [], agents: [codex], projects: [{ path: '/test', trusted: true }] }
-  machines.other = { sessions: [], removedIds: new Set(), agents: [codex, claude, pi],
+  machines.other = { sessions: [], removedIds: new Set(), agents: [codex, claude, pi, opencode],
     projects: [{ name: 'Other project', path: '/other', trusted: true }] }
   const doc = { name: 'example.txt', file: 'example.txt', path: '/test/example.txt', project: '/test' }
   view.hostId = 'local'
@@ -74,6 +75,7 @@ const bridge = `
       title: '历史 ' + (i + 1), nativeId: 'record-' + (i + 1), cwd: '/test', agent: 'codex', updatedAt: 1,
     }))
     if (method === 'agent.models') {
+      if (args.agent === 'opencode') return { models: [{ model: 'local/chat', efforts: null }] }
       if (args.agent !== 'pi') return { models: [] }
       return {
         defaultModel: 'local/standard', defaultEffort: 'low',
@@ -558,6 +560,13 @@ async function run() {
     assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
     await permission.selectOption('on-request')
     await sandbox.selectOption('read-only')
+    await form.getByRole('button', { name: 'OpenCode', exact: true }).click()
+    await form.getByText(/批准只对本次操作生效/).waitFor()
+    assert.equal(await permission.count(), 0)
+    assert.equal(await sandbox.count(), 0)
+    await model.selectOption('local/chat')
+    await effort.selectOption('medium')
+    assert.equal(await summary.innerText(), '模型与权限 · local/chat · medium')
     await form.getByRole('button', { name: 'Pi', exact: true }).click()
     await warning.waitFor()
     assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')

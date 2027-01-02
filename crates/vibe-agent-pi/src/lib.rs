@@ -5,10 +5,9 @@ mod models;
 mod stream;
 
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 pub use models::{help, models, supports_rpc};
 use serde_json::{Value, json};
-use std::{io::Read, path::Path};
+use std::path::Path;
 use tokio::process::Command;
 use vibe_agent_api::*;
 
@@ -35,23 +34,9 @@ pub fn args(
 }
 
 fn prompt(input: Input) -> Result<Value> {
-    let mut message = input.text;
-    let mut images = vec![];
-    let mut remaining = 16 * 1024 * 1024;
-    for path in input.attachments {
-        if let Some(media) = image_type(&path) {
-            let mut bytes = vec![];
-            std::fs::File::open(&path)?
-                .take(remaining + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 <= remaining, "本轮图片总大小超过 16 MiB");
-            remaining -= bytes.len() as u64;
-            images.push(json!({"type":"image","data":STANDARD.encode(bytes),"mimeType":media}));
-        } else {
-            message.push_str(&format!("\n附件路径：{path}"));
-        }
-    }
-    Ok(json!({"type":"prompt", "id":input.id, "message":message, "images":images}))
+    let id = input.id.clone();
+    let (message, images) = prompt_parts(input)?;
+    Ok(json!({"type":"prompt", "id":id, "message":message, "images":images}))
 }
 
 pub struct Pi {

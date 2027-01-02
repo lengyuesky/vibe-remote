@@ -10,6 +10,8 @@ mod claude_fixture;
 #[cfg(unix)]
 #[path = "fixtures/codex.rs"]
 mod codex_fixture;
+#[path = "fixtures/opencode.rs"]
+mod opencode_fixture;
 #[path = "fixtures/pi.rs"]
 mod pi_fixture;
 

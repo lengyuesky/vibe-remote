@@ -209,10 +209,7 @@ impl Session {
         first: Option<Action>,
         fork: Option<String>,
     ) -> Result<()> {
-        ensure!(
-            matches!(self.agent.as_str(), "codex" | "claude" | "pi") && self.mode == "chat",
-            "当前 Agent 仅支持终端"
-        );
+        ensure!(self.mode == "chat", "当前 Agent 仅支持终端");
         ensure!(self.process.is_none(), "该会话已有进程");
         let cwd = ctx.workspace.trusted_dir(&self.cwd)?;
         let program = ctx
@@ -232,6 +229,7 @@ impl Session {
             "codex" => Box::new(Codex::new(launch.clone())),
             "claude" => Box::new(Claude::new(&launch, self.claude_fork.clone())),
             "pi" => Box::new(Pi::new(&launch)),
+            "opencode" => Box::new(vibe_agent_opencode::OpenCode::new(&launch)),
             _ => bail!("未安装此适配器"),
         };
         let mut command = adapter.start(&launch)?;
@@ -286,6 +284,16 @@ impl Session {
         let options = self.turn_options();
         let mut native_id = self.native_id.clone();
         match self.agent.as_str() {
+            "opencode" => {
+                if let Some(sid) = &native_id {
+                    ensure!(
+                        ctx.supports("opencode", "resume")
+                            && vibe_agent_opencode::history::valid_id(sid),
+                        "无法恢复此 OpenCode 原生会话"
+                    );
+                    args.extend(["--session".into(), sid.clone()]);
+                }
+            }
             "pi" if ctx.supports("pi", "resume") => {
                 args = vibe_agent_pi::args(&cwd, &options, native_id.as_deref(), false)?;
                 if native_id.is_none() {

@@ -293,7 +293,7 @@ impl Manager {
         };
         // 未信任项目只能查询用户级配置，不能在项目目录启动 CLI。
         match agent {
-            "codex" | "pi" => {
+            "codex" | "pi" | "opencode" => {
                 let temp;
                 let dir = match cwd.as_deref() {
                     Some(dir) => dir,
@@ -302,10 +302,10 @@ impl Manager {
                         temp.path()
                     }
                 };
-                if agent == "pi" {
-                    vibe_agent_pi::models(&program, dir, str_at(params, "model")).await
-                } else {
-                    vibe_agent_codex::models(&program, dir).await
+                match agent {
+                    "pi" => vibe_agent_pi::models(&program, dir, str_at(params, "model")).await,
+                    "opencode" => vibe_agent_opencode::models(&program, dir).await,
+                    _ => vibe_agent_codex::models(&program, dir).await,
                 }
             }
             "claude" => vibe_agent_claude::models(&program, cwd.as_deref()).await,

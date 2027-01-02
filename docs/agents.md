@@ -37,6 +37,15 @@
 - **续聊与复制**　Pi 无法可靠报告其他进程是否还在写入同一会话。**续聊或复制前，请先退出使用这条记录的其他 Pi 进程。** 接入端核对完整会话 ID 和工作目录，用 `--session` 指定原文件。支持 `--fork` 的版本可从已保存的记录创建独立副本。
 - **切换终端**　已有记录通过 `--session` 恢复。支持恢复的新建终端通过 `--session-id` 指定会话 ID。请先完成一轮对话并确认 Pi 已保存记录，再结束终端切回聊天。
 
+### OpenCode
+
+先用运行接入端的系统用户确认 `opencode` 能正常对话。更新接入端和工作台后，在「偏好设置 → 智能体」点「重新检测」，再到「新建会话」选择 OpenCode。接入端优先从 PATH 查找，也会检查 `~/.opencode/bin`。无法完成 ACP 握手的版本只提供原生终端。
+
+- **聊天与权限**　每个聊天独占一个 `opencode acp` 进程，使用标准输入输出，不需要在主机暴露服务端口。支持流式文本、思考过程、工具调用、停止、排队和原生声明的图片输入。工具是否请求审批由 OpenCode 决定。网页只接受单次授权，不会传入 `--auto` 或选择始终允许。未提供单次允许选项的请求会被拒绝。
+- **模型**　模型列表来自 `opencode models`，也可手动输入 `服务商/模型 ID`。在空闲时修改选项，下一次发送前通过 ACP 应用。思考强度需要对应模型和 ACP 版本支持。不指定选项时新聊天使用本机配置，续聊沿用原生记录，未必会重置为全局默认值。
+- **历史与续聊**　只读查询本机 SQLite 里的顶层、未归档会话。默认文件为 `~/.local/share/opencode/opencode.db`，支持 `XDG_DATA_HOME` 和 `OPENCODE_DB`。可在「主机管理」关闭「发现 OpenCode 历史」。恢复前核对会话 ID 和工作目录，拒绝数据库中标记为忙的记录。并非所有版本都能报告跨进程占用，**续聊或复制前请先退出使用同一会话的其他进程**。复制需要 ACP 声明 `session/fork`。
+- **切换终端**　已有原生 ID 的聊天通过 `opencode --session` 恢复，结束终端后可切回聊天。直接新建终端时 ID 由 OpenCode 分配，完成首轮对话后从「原生会话历史」选择记录继续。
+
 ## 状态和容量
 
 - 每次接管或释放控制权都会更新 `epoch`。断开连接时只收回控制权，原生进程与审批按 CLI 的取消和超时规则继续。接入端重启时会清除旧审批、进程和控制权，将仍在执行或有排队消息的记录标为中断。原有队列保留供用户核对。
@@ -81,15 +90,15 @@ type History = {
   nativeId: string, agent: string, title: string, cwd: string,
   updatedAt: number, active: boolean, sessionId?: string, attachable?: boolean
 }
-type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,claudeHistory:boolean,piHistory?:boolean}
+type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,claudeHistory:boolean,piHistory?:boolean,opencodeHistory?:boolean}
 ~~~
 
 ## 方法
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、pi、shell 或主机登记的名称 |
-| agent.models | {agent,cwd?} | ModelCatalog，支持 codex、claude 和 pi。传入的 cwd 必须是已信任目录 |
+| agent.list | {refresh?:boolean} | Agent[]，agent 为 codex、claude、pi、opencode、shell 或主机登记的名称 |
+| agent.models | {agent,cwd?} | ModelCatalog，支持 codex、claude、pi 和 opencode。传入的 cwd 必须是已信任目录 |
 | agent.settings | {} | Settings |
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
@@ -117,11 +126,11 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | history.attach | {agent,nativeId} | Session，仅 attachable 的原生活跃后台会话 |
 | history.delete | {agent,nativeId,confirm:true} | {ok:true}，仅支持明确可删除的非活跃原生历史 |
 
-Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。Pi 的 permission 和 sandbox 必须省略或留空。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
+Claude 权限模式支持 manual、plan、acceptEdits。Codex permission 可选 on-request、untrusted，sandbox 可选 read-only、workspace-write。Pi 和 OpenCode 的 permission 和 sandbox 必须省略或留空。空值表示继承原生设置。通用终端与 shell 仅支持 terminal 模式。
 
 `agent.models` 由主机按需查询，不传目录时只查询用户级配置。Codex 合并 `config/read` 中的当前模型、同一服务商的配置档案与 `model/list` 返回的可见模型。Claude Code 用独立的非持久进程读取 `initialize` 和 `get_settings` 返回的模型。Pi 通过独立的离线 RPC 进程读取可用模型和当前模型的思考强度选项，查询时禁用扩展、MCP 和会话保存。模型列表只返回模型名、强度选项和默认值。`efforts` 为 null 表示 CLI 未报告支持范围，空数组表示该模型不支持调节强度。
 
-已有原生记录可能沿用上一轮参数。清空显式选项时，接入端按需读取本机默认值用于续聊。如果无法确定需要恢复的值，保留原设置并提示手动选择。更改权限、沙箱、Claude Code 或 Pi 的会话选项前，需要等当前任务、后台任务和队列全部结束。
+已有原生记录可能沿用上一轮参数。除上述 OpenCode 行为外，清空显式选项时，接入端按需读取本机默认值用于续聊。如果无法确定需要恢复的值，保留原设置并提示手动选择。更改权限、沙箱、Claude Code、Pi 或 OpenCode 的会话选项前，需要等当前任务、后台任务和队列全部结束。
 
 ## 广播事件
 

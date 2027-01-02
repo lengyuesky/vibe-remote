@@ -10,7 +10,7 @@ import AgentStatus from './AgentStatus.vue'
 import UpdatePanel from './UpdatePanel.vue'
 
 const props = defineProps<{ id: string; management?: boolean }>()
-const defaults: Settings = { idleMinutes: 30, maxParallel: 8, codexHistory: true, claudeHistory: true, piHistory: true }
+const defaults: Settings = { idleMinutes: 30, maxParallel: 8, codexHistory: true, claudeHistory: true, piHistory: true, opencodeHistory: true }
 const keys = Object.keys(defaults) as (keyof Settings)[]
 const info = ref<HostInfo>()
 const base = ref<Settings>()
@@ -94,6 +94,7 @@ watch(() => online(props.id), ready => { if (ready) load() }, { immediate: true 
           <label class="check"><input type="checkbox" v-model="settings.codexHistory" />发现 Codex 历史</label>
           <label class="check"><input type="checkbox" v-model="settings.claudeHistory" />发现 Claude 历史</label>
           <label class="check" v-if="base?.piHistory !== undefined"><input type="checkbox" v-model="settings.piHistory" />发现 Pi 历史</label>
+          <label class="check" v-if="base?.opencodeHistory !== undefined"><input type="checkbox" v-model="settings.opencodeHistory" />发现 OpenCode 历史</label>
         </div>
         <p class="small muted">仅在授权目录内查找历史。关闭后保留原生记录和已导入的会话。</p>
         <div v-if="state.admin" class="row spread wrap">

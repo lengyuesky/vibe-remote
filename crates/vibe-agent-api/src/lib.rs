@@ -62,6 +62,18 @@ fn valid_model(model: &str) -> bool {
     model.len() <= 250 && !model.starts_with('-') && !model.contains(char::is_control)
 }
 
+pub fn opencode_model(name: &str) -> bool {
+    valid_model(name)
+        && !name.contains(char::is_whitespace)
+        && name.split_once('/').is_some_and(|(provider, model)| {
+            !provider.is_empty()
+                && !model.is_empty()
+                && provider
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+}
+
 impl ModelCatalog {
     pub fn add(&mut self, model: &str, efforts: Option<Vec<String>>) {
         let model = model.trim();
@@ -107,6 +119,10 @@ impl Options {
                     | "persistent"
             ),
             "claude" => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
+            "opencode" => matches!(
+                effort,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
             "pi" => matches!(
                 effort,
                 "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -142,6 +158,16 @@ impl Options {
                         "" | "manual" | "plan" | "acceptEdits"
                     ),
                     "不支持的 Claude Code 权限模式"
+                );
+            }
+            "opencode" => {
+                ensure!(
+                    self.permission.is_empty() && self.sandbox.is_empty(),
+                    "OpenCode 沿用本机工具权限，无法指定审批模式或沙箱"
+                );
+                ensure!(
+                    self.model.is_empty() || opencode_model(&self.model),
+                    "OpenCode 模型名应为 服务商/模型 ID"
                 );
             }
             "pi" => ensure!(
@@ -187,6 +213,30 @@ pub struct Input {
     pub id: String,
     pub text: String,
     pub attachments: Vec<String>,
+}
+
+/// Pi RPC 与 ACP 使用相同的图片块。读取时再次限制总量，防止排队期间文件变大。
+pub fn prompt_parts(input: Input) -> Result<(String, Vec<Value>)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use std::io::Read;
+    let mut message = input.text;
+    let mut images = vec![];
+    let mut remaining = 16 * 1024 * 1024;
+    for path in input.attachments {
+        if let Some(media) = image_type(&path) {
+            let mut bytes = vec![];
+            std::fs::File::open(&path)?
+                .take(remaining + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= remaining, "本轮图片总大小超过 16 MiB");
+            remaining -= bytes.len() as u64;
+            images.push(json!({"type":"image","data":STANDARD.encode(bytes),"mimeType":media}));
+        } else {
+            message.push_str(&format!("\n附件路径：{path}"));
+        }
+    }
+    Ok((message, images))
 }
 
 pub fn image_type(path: &str) -> Option<&'static str> {

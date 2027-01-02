@@ -6,6 +6,7 @@ use uuid::Uuid;
 use vibe_agent_api::{History, Message, Options, now};
 use vibe_agent_claude::history as claude;
 use vibe_agent_codex::history as codex;
+use vibe_agent_opencode::history as opencode;
 use vibe_agent_pi::history as pi;
 
 // Pi 的自定义 ID 只在项目内唯一，且不含冒号。兼容原有的两列隐藏记录。
@@ -19,10 +20,10 @@ pub(super) fn index_id<'a>(agent: &str, cwd: &str, id: &'a str) -> std::borrow::
 
 fn authorized(ctx: &Context, entry: &History) -> bool {
     ctx.settings.enabled(&entry.agent)
-        && (if entry.agent == "pi" {
-            pi::valid_id(&entry.native_id)
-        } else {
-            Uuid::parse_str(&entry.native_id).is_ok()
+        && (match entry.agent.as_str() {
+            "pi" => pi::valid_id(&entry.native_id),
+            "opencode" => opencode::valid_id(&entry.native_id),
+            _ => Uuid::parse_str(&entry.native_id).is_ok(),
         })
         && ctx
             .workspace
@@ -86,16 +87,25 @@ impl Manager {
                 Ok(Vec::new())
             }
         };
-        let (codex_result, claude_result, pi_result) =
-            tokio::join!(codex_list, claude_list, pi_list);
+        let opencode_list = async {
+            if settings.opencode_history && agent.is_none_or(|a| a == "opencode") {
+                opencode::list(roots.clone(), lookup.map(str::to_owned)).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (codex_result, claude_result, pi_result, opencode_result) =
+            tokio::join!(codex_list, claude_list, pi_list, opencode_list);
         let mut rows = match agent {
             Some("codex") => codex_result?,
             Some("claude") => claude_result?,
             Some("pi") => pi_result?,
+            Some("opencode") => opencode_result?,
             None => {
                 let mut rows = codex_result.unwrap_or_default();
                 rows.extend(claude_result.unwrap_or_default());
                 rows.extend(pi_result.unwrap_or_default());
+                rows.extend(opencode_result.unwrap_or_default());
                 rows
             }
             _ => bail!("未知的原生历史来源"),
@@ -256,6 +266,7 @@ impl Manager {
         };
         let (messages, busy) = match agent.as_str() {
             "codex" => codex::read(&program, &id, &cwd).await?,
+            "opencode" => opencode::read(cwd.clone(), id.clone()).await?,
             "pi" => {
                 let dir = cwd.clone();
                 let native = id.clone();
@@ -290,7 +301,7 @@ impl Manager {
             "会话状态已变化，请刷新"
         );
         let tx = ctx.db.transaction()?;
-        if !messages.is_empty() || agent == "pi" {
+        if !messages.is_empty() || matches!(agent.as_str(), "pi" | "opencode") {
             tx.execute("DELETE FROM messages WHERE session_id=?1", [sid])?;
             for message in messages {
                 session.record(&tx, &message)?;
@@ -354,6 +365,7 @@ impl Manager {
         let busy = match agent.as_str() {
             "claude" => claude::state(&claude::active(&program, Some(&cwd)).await?, &id).is_some(),
             "codex" => codex::active(&program, &id, &cwd).await?,
+            "opencode" => opencode::active(cwd, id).await?,
             "pi" => {
                 // Pi 没有可查询的跨进程占用状态。至少确认可恢复到原目录的唯一文件。
                 tokio::task::spawn_blocking(move || pi::session_file(Path::new(&cwd), &id))
@@ -373,6 +385,7 @@ impl Manager {
 async fn read(entry: &History, program: &str) -> Result<(Vec<Message>, bool)> {
     match entry.agent.as_str() {
         "codex" => codex::read(program, &entry.native_id, &entry.cwd).await,
+        "opencode" => opencode::read(entry.cwd.clone(), entry.native_id.clone()).await,
         "pi" => {
             let entry = entry.clone();
             let path = entry.file.context("缺少 Pi 会话路径")?;

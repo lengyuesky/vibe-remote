@@ -17,6 +17,20 @@ pub fn programs(shell: bool, mut custom: BTreeMap<String, String>) -> BTreeMap<S
         .entry("claude".into())
         .or_insert_with(|| "claude".into());
     custom.entry("pi".into()).or_insert_with(|| "pi".into());
+    custom.entry("opencode".into()).or_insert_with(|| {
+        // 官方安装脚本的默认位置不一定在服务进程的 PATH 中。
+        if !executable("opencode")
+            && let Some(home) = env::home_dir()
+        {
+            let file = home
+                .join(".opencode/bin")
+                .join(format!("opencode{}", env::consts::EXE_SUFFIX));
+            if file.is_file() {
+                return file.to_string_lossy().into_owned();
+            }
+        }
+        "opencode".into()
+    });
     if shell {
         custom.entry("shell".into()).or_insert_with(|| {
             if cfg!(windows) {
@@ -133,10 +147,11 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
         "codex" => "Codex",
         "claude" => "Claude Code",
         "pi" => "Pi",
+        "opencode" => "OpenCode",
         "shell" => "Shell",
         other => other,
     };
-    let builtin = matches!(id, "codex" | "claude" | "pi");
+    let builtin = matches!(id, "codex" | "claude" | "pi" | "opencode");
     let (version, help) = if id == "pi" {
         let (version, help) = tokio::join!(
             probe_cli(program, "--version", None),
@@ -173,6 +188,12 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
         caps.push("terminal");
         let help = help.as_deref().unwrap_or_default();
         match id {
+            "opencode" if help.contains("acp") && help.contains("--session") => {
+                if let Ok(verified) = vibe_agent_opencode::capabilities(program).await {
+                    level = 2;
+                    caps.extend(verified);
+                }
+            }
             "pi" if vibe_agent_pi::supports_rpc(help) => {
                 level = 2;
                 caps.extend([
@@ -218,6 +239,9 @@ async fn detect(id: &str, program: &str, previous: Option<Value>) -> Value {
     let mut info = json!({"id":id,"name":name,"version":version,"available":available,"level":level,"capabilities":caps});
     if !available {
         info["error"] = json!("当前主机找不到此程序，请检查安装和 PATH");
+    } else if id == "opencode" && level == 1 {
+        info["error"] =
+            json!("未能确认 OpenCode 的 ACP 和会话接口，请更新 OpenCode 或使用原生终端");
     } else if id == "pi" && level == 1 {
         info["error"] = json!("未能确认 Pi 的 RPC 和会话接口，请更新 Pi 或使用原生终端");
     } else if builtin && level == 1 {
@@ -243,8 +267,10 @@ pub async fn all(programs: BTreeMap<String, String>, previous: Vec<Value>) -> Ve
     agents.sort_by_key(|v| match v["id"].as_str() {
         Some("codex") => 0,
         Some("claude") => 1,
-        Some("shell") => 3,
-        _ => 2,
+        Some("pi") => 2,
+        Some("opencode") => 3,
+        Some("shell") => 5,
+        _ => 4,
     });
     agents
 }

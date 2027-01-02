@@ -64,6 +64,8 @@ Linux 容器构建环境为 Debian 12，使用 glibc。两个 Rust 程序的 `--
 | `--shell` | 开启普通终端，默认关闭 |
 | `--program mycli=/opt/tools/mycli` | 注册其他原生交互程序，可重复 |
 
+`opencode` 是内置智能体名称。重新配对或配置时无需再指定 `--program opencode=...`。请确保接入端能通过 PATH 或 `~/.opencode/bin` 找到原版 CLI。详见 [OpenCode 接入说明](agents.md#opencode)。
+
 从 v0.4.0 起，`pi` 是内置智能体名称。若旧版配对或配置命令中有 `--program pi=...`，重新执行时请移除此参数，确保接入端能在 PATH 中找到 Pi。Windows 桌面版查找的是 `pi.exe`。若原来登记的是其他程序，请改用其他名称。详见 [Pi 接入说明](agents.md#pi)。
 
 核对接入端输出的主机指纹与网页显示完全一致，再确认配对。此时进程已开始运行。后续启动用 `vibe-client run`，`vibe-client status` 查看绑定，调整权限用 `vibe-client configure`。配置命令会重设整组目录、普通终端开关和额外程序，需要先停止当前进程。后台启动时检查网页「设备管理」中检测到的 CLI。图形登录的 PATH、证书信任和环境变量可能与交互式终端不同。
@@ -126,7 +128,7 @@ docker compose logs vibe-server
 
 - `VIBE_PORT=9000` 将本机访问地址改为 `http://127.0.0.1:9000`。使用反向代理时同步修改上游端口。
 - `VIBE_ORIGIN=https://vibe.example.com` 指定浏览器访问的外部站点。请在首次初始化前设置。
-- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.4.4` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
+- `VIBE_IMAGE=ghcr.io/lengyuesky/vibe-remote:v0.4.5` 将镜像固定在指定版本。升级时修改版本号，恢复跟随 `latest` 时移除此项。
 - `VIBE_PUSH_CONTACT=mailto:admin@example.com` 指定 Web Push 的运营者联系方式。
 
 更新发布镜像时，在部署目录执行 `docker compose up -d --pull always`。Web Push、升级等出站连接使用容器内的 CA 证书。
@@ -269,7 +271,7 @@ docker compose -p vibe-restore up -d --pull never
 1. 结束托管任务和终端，关闭订阅，以管理员身份打开「设备管理」，撤销待移除的主机或浏览器。按需保存备份，退出桌面版。
 2. Linux 执行 `systemctl --user disable --now vibe-client.service`，删除安装的单元并 `systemctl --user daemon-reload`。macOS 执行 `launchctl bootout "gui/$(id -u)/local.vibe-remote.client"`，删除对应 LaunchAgent。Windows 执行 `.\deploy\windows\login-task.ps1 -Role client -Remove`，若安装时有 `-Directory` 则沿用。服务端按本机安装的角色同样处理。
 3. 删除安装的程序、专属环境文件及确定要清除的 Vibe Remote 数据目录。对于 Docker，核对项目名和卷后，若明确需要永久删除该项目数据，再用 `docker compose down --volumes`。清理本机实际使用的镜像标签。
-4. 浏览器卸载主屏幕应用，按需清除该站点的数据和通知权限。保留项目目录、工作树、官方 CLI、其登录与配置，按已安装的程序在原终端运行 `codex --version`、`claude --version` 或 `pi --version` 复核原有环境。
+4. 浏览器卸载主屏幕应用，按需清除该站点的数据和通知权限。保留项目目录、工作树、官方 CLI、其登录与配置，按已安装的程序在原终端运行 `codex --version`、`claude --version`、`pi --version` 或 `opencode --version` 复核原有环境。
 
 ## 从源码构建
 
@@ -300,6 +302,15 @@ Dockerfile 使用预构建的 `web/dist`，默认生成构建节点架构的 Lin
 默认的 `runtime` 从 `scratch` 构建，保留服务端、Debian 运行库、DNS 配置、CA 证书和备份所需的 GNU tar，不含 Shell 和包管理器。请在宿主机检查 `/healthz`，不要依赖 `docker exec … sh`。需要 Shell 排查时，可用 `docker buildx build --target runtime-debian --load -t vibe-server:debian .` 构建原 Debian 版，启动参数、端口和卷路径相同。
 
 在源码根目录执行 `bash scripts/test-server-image.sh vibe-server:local`，用临时端口和匿名卷验证只读运行、内嵌网页、备份及恢复后启动。更新系统库或 CA 时，用 `docker buildx build --pull --load -t vibe-server:local .` 刷新基础镜像并重新构建。精简镜像的 `/usr/share/doc/runtime-packages` 记录 Debian 包和对应源包版本，版权声明与许可文本分别在 `/usr/share/doc/` 和 `/usr/share/common-licenses/`。
+
+### 验证 OpenCode 接入
+
+第一条命令不需要安装 CLI。第二条使用原版 OpenCode（已验证 2.7.0）、独立的临时用户目录和本机环回模型，检查能力检测、模型选择、排队、拒绝审批、空闲回收后续聊、复制、终端往返和历史导入。
+
+~~~sh
+cargo test --locked -p vibe-agent-opencode
+cargo test --locked -p vibe-agent --test sessions -- --ignored --exact opencode_fixture::real_opencode_chat --nocapture
+~~~
 
 ### 验证 Pi 接入
 

@@ -20,17 +20,17 @@ import ToolSettings from './ToolSettings.vue'
 import ConnectionSettings from './ConnectionSettings.vue'
 
 const pages = [
-  ['general', '通用', SlidersHorizontal, '启动页面 默认智能体 Agent Codex Claude Pi 关闭确认 同步 跨设备'],
+  ['general', '通用', SlidersHorizontal, '启动页面 默认智能体 Agent Codex Claude Pi OpenCode 关闭确认 同步 跨设备'],
   ['appearance', '外观', Palette, '主题 字体 字号 缩放 界面密度 紧凑 减少动画 深色 浅色 布局'],
   ['chat', '对话', MessagesSquare, '发送 Enter 换行 自动滚动 思考过程 工具调用 折叠'],
-  ['agents', '智能体', Bot, 'Agent Codex Claude Code Pi 能力 版本 安装状态'],
+  ['agents', '智能体', Bot, 'Agent Codex Claude Code Pi OpenCode 能力 版本 安装状态'],
   ['terminal', '终端', SquareTerminal, '字体 字号 光标 闪烁 滚动缓冲区 复制 粘贴'],
   ['editor', '编辑器', CodeXml, '字号 自动换行 缩进 行号'],
   ['git', 'Git', GitBranch, '变更 差异 对比 刷新 暂存 确认'],
   ['notifications', '通知', Bell, '推送 提醒 声音 静音 免打扰 等待审批 等待回答 任务完成 任务失败 主机离线'],
   ['shortcuts', '快捷键', Keyboard, Object.values(bindings).join(' ')],
   ['account', '账号与安全', ShieldCheck, '修改用户名 改名 修改密码 双重验证 验证器 登录设备 退出登录'],
-  ['hosts', '主机管理', Laptop, '连接状态 并发 并行 空闲回收 历史发现 Codex Claude Code Pi 接入端 客户端更新 检查更新 安装并重启'],
+  ['hosts', '主机管理', Laptop, '连接状态 并发 并行 空闲回收 历史发现 Codex Claude Code Pi OpenCode 接入端 客户端更新 检查更新 安装并重启'],
   ['system', '系统管理', Server, '站点名称 欢迎语 系统公告 有效期 配对码 授权策略 账号管理 创建 停用 恢复 重置密码 强制退出 部署信息 自动检查更新'],
   ['storage', '存储与数据', Database, '导入 导出 偏好 清理 离线缓存'],
   ['advanced', '高级', Radio, '连接诊断 运行信息 延迟'],

@@ -24,6 +24,7 @@ const levels: Record<string, string> = {
 const fallbackEfforts: Record<string, string[]> = {
   codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  opencode: ['low', 'medium', 'high'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
 }
 
@@ -87,19 +88,20 @@ watch(() => entry.value?.efforts, available => {
         </button>
       </div>
       <select class="control" aria-label="模型" v-model="choice">
-        <option value="">本机默认{{ catalog?.defaultModel ? ' · ' + catalog.defaultModel : '' }}</option>
+        <option value="">{{ agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ catalog?.defaultModel ? ' · ' + catalog.defaultModel : '' }}</option>
         <option v-for="name in models" :key="name" :value="name">{{ name }}</option>
         <option value="-">手动填写…</option>
       </select>
-      <input v-if="manual" v-model.trim="options.model" aria-label="模型名称" class="control" placeholder="输入模型 ID，留空沿用本机默认" maxlength="250" spellcheck="false" />
+      <input v-if="manual" v-model.trim="options.model" aria-label="模型名称" class="control" :placeholder="agent === 'opencode' ? '服务商/模型 ID' : '输入模型 ID，留空沿用本机默认'" maxlength="250" spellcheck="false" />
       <p v-if="error" class="small warning" role="status">{{ error }}。可手动填写模型 ID。</p>
       <p v-else-if="!cwd" class="small muted">项目信任前只读取用户级模型配置。</p>
     </div>
     <label class="field model">思考强度
       <select class="control" aria-label="思考强度" v-model="options.effort" :disabled="!efforts.length" @change="resetEffort = false">
-        <option :value="undefined">{{ !efforts.length ? '此模型不支持调整' : defaultEffort ? '本机默认 · ' + defaultEffort : '沿用本机默认' }}</option>
+        <option :value="undefined">{{ !efforts.length ? '此模型不支持调整' : defaultEffort ? '本机默认 · ' + defaultEffort : agent === 'opencode' ? '沿用 OpenCode 设置' : '沿用本机默认' }}</option>
         <option v-for="e in efforts" :key="e" :value="e">{{ levels[e] ? levels[e] + ' · ' + e : e }}</option>
       </select>
+      <span v-if="agent === 'opencode'" class="small muted">可用强度由模型和 ACP 版本决定。留空时沿用原生会话设置。</span>
       <span v-if="resetEffort" class="small muted" role="status">此模型不支持原来的强度，已恢复默认。</span>
     </label>
     <label v-if="agent === 'codex' || agent === 'claude'" class="field">权限模式

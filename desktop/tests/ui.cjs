@@ -24,7 +24,7 @@ module.exports = async function testUI(browser, status, step) {
       const main = document.querySelector('main')
       const scroll = document.querySelector('.scroll')
       const tools = [...document.querySelectorAll('.tool')]
-      return tools.length === 3 && tools.every(tool => tool.scrollHeight <= tool.clientHeight && tool.scrollWidth <= tool.clientWidth) &&
+      return tools.length === 4 && tools.every(tool => tool.scrollHeight <= tool.clientHeight && tool.scrollWidth <= tool.clientWidth) &&
         main.clientHeight <= innerHeight && scroll.scrollWidth === scroll.clientWidth &&
         document.documentElement.scrollWidth === innerWidth && document.querySelector('.brand img').naturalWidth > 0
     }), '窗口内容或图标异常')
@@ -40,7 +40,7 @@ module.exports = async function testUI(browser, status, step) {
   await page.addInitScript(({ command, version }) => {
     let state = {
       phase: 'unpaired', version, config: null, hostname: '开发主机', history: [],
-      tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }, { name: 'pi', path: '/tools/pi' }],
+      tools: [{ name: 'codex', path: '/tools/codex' }, { name: 'claude', path: '' }, { name: 'pi', path: '/tools/pi' }, { name: 'opencode', path: '/tools/opencode' }],
       error: '', working: false, activeTasks: false, idleChats: 0, activityReason: '', tray: true, since: 0, retryAt: 0,
       update: { auto: true, checking: false, installing: false, ready: false, pending: false, version: '', error: '', checkedAt: 0 },
     }
@@ -70,8 +70,9 @@ module.exports = async function testUI(browser, status, step) {
   await page.emulateMedia({ colorScheme: 'light' })
   await page.goto('https://desktop.invalid/index.html')
   await ui('pair-command').waitFor()
-  assert.deepEqual(await page.locator('.tool .grow').allTextContents(), ['Codex', 'Claude Code', 'Pi'])
+  assert.deepEqual(await page.locator('.tool .grow').allTextContents(), ['Codex', 'Claude Code', 'Pi', 'OpenCode'])
   await page.locator('.tool[title="/tools/pi"] .found').waitFor()
+  await page.locator('.tool[title="/tools/opencode"] .found').waitFor()
   const iconColor = agent => page.locator('.tool .agent-icon.' + agent).evaluate(el => getComputedStyle(el).color)
   assert.equal(await iconColor('claude'), 'rgb(210, 116, 79)')
   assert.equal(await iconColor('codex'), 'rgb(36, 88, 204)')

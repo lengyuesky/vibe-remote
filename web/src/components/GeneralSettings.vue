@@ -56,7 +56,7 @@ function record(event: KeyboardEvent, key: Binding) {
         <div class="row spread"><strong>新建会话</strong><span class="chip">当前账号</span></div>
         <label class="field">默认选择的智能体
           <select class="control" v-model="prefs.defaultAgent">
-            <option value="auto">上次使用的智能体（不可用时自动选择）</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="pi">Pi</option>
+            <option value="auto">上次使用的智能体（不可用时自动选择）</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="pi">Pi</option><option value="opencode">OpenCode</option>
           </select>
         </label>
         <p class="muted small">此浏览器按主机和项目记住上次新建会话的配置。指定智能体后优先选择它；与上次相同时，会预填会话模式、模型、思考强度、权限和沙箱。</p>

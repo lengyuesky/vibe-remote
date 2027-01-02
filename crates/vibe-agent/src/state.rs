@@ -17,6 +17,7 @@ pub(crate) struct Settings {
     pub codex_history: bool,
     pub claude_history: bool,
     pub pi_history: bool,
+    pub opencode_history: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for Settings {
             codex_history: true,
             claude_history: true,
             pi_history: true,
+            opencode_history: true,
         }
     }
 }
@@ -35,6 +37,7 @@ impl Settings {
             "codex" => self.codex_history,
             "claude" => self.claude_history,
             "pi" => self.pi_history,
+            "opencode" => self.opencode_history,
             _ => false,
         }
     }
@@ -229,7 +232,7 @@ impl Session {
         } else if !self.approvals.is_empty() {
             "question"
         } else if self.fork_pending && self.native_id.is_some() {
-            // Codex 和 Pi 复制没有首轮输入，独立 ID 到达且审批处理完毕后即可续聊。
+            // 原生复制没有首轮输入，独立 ID 到达且审批处理完毕后即可续聊。
             self.fork_pending = false;
             "idle"
         } else {

@@ -157,7 +157,7 @@ impl Access {
         for item in self.programs {
             let (name, program) = item.split_once('=').context("额外程序应为 名称=路径")?;
             ensure!(
-                !matches!(name, "" | "codex" | "claude" | "pi" | "shell")
+                !matches!(name, "" | "codex" | "claude" | "pi" | "opencode" | "shell")
                     && name
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))

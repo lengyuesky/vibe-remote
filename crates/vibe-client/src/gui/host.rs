@@ -49,6 +49,7 @@ fn paths() -> Vec<PathBuf> {
         if let Some(home) = env::home_dir() {
             paths.push(home.join(".local/bin"));
             paths.push(home.join(".cargo/bin"));
+            paths.push(home.join(".opencode/bin"));
         }
         paths
             .extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
@@ -59,7 +60,7 @@ fn paths() -> Vec<PathBuf> {
 
 pub fn tools() -> Value {
     let paths = paths();
-    json!(["codex", "claude", "pi"].map(|name| {
+    json!(["codex", "claude", "pi", "opencode"].map(|name| {
         let file = format!("{name}{}", env::consts::EXE_SUFFIX);
         let path = paths.iter().map(|base| base.join(&file)).find(|p| {
             #[cfg(unix)]

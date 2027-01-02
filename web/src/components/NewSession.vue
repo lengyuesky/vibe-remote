@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { AlertTriangle, Check, FolderPlus, LoaderCircle, MessageSquare, ShieldCheck, SquareTerminal } from 'lucide-vue-next'
 import { activeHosts, machines, loadProjects } from '../catalog'
 import { createProjectSession, openSession, presetKey, show, switchHost, view, type SessionPreset } from '../bench'
-import { piPermissions, type Options, type Session } from '../groups'
+import { opencodePermissions, piPermissions, type Options, type Session } from '../groups'
 import { cache, cached, rpc, state } from '../bridge'
 import { errorText, prefs, report } from '../ui'
 import AgentIcon from './AgentIcon.vue'
@@ -114,6 +114,7 @@ async function submit() {
           <AgentOptions v-if="expanded" :key="agentId" :host-id="hostId" :agent="agentId" :cwd="project?.trusted ? path : undefined" v-model="options" />
         </details>
         <p v-if="agentId === 'pi'" class="note warning" role="status"><AlertTriangle />{{ piPermissions }}</p>
+        <p v-if="agentId === 'opencode' && mode === 'chat'" class="note" role="status">{{ opencodePermissions }}</p>
         <div class="note warning" v-if="project && !project.trusted">
           <ShieldCheck />
           <div>

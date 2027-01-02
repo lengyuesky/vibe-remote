@@ -5,7 +5,7 @@ import { rpc } from '../bridge'
 import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
 import { openSession, quickCreate, show, switchHost } from '../bench'
 import { basename, canChange, controls, copyText, date, prefs, report } from '../ui'
-import { agentNames, piPermissions, type Message, type Options, type Session } from '../groups'
+import { agentNames, opencodePermissions, piPermissions, type Message, type Options, type Session } from '../groups'
 import ToolGroup from './ToolGroup.vue'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
@@ -359,6 +359,7 @@ async function confirmRequest() {
     <div v-else-if="!trusted && !machine?.loading" class="note warning row spread">续聊前需要确认工作目录的信任状态<button class="btn small" :disabled="working" @click="ask('trust')">核对目录</button></div>
     <div v-else-if="s.claudeFork && !s.pid" class="note" role="status">已保留复制时的对话。首次发送会创建独立的 Claude Code 会话，此前请保留原生历史。</div>
     <div v-else-if="s.agent === 'pi' && s.mode === 'chat' && !s.pid" class="note warning" role="status">{{ piPermissions }}<span v-if="s.nativeId">续聊前请先退出使用该会话的其他 Pi 进程。</span></div>
+    <div v-else-if="s.agent === 'opencode' && s.mode === 'chat' && !s.pid && s.nativeId" class="note warning" role="status">续聊前请先退出使用同一会话的其他 OpenCode 进程。</div>
     <template v-if="s.mode === 'chat'">
       <div ref="scroller" class="messages" @scroll.passive="scrolled">
         <div ref="content" class="message-list">
@@ -468,6 +469,7 @@ async function confirmRequest() {
     <div class="stack">
       <AgentOptions :host-id="hostId" :agent="s.agent" :cwd="trusted ? s.cwd : undefined" v-model="options" :models="s.features?.models" :running="!canChange(s)" />
       <p v-if="s.agent === 'pi'" class="small warning">{{ piPermissions }}</p>
+      <p v-if="s.agent === 'opencode'" class="small muted">{{ opencodePermissions }}</p>
       <p v-if="needsRestart && (!canChange(s) || s.queue.length)" class="small warning">此更改需要重新加载原生会话，请等当前任务和队列结束后再保存。</p>
       <p v-else-if="needsRestart" class="small muted">更改后将释放当前进程，下一轮从原会话继续。仅影响此会话。</p>
       <p v-else class="small muted">仅影响此会话，从下一轮开始生效。</p>

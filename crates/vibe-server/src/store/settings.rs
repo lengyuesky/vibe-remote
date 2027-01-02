@@ -131,7 +131,10 @@ impl Policy {
 fn valid_preference(key: &str, value: &Value) -> bool {
     match key {
         "theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
-        "defaultAgent" => matches!(value.as_str(), Some("auto" | "codex" | "claude" | "pi")),
+        "defaultAgent" => matches!(
+            value.as_str(),
+            Some("auto" | "codex" | "claude" | "pi" | "opencode")
+        ),
         "gitDiff" => matches!(value.as_str(), Some("unified" | "split")),
         "gitRefresh" => matches!(value.as_str(), Some("auto" | "manual")),
         "editorIndent" => matches!(value.as_u64(), Some(1..=8)),

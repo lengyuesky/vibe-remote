@@ -1,6 +1,6 @@
 # Vibe Remote
 
-在浏览器里操作自己电脑上的 Codex、Claude Code 和 Pi。电脑上发起任务后可以关闭网页，用手机查看进度、处理审批请求，再回到电脑上核对 Git 差异。任务由开发主机持有。
+在浏览器里操作自己电脑上的 Codex、Claude Code、Pi 和 OpenCode。电脑上发起任务后可以关闭网页，用手机查看进度、处理审批请求，再回到电脑上核对 Git 差异。任务由开发主机持有。
 
 [下载接入端](https://github.com/lengyuesky/vibe-remote/releases/latest) · [服务端镜像](https://github.com/lengyuesky/vibe-remote/pkgs/container/vibe-remote) · [部署说明](docs/deployment.md)
 
@@ -23,7 +23,9 @@
 
 **从 v0.2.0 起，服务端和接入端使用协议 2，无法与 v0.1.5 及更早版本混用。** 升级请[先备份两端数据，同步更新服务端和接入端并刷新网页](docs/deployment.md#升级到协议-2)。管理员在电脑或手机上用同一账号完成双重验证，即可管理所有主机和浏览器。
 
-先在开发主机的当前终端确认要使用的 `codex`、`claude` 或 `pi` 能通过本机登录或已配置的模型服务完成对话。模型、认证、Skills、MCP 和 Hooks 由原版 CLI 加载。也可单独用 `--program 名称=绝对路径` 登记其他交互程序，在网页的原生终端中使用。
+先在开发主机的当前终端确认要使用的 `codex`、`claude`、`pi` 或 `opencode` 能通过本机登录或已配置的模型服务完成对话。模型、认证、Skills、MCP 和 Hooks 由原版 CLI 加载。也可单独用 `--program 名称=绝对路径` 登记其他交互程序，在网页的原生终端中使用。
+
+[OpenCode](docs/agents.md#opencode) 通过 `opencode acp` 提供聊天。先在主机确认能正常使用，再到「偏好设置 → 智能体」重新检测。工具权限沿用本机规则，网页批准仅对本次请求生效。
 
 **[Pi](docs/agents.md#pi) 按主机当前用户的权限执行命令和修改文件，默认不逐次请求审批。** 续聊前请先退出使用同一会话的其他 Pi 进程。
 
