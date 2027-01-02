@@ -15,7 +15,7 @@ pub(super) fn open(dir: &Path) -> Result<(App, Option<String>)> {
         deployment: json!({"origin":"https://test.invalid","listen":"127.0.0.1:8787","tls":false,"dataDir":dir}),
         store: Arc::new(Mutex::new(store)),
         push: Arc::new(Push::open(dir, "mailto:test@example.invalid".into())?),
-        updates: Updater::new(dir, "vibe-server", Default::default())?,
+        updates: Updater::new(dir, "vibe-server", crate::SERVER_VERSION, Default::default())?,
     };
     Ok((app, setup))
 }

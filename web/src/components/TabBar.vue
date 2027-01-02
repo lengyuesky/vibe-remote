@@ -103,8 +103,8 @@ function splitTab(tab: Tab) {
               <span class="ellipsis">{{ title(t) }}</span>
               <i v-if="touch && t.dirty" class="dot" />
             </button>
-            <button v-if="touch" class="icon" :aria-label="'标签操作 · ' + title(t)" title="标签操作" @click="menu = t"><Ellipsis /></button>
-            <button v-else class="icon x" aria-label="关闭标签" title="关闭标签" @click="close(t)"><i class="dot" v-if="t.dirty" /><X v-else /></button>
+            <button v-if="touch" class="icon tab-menu" :aria-label="'标签操作 · ' + title(t)" title="标签操作" @click="menu = t"><Ellipsis /></button>
+            <button class="icon x" :aria-label="'关闭标签 · ' + title(t)" title="关闭标签" @click="close(t)"><i class="dot" v-if="!touch && t.dirty" /><X v-else /></button>
           </div>
           <button v-if="!touch || !view.tabs.length" class="icon plus" title="新建会话" :disabled="!online(view.hostId)" @click="create()"><Plus /></button>
         </div>
@@ -125,6 +125,7 @@ function splitTab(tab: Tab) {
         <i v-if="t.dirty" class="dot" />
       </button>
       <button class="icon" :aria-label="'标签操作 · ' + title(t)" @click="showTabs = false; menu = t"><Ellipsis /></button>
+      <button class="icon x" :aria-label="'关闭标签 · ' + title(t)" title="关闭标签" @click="close(t)"><X /></button>
     </div>
   </Modal>
   <Modal v-if="menu" :title="title(menu)" :width="340" @close="menu = undefined">
@@ -163,15 +164,18 @@ function splitTab(tab: Tab) {
 .tab.focused { color: var(--accent); font-weight: 550; box-shadow: inset 0 -2px var(--accent); }
 .target { height: 100%; min-width: 0; font-size: 13px; cursor: pointer; flex: 1; text-align: left; }
 .x { width: 23px; height: 23px; border-radius: 6px; }
+.x:enabled:hover { color: var(--danger); }
 .x svg { width: 13px; height: 13px; }
 .tools { gap: 0; margin: 4px 5px; }
 .plus { margin: auto 5px; }
 .tab-entry [aria-current="true"] { background: var(--hover); color: var(--accent); }
 html[data-density=compact]:not([data-touch]) .tabs { height: 35px; }
 html[data-touch] .tabs { height: 46px; -webkit-touch-callout: none; user-select: none; }
-html[data-touch] .tab { min-width: 130px; padding-right: 0; }
+html[data-touch] .tab { min-width: 152px; max-width: 240px; gap: 2px; padding: 0 3px 0 11px; }
 html[data-touch] .target { font-size: 14px; }
 html[data-touch] .tools { flex: none; margin: 0 3px; }
 html[data-touch] .tabs .icon, html[data-touch] .tab-entry .icon { width: 44px; height: 44px; }
+html[data-touch] .tab .icon { width: 34px; height: 44px; }
+html[data-touch] .tab .x svg { width: 15px; height: 15px; }
 html[data-touch] .tab-actions .btn { min-height: 44px; }
 </style>

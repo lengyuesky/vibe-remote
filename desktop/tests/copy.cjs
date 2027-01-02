@@ -481,10 +481,10 @@ async function test(web, env, step) {
   await dialog.getByText(/共 5 轮/).waitFor()
   await press(dialog.getByText('取消'))
 
-  step('顶部会话栏可关闭当前会话标签，侧边栏可直接归档与恢复会话')
+  step('标签页标题栏可直接关闭当前会话标签，侧边栏可直接归档与恢复会话')
   await press(tabs.getByText('新会话', { exact: true }))
   await panel.locator('.empty h2').filter({ hasText: '新会话' }).waitFor()
-  await press(panel.getByRole('button', { name: '关闭会话', exact: true }))
+  await press(tabs.getByRole('button', { name: '关闭标签 · 新会话', exact: true }))
   await tabs.getByText('新会话', { exact: true }).waitFor({ state: 'hidden' })
   const projects = web.locator('.projects')
   const newSessionEntry = projects.locator('.entry > button.grow').filter({ hasText: '新会话' })
@@ -531,7 +531,7 @@ async function test(web, env, step) {
   for (let i = 0; i < extraCount; i++) {
     await press(panel.getByRole('button', { name: '在当前项目新建会话', exact: true }))
     await panel.locator('.empty h2').filter({ hasText: '新会话' }).waitFor()
-    await press(panel.getByRole('button', { name: '关闭会话', exact: true }))
+    await press(tabs.getByRole('button', { name: '关闭标签 · 新会话', exact: true }).first())
   }
   if (!await projects.isVisible()) await press(web.getByLabel('切换左栏'))
   assert.equal(await groupEntries.count(), 5)

@@ -160,7 +160,7 @@ async fn pairing_and_host_access_follow_verified_logins() -> Result<()> {
     let public = HeaderMap::new();
     let key = digest(token());
     let mut request = json!({
-        "name":"host", "key":key, "code":pair["code"], "version":VERSION,
+        "name":"host", "key":key, "code":pair["code"], "version":vibe_protocol::VERSION,
         "protocol":vibe_protocol::PROTOCOL
     });
     let enrolled = dispatch(&app, "enroll", &public, request.clone()).await?.0;

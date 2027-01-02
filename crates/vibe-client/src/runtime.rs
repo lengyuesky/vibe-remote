@@ -358,7 +358,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let config = test_config(root.path());
         let open = || {
-            let updates = Updater::new(data.path(), "vibe-client", Default::default())?;
+            let updates = Updater::new(data.path(), "vibe-client", env!("CARGO_PKG_VERSION"), Default::default())?;
             Runtime::new(data.path(), &config, Updates::Cli(updates))
         };
         let mkdir = |id: &str, name: &str| Command {

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vibe_protocol::{
-    AccessGrant, B64, Grant, VERSION, Wire, access_payload, db, digest, fingerprint, now,
+    AccessGrant, B64, Grant, Wire, access_payload, db, digest, fingerprint, now,
     save_private, token,
 };
 use zeroize::Zeroizing;
@@ -308,7 +308,7 @@ impl Store {
             "phase":if user.trusted{"ready"}else if user.admin_account{"twoFactorSetup"}else{"pending"},
             "admin":user.admin, "adminAccount":user.admin_account,
             "id":user.id, "username":user.username, "twoFactor":self.has_two_factor(&user.account_id)?,
-            "version":VERSION, "hosts":hosts, "browsers":browsers,
+            "version":crate::SERVER_VERSION, "hosts":hosts, "browsers":browsers,
         });
         self.account_state(user, &mut state)?;
         if let Value::Object(push) = crate::push::state(self, &user.id)? {

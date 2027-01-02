@@ -1,5 +1,5 @@
 //! Both programs consume the same operator-pinned signed release feed.
-use crate::{VERSION, check_url, digest, save_private, verify};
+use crate::{check_url, digest, save_private, verify};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 pub const DEFAULT_GITHUB_REPO: &str = "lengyuesky/vibe-remote";
 const DEFAULT_GITHUB_API: &str =
-    "https://api.github.com/repos/lengyuesky/vibe-remote/releases/latest";
+    "https://api.github.com/repos/lengyuesky/vibe-remote/releases";
 const DEFAULT_GITHUB_SOURCE: &str = "https://github.com/lengyuesky/vibe-remote/releases";
 
 #[derive(clap::Args, Default)]
@@ -37,6 +37,7 @@ struct Source {
     options: UpdateOptions,
     github_api: url::Url,
     program: &'static str,
+    current: &'static str,
     dir: PathBuf,
     docker: bool,
     installing: Mutex<()>,
@@ -61,9 +62,14 @@ struct GithubRelease {
 }
 
 impl Updater {
-    pub fn new(dir: &Path, program: &'static str, options: UpdateOptions) -> Result<Self> {
+    pub fn new(
+        dir: &Path,
+        program: &'static str,
+        current: &'static str,
+        options: UpdateOptions,
+    ) -> Result<Self> {
         let github_api = url::Url::parse(DEFAULT_GITHUB_API)?;
-        let source = Self::build(dir, program, options, github_api)?;
+        let source = Self::build(dir, program, current, options, github_api)?;
         let worker = source.clone();
         tokio::spawn(async move {
             loop {
@@ -85,6 +91,7 @@ impl Updater {
     fn build(
         dir: &Path,
         program: &'static str,
+        current: &'static str,
         options: UpdateOptions,
         github_api: url::Url,
     ) -> Result<Self> {
@@ -96,10 +103,11 @@ impl Updater {
             options,
             github_api,
             program,
+            current,
             dir: dir.into(),
             docker: std::env::var("VIBE_DOCKER").as_deref() == Ok("1"),
             client: reqwest::Client::builder()
-                .user_agent(concat!("vibe-remote/", env!("CARGO_PKG_VERSION")))
+                .user_agent(format!("vibe-remote/{current}"))
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(180))
                 .redirect(reqwest::redirect::Policy::none())
@@ -116,7 +124,7 @@ impl Updater {
     pub fn status(&self) -> Value {
         let s = &self.0;
         let mut report = json!({
-            "current": VERSION,
+            "current": s.current,
             "available": false,
             "docker": s.docker,
             "auto": s.dir.join("auto-check").exists(),
@@ -170,17 +178,25 @@ impl Updater {
             ensure!(bytes.len() + chunk.len() <= 1024 * 1024, "发布信息过大");
             bytes.extend_from_slice(&chunk);
         }
-        let meta: GithubRelease =
-            serde_json::from_slice(&bytes).context("GitHub 发布信息格式异常")?;
-        let version = meta
-            .tag_name
-            .strip_prefix('v')
-            .context("GitHub 发布标签格式异常")?;
-        let target = semver::Version::parse(version).context("GitHub 发布版本格式异常")?;
-        ensure!(
-            !meta.draft && !meta.prerelease && target.pre.is_empty() && target.build.is_empty(),
-            "仅支持稳定版更新检查"
-        );
+        let releases: Vec<GithubRelease> =
+            if let Ok(list) = serde_json::from_slice::<Vec<GithubRelease>>(&bytes) {
+                list
+            } else {
+                vec![serde_json::from_slice(&bytes).context("GitHub 发布信息格式异常")?]
+            };
+        let target = releases
+            .into_iter()
+            .filter(|meta| !meta.draft && !meta.prerelease)
+            .filter_map(|meta| {
+                let raw = meta
+                    .tag_name
+                    .strip_prefix("server-v")
+                    .or_else(|| meta.tag_name.strip_prefix('v'))?;
+                let parsed = semver::Version::parse(raw).ok()?;
+                (parsed.pre.is_empty() && parsed.build.is_empty()).then_some(parsed)
+            })
+            .max()
+            .context("未找到可用的稳定版服务端发布")?;
         Ok(target)
     }
 
@@ -196,7 +212,7 @@ impl Updater {
                 std::fs::remove_file(&flag)?;
             }
         }
-        let mut report = json!({"current":VERSION,"available":false,"docker":s.docker});
+        let mut report = json!({"current":s.current,"available":false,"docker":s.docker});
         if s.docker {
             report["command"] = json!("docker compose up -d --pull always");
         }
@@ -210,7 +226,7 @@ impl Updater {
                 report["source"] = json!(DEFAULT_GITHUB_SOURCE);
                 report["installable"] = json!(false);
                 let target = self.check_github().await?;
-                let available = target > semver::Version::parse(VERSION)?;
+                let available = target > semver::Version::parse(s.current)?;
                 report["version"] = json!(target.to_string());
                 report["available"] = json!(available);
                 if available && !s.docker {
@@ -240,7 +256,7 @@ impl Updater {
             r.program, r.os, r.arch, r.version, r.url, r.sha256
         );
         verify(key, data.as_bytes(), &r.signature)?;
-        let available = semver::Version::parse(&r.version)? > semver::Version::parse(VERSION)?;
+        let available = semver::Version::parse(&r.version)? > semver::Version::parse(s.current)?;
         report["version"] = json!(r.version);
         report["available"] = json!(available);
         if op != "install" {
@@ -464,10 +480,22 @@ mod tests {
     async fn server_defaults_to_github_project_release_feed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let api = serve_once(
-            json!({"tag_name":"v9.9.9","draft":false,"prerelease":false}).to_string(),
+            json!([
+                {"tag_name":"v9.9.8","draft":false,"prerelease":false},
+                {"tag_name":"server-v9.9.9","draft":false,"prerelease":false},
+                {"tag_name":"server-v9.9.10-rc.1","draft":false,"prerelease":true}
+            ])
+            .to_string(),
         )
         .await?;
-        let updater = Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), api)?;
+        let updater = Updater::build(
+            dir.path(),
+            "vibe-server",
+            "0.4.7",
+            UpdateOptions::default(),
+            api,
+        )?;
+        assert_eq!(updater.status()["current"], "0.4.7");
         assert_eq!(updater.status()["source"], DEFAULT_GITHUB_SOURCE);
         assert_eq!(updater.status()["installable"], false);
 
@@ -484,26 +512,37 @@ mod tests {
         );
 
         let current_api = serve_once(
-            json!({"tag_name":format!("v{VERSION}"),"draft":false,"prerelease":false}).to_string(),
+            json!({"tag_name":"server-v0.4.8","draft":false,"prerelease":false}).to_string(),
         )
         .await?;
-        let current =
-            Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), current_api)?;
+        let current = Updater::build(
+            dir.path(),
+            "vibe-server",
+            "0.4.8",
+            UpdateOptions::default(),
+            current_api,
+        )?;
         let report = current.request("check", &Value::Null).await?;
         assert_eq!(report["available"], false);
-        assert_eq!(report["version"], VERSION);
+        assert_eq!(report["version"], "0.4.8");
 
         let pre_api = serve_once(
             json!({"tag_name":"v9.9.9-rc.1","draft":false,"prerelease":true}).to_string(),
         )
         .await?;
-        let prerelease =
-            Updater::build(dir.path(), "vibe-server", UpdateOptions::default(), pre_api)?;
+        let prerelease = Updater::build(
+            dir.path(),
+            "vibe-server",
+            "0.4.8",
+            UpdateOptions::default(),
+            pre_api,
+        )?;
         assert!(prerelease.request("check", &Value::Null).await.is_err());
 
         let cli = Updater::build(
             dir.path(),
             "vibe-client",
+            crate::VERSION,
             UpdateOptions::default(),
             url::Url::parse(DEFAULT_GITHUB_API)?,
         )?;

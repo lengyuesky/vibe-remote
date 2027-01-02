@@ -24,7 +24,7 @@ async fn site(dir: &Path) -> Result<(App, HeaderMap, SigningKey)> {
 async fn pair_host(app: &App, admin: &HeaderMap, pair: &Value) -> Result<Enrollment> {
     let key = digest(token());
     let body = json!({
-        "name":"host", "key":key, "code":pair["code"], "version":VERSION,
+        "name":"host", "key":key, "code":pair["code"], "version":vibe_protocol::VERSION,
         "protocol":vibe_protocol::PROTOCOL
     });
     let result = dispatch(app, "enroll", &HeaderMap::new(), body).await?.0;

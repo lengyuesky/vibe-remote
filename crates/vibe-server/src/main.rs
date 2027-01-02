@@ -26,6 +26,8 @@ use vibe_protocol::{
     update::{UpdateOptions, Updater},
 };
 
+pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser)]
 #[command(version, about = "Vibe Remote · 私有开发工作台与消息中继")]
 struct Options {
@@ -151,7 +153,7 @@ async fn run(opt: Options, dir: PathBuf) -> Result<()> {
     if let Some(secret) = setup {
         println!("首次设置（仅限本人使用） {origin}/#setup={secret}");
     }
-    let updates = Updater::new(&dir, "vibe-server", opt.updates)?;
+    let updates = Updater::new(&dir, "vibe-server", SERVER_VERSION, opt.updates)?;
     let state = App {
         store: Arc::new(Mutex::new(store)),
         origin: origin.clone(),
@@ -191,7 +193,7 @@ async fn run(opt: Options, dir: PathBuf) -> Result<()> {
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(headers))
         .with_state(state);
-    println!("Vibe Remote {} · {origin}", vibe_protocol::VERSION);
+    println!("Vibe Remote {} · {origin}", SERVER_VERSION);
     if let (Some(cert), Some(key)) = (opt.tls_cert, opt.tls_key) {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
         let listener = std::net::TcpListener::bind(opt.listen)?;

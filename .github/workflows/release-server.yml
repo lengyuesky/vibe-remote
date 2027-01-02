@@ -1,0 +1,230 @@
+name: 发布服务端镜像
+
+on:
+  push:
+    tags: ['server-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的服务端版本标签，例如 server-v0.4.8
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: release-server-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  web:
+    name: 核对服务端版本并构建网页
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: 核对服务端标签、工作台与 vibe-server 版本
+        id: meta
+        run: |
+          [[ "$RELEASE_TAG" =~ ^server-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          version="${BASH_REMATCH[1]}"
+          sha=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then [[ "$sha" == "$GITHUB_SHA" ]]; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          jq -e --arg version "$version" '.version == $version' web/package.json
+          cargo metadata --format-version 1 --no-deps --locked |
+            jq -e --arg version "$version" '
+              [.packages[] | select(.name == "vibe-server") | .version] == [$version]'
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 准备 Rust 和 wasm-bindgen
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          archive=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 -o bindgen.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$archive.tar.gz"
+          echo '98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  bindgen.tar.gz' | sha256sum -c -
+          mkdir -p target/wasm-bindgen-cli/bin
+          tar -xzf bindgen.tar.gz -C target/wasm-bindgen-cli/bin --strip-components=1 "$archive/wasm-bindgen"
+      - name: 构建 WebAssembly 与工作台网页
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          npm --prefix web ci
+          sh scripts/wasm.sh
+          npm --prefix web run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist/
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  test:
+    name: 服务端与协议测试
+    needs: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.web.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - run: |
+          rustup toolchain install 1.99.0 --profile minimal --no-self-update
+          cargo +1.99.0 test --locked -p vibe-protocol -p vibe-server --all-targets
+
+  server:
+    name: 服务端镜像 · linux/${{ matrix.arch }}
+    needs: web
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      IMAGE: ${{ needs.web.outputs.image }}
+      ARCH: ${{ matrix.arch }}
+      REVISION: ${{ needs.web.outputs.sha }}
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.web.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: 在 Debian 12 构建服务端并验证版本
+        run: |
+          docker buildx build --platform "linux/$ARCH" --target server-binary --output type=local,dest=out .
+          [[ "$(out/vibe-server --version)" == "vibe-server $VERSION" ]]
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 按摘要上传服务端镜像并验证只读运行、内嵌工作台和备份恢复
+        run: |
+          docker buildx build --platform "linux/$ARCH" --target runtime \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --provenance=false --metadata-file image.json \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          digest=$(jq -er '."containerimage.digest"' image.json)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          bash scripts/test-server-image.sh "$IMAGE@$digest"
+          mkdir -p out
+          echo "$digest" > out/digest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-linux-${{ matrix.arch }}
+          path: out/digest
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    name: 发布双架构服务端镜像
+    needs: [web, test, server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ${{ needs.web.outputs.image }}
+      GH_REPO: ${{ github.repository }}
+      REVISION: ${{ needs.web.outputs.sha }}
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: server-linux-*
+          path: packages
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 合并并验证双架构服务端镜像
+        run: |
+          amd64=$(cat packages/server-linux-amd64/digest)
+          arm64=$(cat packages/server-linux-arm64/digest)
+          [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools create \
+            -t "$IMAGE:$RELEASE_TAG" \
+            -t "$IMAGE:v$VERSION" \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:latest" \
+            "$IMAGE@$amd64" "$IMAGE@$arm64"
+          docker buildx imagetools inspect --raw "$IMAGE:$RELEASE_TAG" > manifest.json
+          jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+            [.manifests[] | select(.platform.os == "linux") | {key: .platform.architecture, value: .digest}]
+            | from_entries == {amd64: $amd64, arm64: $arm64}' manifest.json
+          for tag in "v$VERSION" "$VERSION" latest; do
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" | cmp - manifest.json
+          done
+      - name: 记录服务端发布说明（不改动桌面端 latest 目标）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" == "$REVISION" ]]
+          cat > notes.md <<EOF
+          ## Vibe Remote 服务端 v$VERSION（仅更新服务端镜像与网页工作台）
+
+          本版仅更新浏览器工作台网页与服务端镜像，**开发主机上的桌面版与命令行接入端无需升级**（保留现有 v0.4.7 即可兼容）。
+
+          ### 变更内容
+
+          - 将标签页关闭按钮（\`×\`）直接显示在每个标签页标题右侧（含触控设备与「全部标签」列表），并移除此前误加在下方会话栏的关闭按钮。
+          - 支持服务端独立升版与只发服务端镜像（\`server-v*\` 标签），不触发开发主机桌面版客户端更新提示。
+
+          ### 升级服务端镜像
+
+          \`\`\`sh
+          docker compose up -d --pull always
+          \`\`\`
+
+          镜像地址：\`$IMAGE:v$VERSION\` / \`$IMAGE:latest\`（Linux AMD64 & ARM64）。更新完成后刷新网页即可生效。
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --draft=false --latest=false --title "Vibe Remote Server v$VERSION" --notes-file notes.md
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --latest=false --title "Vibe Remote Server v$VERSION" --notes-file notes.md
+          fi

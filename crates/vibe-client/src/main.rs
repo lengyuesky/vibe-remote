@@ -299,7 +299,7 @@ async fn run(dir: &Path, action: Action, options: UpdateOptions) -> Result<()> {
     let Some(config) = configure(dir, action, Mode::Cli).await? else {
         return Ok(());
     };
-    let updates = Updater::new(dir, "vibe-client", options)?;
+    let updates = Updater::new(dir, "vibe-client", env!("CARGO_PKG_VERSION"), options)?;
     let runtime = runtime::Runtime::new(dir, &config, runtime::Updates::Cli(updates))?;
     vibe_protocol::update::ready(dir)?;
     link::run(dir, config, runtime, Mode::Cli).await

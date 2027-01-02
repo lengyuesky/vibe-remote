@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Box, Check, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pencil, Pin, Plus, RefreshCw, SquareTerminal, X } from 'lucide-vue-next'
+import { Box, Check, ChevronDown, Copy, Ellipsis, FlaskConical, GitFork, Hand, LoaderCircle, MessageSquare, Pencil, Pin, Plus, RefreshCw, SquareTerminal } from 'lucide-vue-next'
 import { rpc } from '../bridge'
 import { host, loadProjects, machines, online, session, updateSession, useTrace } from '../catalog'
-import { close, openSession, quickCreate, show, switchHost, tabFor } from '../bench'
+import { openSession, quickCreate, show, switchHost } from '../bench'
 import { basename, canChange, controls, copyText, date, prefs, report } from '../ui'
 import { agentNames, opencodePermissions, piPermissions, type Message, type Options, type Session } from '../groups'
 import ToolGroup from './ToolGroup.vue'
@@ -20,10 +20,6 @@ const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
 const props = defineProps<{ hostId: string; id: string; active: boolean; visible?: boolean; shell?: boolean }>()
 const machine = computed(() => machines[props.hostId])
 const s = computed(() => session(props.hostId, props.id))
-const currentTab = computed(() => tabFor(props.hostId, props.id))
-function closeCurrent() {
-  if (currentTab.value) close(currentTab.value)
-}
 const { messages, turns: turnCount, assistantTurns, totalTurns, partialTurns, terminal, terminalOffset, reset, lastSync, loading, error, sync, sequence } = useTrace(props.hostId, props.id)
 function tokens(value: number) {
   return Number.isFinite(value) && value >= 0 ? `${Math.round(value / 1000)}k` : '—'
@@ -361,7 +357,6 @@ async function confirmRequest() {
           <button role="menuitem" tabindex="-1" :disabled="!allowed?.delete" class="danger" @click="ask('delete')">删除网页记录</button>
         </div>
       </div>
-      <button v-if="!shell && currentTab" class="icon close-session" title="关闭会话 · 后台任务继续运行" aria-label="关闭会话" @click="closeCurrent"><X /></button>
     </div>
     <div v-if="!connected" class="note warning">主机离线 · {{ lastSync ? '最近同步于 ' + date(lastSync) : '尚无本地记录' }}</div>
     <div v-else-if="error" class="note error">{{ error }}</div>
@@ -547,7 +542,6 @@ article pre { margin-top: 9px; line-height: 1.65; max-height: 44dvh; overflow: a
 .context-meter i { display: block; height: 100%; background: currentColor; border-radius: inherit; }
 .session-panel { container: session / inline-size; }
 .session-bar .quick-create { width: auto; gap: 3px; padding: 0 8px; color: var(--accent); background: var(--accent-soft); font-size: 12px; }
-.session-bar .close-session:enabled:hover { color: var(--danger); }
 .jump { position: relative; }
 .jump button { position: absolute; top: -40px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); }
 .session-panel > .note { border-radius: 0; padding-block: 6px; }

@@ -17,7 +17,7 @@ use axum::{
 use base64::Engine;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use vibe_protocol::{B64, Enrollment, VERSION, digest, id, now, token, verify};
+use vibe_protocol::{B64, Enrollment, digest, id, now, token, verify};
 
 mod accounts;
 #[cfg(test)]
@@ -234,7 +234,7 @@ async fn dispatch(
                 state
             } else {
                 let setup = !s.initialized()?;
-                json!({"phase":if setup{"setup"}else{"login"},"version":VERSION})
+                json!({"phase":if setup{"setup"}else{"login"},"version":crate::SERVER_VERSION})
             };
             state["site"] = s.policy.public();
             state["protocol"] = json!({

@@ -23,6 +23,9 @@ RUN --mount=type=cache,id=vibe-registry,target=/usr/local/cargo/registry \
     install -Dm755 target/release/vibe-client /out/vibe-client && \
     /out/vibe-client --version
 
+FROM scratch AS server-binary
+COPY --from=server /out/vibe-server /
+
 FROM scratch AS binaries
 COPY --from=server /out/vibe-server /
 COPY --from=client /out/vibe-client /

@@ -198,6 +198,8 @@ async function workbench(page, step) {
   await commands.locator('mark').filter({ hasText: '分屏查看' }).tap()
   await page.locator('.panels.split').waitFor()
   await tabs.getByTitle('结束分屏').tap()
+  await tabs.getByRole('button', { name: '关闭标签 · before.txt', exact: true }).tap()
+  await tabs.getByText('before.txt', { exact: true }).waitFor({ state: 'hidden' })
 
   step('小屏主机菜单在视口内，方向键循环导航和 Esc 返回焦点')
   await page.setViewportSize({ width: 320, height: 568 })
