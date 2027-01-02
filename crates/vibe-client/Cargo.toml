@@ -1,6 +1,6 @@
 [package]
 name = "vibe-client"
-version.workspace = true
+version = "0.4.10"
 edition.workspace = true
 
 [features]

@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     time::{SystemTime, UNIX_EPOCH},
 };
-use vibe_protocol::VERSION;
+use crate::CLIENT_VERSION;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -126,7 +126,7 @@ impl State {
         Self {
             phase: Phase::Loading,
             config: Value::Null,
-            version: VERSION,
+            version: CLIENT_VERSION,
             hostname: hostname::get().unwrap_or_default().to_string_lossy().into(),
             tools: Value::Null,
             history: vec![],

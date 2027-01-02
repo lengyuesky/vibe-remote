@@ -1,4 +1,4 @@
-name: 发布服务端镜像与接入端
+name: 发布接入端与桌面版
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 已存在的版本标签，例如 v0.1.0
+        description: 已存在的客户端版本标签，例如 v0.4.10
         required: true
         type: string
 
@@ -17,7 +17,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-client-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 defaults:
@@ -25,19 +25,18 @@ defaults:
     shell: bash
 
 jobs:
-  web:
-    name: 核对版本并构建网页
+  desktop-ui:
+    name: 核对接入端版本并构建桌面界面
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     outputs:
-      image: ${{ steps.meta.outputs.image }}
       sha: ${{ steps.meta.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
-      - name: 核对标签与服务端、接入端、桌面版的版本
+      - name: 核对标签与 vibe-client、桌面版的版本（独立于服务端）
         id: meta
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -47,28 +46,15 @@ jobs:
           jq -e --arg version "${RELEASE_TAG#v}" '.version == $version' desktop/package.json
           cargo metadata --format-version 1 --no-deps --locked |
             jq -e --arg version "${RELEASE_TAG#v}" '
-              [.packages[] | select(.name == "vibe-server" or .name == "vibe-client") | .version] == [$version, $version]'
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+              [.packages[] | select(.name == "vibe-client") | .version] == [$version]'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: 准备 Rust 和 wasm-bindgen
-        run: |
-          rustup toolchain install 1.99.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
-          archive=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
-          curl -fsSL --retry 3 -o bindgen.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$archive.tar.gz"
-          echo '98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  bindgen.tar.gz' | sha256sum -c -
-          mkdir -p target/wasm-bindgen-cli/bin
-          tar -xzf bindgen.tar.gz -C target/wasm-bindgen-cli/bin --strip-components=1 "$archive/wasm-bindgen"
-      - name: 构建 WebAssembly、工作台和桌面界面
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
+      - name: 构建桌面界面
         run: |
           npm --prefix web ci
-          sh scripts/wasm.sh
-          npm --prefix web run build
           npm --prefix web run build:desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -77,35 +63,27 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: web-dist
-          path: web/dist/
-          if-no-files-found: error
-          retention-days: 3
-          overwrite: true
 
   test:
-    name: Rust 工作区测试
-    needs: web
+    name: 接入端 Rust 测试
+    needs: desktop-ui
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.web.outputs.sha }}
+          ref: ${{ needs.desktop-ui.outputs.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - run: |
           rustup toolchain install 1.99.0 --profile minimal --no-self-update
-          cargo +1.99.0 test --locked --workspace --all-targets
+          cargo +1.99.0 test --locked --all-targets \
+            -p vibe-client -p vibe-agent -p vibe-agent-api \
+            -p vibe-agent-codex -p vibe-agent-claude -p vibe-agent-opencode -p vibe-agent-pi \
+            -p vibe-workspace -p vibe-terminal -p vibe-protocol -p vibe-crypto
 
   desktop:
     name: 接入端 · ${{ matrix.platform }}
-    needs: web
+    needs: desktop-ui
     strategy:
       fail-fast: false
       matrix:
@@ -118,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.web.outputs.sha }}
+          ref: ${{ needs.desktop-ui.outputs.sha }}
           persist-credentials: false
       - name: 原生构建并验证启动
         env:
@@ -163,11 +141,8 @@ jobs:
           overwrite: true
 
   linux:
-    name: 接入端与镜像 · linux/${{ matrix.arch }}
-    needs: web
-    permissions:
-      contents: read
-      packages: write
+    name: 接入端 · linux/${{ matrix.arch }}
+    needs: desktop-ui
     strategy:
       fail-fast: false
       matrix:
@@ -175,26 +150,19 @@ jobs:
           - { arch: amd64, platform: linux-x64, runner: ubuntu-24.04 }
           - { arch: arm64, platform: linux-arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 70
+    timeout-minutes: 60
     env:
-      IMAGE: ${{ needs.web.outputs.image }}
       ARCH: ${{ matrix.arch }}
-      REVISION: ${{ needs.web.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.web.outputs.sha }}
+          ref: ${{ needs.desktop-ui.outputs.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: 在 Debian 12 构建两端并验证版本
+      - name: 在 Debian 12 构建命令行接入端并验证版本
         run: |
-          docker buildx build --platform "linux/$ARCH" --target binaries --output type=local,dest=out .
+          docker buildx build --platform "linux/$ARCH" --target client-binary --output type=local,dest=out .
           [[ "$(out/vibe-client --version)" == "vibe-client ${RELEASE_TAG#v}" ]]
-          [[ "$(out/vibe-server --version)" == "vibe-server ${RELEASE_TAG#v}" ]]
           out/vibe-client connect --help
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -215,47 +183,27 @@ jobs:
         env:
           VIBE_DESKTOP_TEST_PACKAGE_DIR: ${{ github.workspace }}/out
         run: cargo +1.99.0 test --locked --profile desktop -p vibe-client --features gui --bin vibe-client
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 按摘要上传镜像并验证只读运行、内嵌工作台和备份恢复
-        run: |
-          docker buildx build --platform "linux/$ARCH" --target runtime \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$REVISION" \
-            --label "org.opencontainers.image.version=${RELEASE_TAG#v}" \
-            --provenance=false --metadata-file image.json \
-            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
-          digest=$(jq -er '."containerimage.digest"' image.json)
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          bash scripts/test-server-image.sh "$IMAGE@$digest"
-          echo "$digest" > out/digest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-${{ matrix.platform }}
           path: |
             out/vibe-client
             out/vibe-desktop-*.tar.gz
-            out/digest
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
           overwrite: true
 
   publish:
-    name: 发布双架构镜像和 GitHub Release
-    needs: [web, test, desktop, linux]
+    name: 发布接入端与桌面版 GitHub Release
+    needs: [desktop-ui, test, desktop, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
-      packages: write
     env:
-      IMAGE: ${{ needs.web.outputs.image }}
       GH_REPO: ${{ github.repository }}
-      REVISION: ${{ needs.web.outputs.sha }}
+      REVISION: ${{ needs.desktop-ui.outputs.sha }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -279,13 +227,7 @@ jobs:
           cd assets
           sha256sum vibe-client-* vibe-desktop-* > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 暂存下载文件
+      - name: 创建或更新客户端 Release（不改动服务端镜像）
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -294,7 +236,6 @@ jobs:
           [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$REVISION" ]]
           if gh release view "$tag" --json isDraft > release.json 2>/dev/null; then
             if jq -e '.isDraft == false' release.json; then
-              # 桌面压缩包包含时间戳。重跑时核对已发布的原包，并保持 CLI 的逐字节校验。
               gh release download "$tag" --pattern SHA256SUMS --pattern 'vibe-desktop-*' --dir published
               cmp <(cut -c67- published/SHA256SUMS) <(cut -c67- assets/SHA256SUMS)
               cp assets/vibe-client-* published/
@@ -304,58 +245,30 @@ jobs:
             fi
           else
             cat > notes.md <<EOF
-          ## Vibe Remote $tag
+          ## Vibe Remote 客户端 $tag（接入端与桌面版）
 
-          **从 v0.1.5 或更早版本升级时，请先[备份两端数据并阅读升级步骤]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/deployment.md#升级到协议-2)。** 服务端和接入端必须同步升级到协议 2。首次升级请手动替换整个桌面应用，刷新网页后用管理员账号重新登录并完成双重验证。
+          本发布仅包含开发主机接入端（\`vibe-client\`）与桌面版（\`vibe-desktop\`），与服务端镜像独立发版、异步升级（服务端由 \`server-v*\` 独立维护）。
 
-          ### 开发主机数据可视化与清理维护
+          ### 本版变更
 
-          - 接入端新增 `host.storage` 与 `host.storage.maintain` 端到端加密接口，脱敏汇总 `agents.sqlite3`、`attachments/`、`host.sqlite3`、`workspace.sqlite3` 与内存缓存的占用、条数及可释放估算。
-          - 「设置 → 存储与数据」升级为「开发主机数据 / 本机浏览器」双视图，提供彩色分段占比条、主机离线加密快照回看、旧版接入端平滑降级，以及 6 项管理员分项维护：清理内存缓存与空闲进程、清理过期/未引用临时附件（自动保护待发送队列附件）、清理已归档或按保留期（30 天/7 天/全部非活跃）清理网页会话（跳过活跃与常驻会话且保留原生 CLI 历史可见）、清理已完成命令回执、恢复已隐藏的原生历史、执行 SQLite WAL 整理与 `VACUUM` 压缩；「主机管理」与「设备管理」同步增加存储摘要与「管理数据」直达入口。
-
-          ### iOS / 移动端设置页原生体验重构
-
-          - 手机端「设置」改为与「动态 / 项目 / 设备管理」平级的主屏（不再套桌面弹窗），一级列表保留底部导航栏、移除重复安全区顶部留白，按 5 组 iOS Inset Grouped 圆角卡片展示并附带状态副标题与底部退出登录按钮，自动隐藏纯桌面「快捷键」项。
-          - 二级详情页采用标准 iOS 顶部导航栏（`‹ 设置` | 居中标题 | `恢复默认`），支持系统返回与左边缘右滑返回及未保存草稿拦截；触控端设置页复选框升级为 iOS 风格 Toggle Switch 滑块开关。
-          - 本版继续使用协议 2。上述改进涉及服务端工作台与接入端，建议同步更新并刷新网页（仅更新服务端时对旧版接入端保持兼容降级）。
+          - **开发主机数据统计与维护接口**：新增端到端加密 RPC \`host.storage\` 与 \`host.storage.maintain\`，脱敏统计 \`agents.sqlite3\`、\`attachments/\`、\`host.sqlite3\`、\`workspace.sqlite3\` 与内存缓存的占用、条数及可释放估算。
+          - **6 项管理员分项维护**：支持清理内存缓存与空闲进程、清理过期/未引用临时附件（自动保护队列附件）、清理已归档或按保留期（30 天 / 7 天 / 全部非活跃）清理网页会话（跳过运行中与常驻会话且保留原生 CLI 历史可见）、清理已完成命令回执、恢复已隐藏的原生历史，以及执行 SQLite WAL 整理与 \`VACUUM\` 压缩。
+          - **客户端独立发版体系**：接入端版本号与服务端完全解耦，不再因服务端单独更新而跳号。配合服务端 \`server-v0.4.10\` 及以上版本可在网页「设置 → 存储与数据」中查看与操作。
 
           ### 下载与安装
 
-          - 服务端镜像为 \`$IMAGE:$tag\`，支持 Linux AMD64 和 ARM64。
           - 桌面版选 \`vibe-desktop\`，命令行版选 \`vibe-client\`。Apple Silicon 选 macos-arm64，Intel Mac 选 macos-x64，Windows 选 windows-x64，Linux 按架构选 linux-x64 或 linux-arm64。
           - 用 \`SHA256SUMS\` 核对压缩包后完整解压。macOS 桌面版仅做临时签名，未经 Apple 公证。Windows 桌面版未签名。
           - 桌面版使用系统 WebView。Windows 需要 WebView2 运行时，Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。
-          - 在网页点「添加主机」。桌面版打开 Vibe Remote，粘贴配对命令并选择授权目录。命令行版在目标项目目录执行配对命令。回到网页核对主机指纹。
+          - 已安装的桌面版可直接在应用内或网页「主机管理」检查更新并一键安装重启。
 
           [部署与升级]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/deployment.md) · [工作台使用]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/workbench.md)
           EOF
             gh release create "$tag" --draft --verify-tag --title "Vibe Remote $tag" --notes-file notes.md
           fi
           gh release upload "$tag" assets/* --clobber
-      - name: 合并并验证两个架构
-        if: steps.release.outputs.published != 'true'
-        run: |
-          amd64=$(cat packages/client-linux-x64/digest)
-          arm64=$(cat packages/client-linux-arm64/digest)
-          [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ ]]
-          docker buildx imagetools create -t "$IMAGE:$RELEASE_TAG" -t "$IMAGE:${RELEASE_TAG#v}" \
-            "$IMAGE@$amd64" "$IMAGE@$arm64"
-          docker buildx imagetools inspect --raw "$IMAGE:$RELEASE_TAG" |
-            jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
-              [.manifests[] | select(.platform.os == "linux") | {key: .platform.architecture, value: .digest}]
-              | from_entries == {amd64: $amd64, arm64: $arm64}'
-      - name: 公开 Release
+      - name: 公开客户端 Release
         if: steps.release.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$RELEASE_TAG" --draft=false
-      - name: 同步最新稳定镜像
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          if [[ "$latest" == "$RELEASE_TAG" ]]; then
-            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$RELEASE_TAG"
-            docker buildx imagetools inspect --raw "$IMAGE:$RELEASE_TAG" > manifest.json
-            docker buildx imagetools inspect --raw "$IMAGE:latest" | cmp - manifest.json
-          fi
+        run: gh release edit "$RELEASE_TAG" --draft=false --latest

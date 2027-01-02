@@ -10,7 +10,7 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
-use vibe_protocol::VERSION;
+use crate::CLIENT_VERSION as VERSION;
 
 const REPO: &str = "lengyuesky/vibe-remote";
 const API: &str = "https://api.github.com";

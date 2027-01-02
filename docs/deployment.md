@@ -228,17 +228,12 @@ docker compose -p vibe-restore up -d --pull never
 
 ## GitHub Actions 发布
 
-**发布规则：** 分别对照服务端、接入端上次正式发布的内容，只给受影响的一端升版和发布。两端都有改动时，分别确定版本和升级要求。仅文档或测试变化不发版。范围示例和混合版本验收见[独立发版与异步升级设计](adr/0001-independent-releases.md)。
+**发布规则：** 服务端与接入端采用完全独立的版本轨道与发布工作流，各自按需连续递进版本号，不再为了对齐而跳号。分别对照两端上次正式发布的内容，只给受影响的一端升版和发布；两端都有改动时各自触发对应的独立流水线。仅文档或测试变化不发版。范围示例和混合版本验收见[独立发版与异步升级设计](adr/0001-independent-releases.md)。
 
-**单端服务端发布（仅网页或服务端改动）：** 只修改 `crates/vibe-server/Cargo.toml`、`Cargo.lock` 以及 `web/package.json`、`web/package-lock.json` 的版本（接入端与桌面版版本保持不变），推送 `server-v主版本.次版本.补丁版本` 标签。[`release-server.yml`](../.github/workflows/release-server.yml) 仅构建网页并发布 Linux AMD64/ARM64 服务端镜像（同步更新 `latest`），发布说明标记为 `--latest=false`，不会改动桌面版的自动更新目标。
+- **服务端发布（`server-v*`，[`release-server.yml`](../.github/workflows/release-server.yml)）**：仅修改 `crates/vibe-server/Cargo.toml`、`Cargo.lock` 以及 `web/package.json`、`web/package-lock.json` 的版本，推送 `server-v主版本.次版本.补丁版本` 标签。工作流仅校验服务端与网页版本，构建网页与 WASM、运行服务端与协议测试，并发布 Linux AMD64/ARM64 服务端镜像（支持 `server-vX.Y.Z`、`vX.Y.Z`、`X.Y.Z` 和 `latest`）。发布说明标记为 `--latest=false`，不会改动桌面版的自动更新目标。
+- **接入端与桌面版发布（`v*`，[`release-client.yml`](../.github/workflows/release-client.yml)）**：仅修改 `crates/vibe-client/Cargo.toml`、`Cargo.lock` 以及 `desktop/package.json`、`desktop/package-lock.json` 的版本，推送 `v主版本.次版本.补丁版本` 标签。工作流仅校验接入端与桌面版版本，只构建 `desktop/dist`、运行接入端 Rust 测试并在 5 个目标平台原生构建命令行版与桌面版压缩包及 `SHA256SUMS`，发布为 GitHub 最新正式版（供所有桌面版自动更新），**不触碰服务端镜像**。从 `v0.4.10` 起，服务端更新检查仅识别 `server-v*`（及 `v0.4.9` 以下历史联发标签），纯客户端发版不会触发服务端更新提示。
 
-**两端联发限制：** 现有 `v*` 标签会触发两端联发并更新 GitHub 最新正式版，仅适用于两端都需要升级且版本号一致的情况。不要为通过校验给未变化的一端升版。
-
-### 现有联发流程
-
-在 `Cargo.toml`、`Cargo.lock` 以及 `web/` 和 `desktop/` 各自的 `package.json`、`package-lock.json` 核对版本，推送对应的 `v主版本.次版本.补丁版本` 标签。工作流会校验两个 Rust 程序和桌面版与标签的版本，构建网页、WASM 和桌面界面，在各原生架构上构建接入端，并测试 Linux 镜像的健康检查和内嵌网页。通过后发布五个命令行版、五个桌面版压缩包以及 `SHA256SUMS`，同时合并 GHCR 双架构清单。镜像支持带 `v` 的版本、纯数字版本和指向最新稳定版的 `latest`。首次发布到新的 GHCR 包时，在包设置中核对公开可见性。[发布工作流](../.github/workflows/release.yml)
-
-已有版本标签时，也可进入仓库 Actions，选择「发布服务端镜像与接入端」，点击 Run workflow，在 main 上输入已有标签（例如 `v0.1.0`）。构建和测试均使用该标签的提交。发布前会再核对标签指向。
+已有版本标签时，也可在仓库 Actions 中选择对应工作流（`发布服务端镜像` 或 `发布接入端与桌面版`），点击 Run workflow 并输入已有标签手动补发。构建和测试均使用该标签的提交，发布前会再核对标签指向。
 
 ## 签名更新和回退
 

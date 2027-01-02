@@ -1,12 +1,14 @@
-FROM rust:1.99-slim-bookworm AS source
+FROM rust:1.99-slim-bookworm AS client-source
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+ARG TARGETARCH
+ENV CARGO_NET_RETRY=5
+
+FROM client-source AS source
 COPY web/index.html web/
 COPY web/dist/ web/dist/
 RUN test -s web/dist/index.html && test -s web/dist/sw.js && test -s web/dist/assets/*.wasm
-ARG TARGETARCH
-ENV CARGO_NET_RETRY=5
 
 FROM source AS server
 RUN --mount=type=cache,id=vibe-registry,target=/usr/local/cargo/registry \
@@ -16,7 +18,7 @@ RUN --mount=type=cache,id=vibe-registry,target=/usr/local/cargo/registry \
     install -Dm755 target/release/vibe-server /out/vibe-server && \
     /out/vibe-server --version
 
-FROM source AS client
+FROM client-source AS client
 RUN --mount=type=cache,id=vibe-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=vibe-target-${TARGETARCH},target=/build/target,sharing=locked \
     cargo build --locked --release -p vibe-client && \
@@ -25,6 +27,9 @@ RUN --mount=type=cache,id=vibe-registry,target=/usr/local/cargo/registry \
 
 FROM scratch AS server-binary
 COPY --from=server /out/vibe-server /
+
+FROM scratch AS client-binary
+COPY --from=client /out/vibe-client /
 
 FROM scratch AS binaries
 COPY --from=server /out/vibe-server /

@@ -17,7 +17,9 @@ use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::{Message, handshake::server::Request},
 };
-use vibe_protocol::{B64, PROTOCOL, VERSION, access_payload, fingerprint, lock_dir};
+use vibe_protocol::{B64, PROTOCOL, access_payload, fingerprint, lock_dir};
+
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -74,7 +76,7 @@ async fn status_is_redacted_and_configuration_preserves_other_fields() -> Result
     let status = json!({"action":"status"});
     assert_eq!(
         one(dir, status.clone()).await?,
-        json!({"event":"status","busy":false,"version":VERSION,"config":null})
+        json!({"event":"status","busy":false,"version":CLIENT_VERSION,"config":null})
     );
     binding(dir, "https://example.com", root.path())?;
     let cfg =

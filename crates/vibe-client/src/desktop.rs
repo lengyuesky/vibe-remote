@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::{Notify, broadcast::error::RecvError, oneshot};
 use tokio_tungstenite::tungstenite::http::{Uri, uri::Authority};
 use url::Url;
-use vibe_protocol::{VERSION, check_url, fingerprint, lock_dir, private_dir};
+use vibe_protocol::{check_url, fingerprint, lock_dir, private_dir};
 
 const BUSY: &str = "已有接入端正在运行，请先停止它再刷新状态";
 const INVALID: &str = "无法识别桌面请求，请检查程序版本";
@@ -337,7 +337,7 @@ pub fn status(config: Option<&Config>, busy: bool) -> Result<()> {
     } else {
         Value::Null
     };
-    emit(json!({"event":"status","version":VERSION,"busy":busy,"config":config}))
+    emit(json!({"event":"status","version":crate::CLIENT_VERSION,"busy":busy,"config":config}))
 }
 
 fn read_request() -> Result<Option<Request>> {

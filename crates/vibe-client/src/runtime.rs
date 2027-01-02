@@ -1,4 +1,4 @@
-use crate::Config;
+use crate::{CLIENT_VERSION, Config};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::sync::{RwLock, broadcast};
 use vibe_agent::Manager;
-use vibe_protocol::{Command, VERSION, db, digest, now, update::Updater};
+use vibe_protocol::{Command, db, digest, now, update::Updater};
 use vibe_workspace::{Workspace, compact_sqlite, sqlite_metrics};
 
 pub enum Updates {
@@ -241,7 +241,7 @@ impl Runtime {
                     Updates::Unmanaged => {
                         let note = "请在本机更新 Vibe Remote 桌面应用";
                         ensure!(op == "check", note);
-                        Ok(json!({"current":VERSION,"available":false,"note":note}))
+                        Ok(json!({"current":CLIENT_VERSION,"available":false,"note":note}))
                     }
                 }
             }
@@ -276,7 +276,7 @@ impl Runtime {
                 });
             json!({
                 "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
-                "version": VERSION, "cpu": sys.global_cpu_usage(), "memory": sys.used_memory(),
+                "version": CLIENT_VERSION, "cpu": sys.global_cpu_usage(), "memory": sys.used_memory(),
                 "memoryTotal": sys.total_memory(), "diskFree": disk,
             })
         })
@@ -501,7 +501,7 @@ mod tests {
         };
         for peer in ["desktop.first", "phone.next"] {
             let check = runtime.handle(peer, true, update("check")).await?;
-            assert_eq!(check["value"]["current"], VERSION);
+            assert_eq!(check["value"]["current"], CLIENT_VERSION);
             assert_eq!(check["value"]["available"], false);
             // A previous successful receipt must not confer administrator rights.
             assert!(runtime.handle(peer, false, update("check")).await.is_err());

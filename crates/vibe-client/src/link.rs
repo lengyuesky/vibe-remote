@@ -317,7 +317,7 @@ async fn connection(dir: &Path, cfg: &mut Config, rt: Arc<Runtime>, mode: Mode<'
         .insert("x-vibe-challenge", sync.challenge.parse()?);
     request
         .headers_mut()
-        .insert("x-vibe-version", vibe_protocol::VERSION.parse()?);
+        .insert("x-vibe-version", crate::CLIENT_VERSION.parse()?);
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {}", cfg.token).parse()?);
@@ -361,7 +361,7 @@ async fn connection(dir: &Path, cfg: &mut Config, rt: Arc<Runtime>, mode: Mode<'
                 .unwrap_or("请升级服务端或接入端");
             bail!(
                 "接入端 {} 协议 {MIN_PROTOCOL}–{PROTOCOL}，{hint}",
-                vibe_protocol::VERSION
+                crate::CLIENT_VERSION
             )
         }
         result => result?,

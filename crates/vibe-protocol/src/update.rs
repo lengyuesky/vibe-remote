@@ -184,16 +184,24 @@ impl Updater {
             } else {
                 vec![serde_json::from_slice(&bytes).context("GitHub 发布信息格式异常")?]
             };
+        let legacy_coupled_cutoff = semver::Version::new(0, 4, 9);
         let target = releases
             .into_iter()
             .filter(|meta| !meta.draft && !meta.prerelease)
             .filter_map(|meta| {
-                let raw = meta
-                    .tag_name
-                    .strip_prefix("server-v")
-                    .or_else(|| meta.tag_name.strip_prefix('v'))?;
+                // 从 v0.4.10 起，server-v* 专用于服务端独立发版，v* 专用于接入端与桌面版独立发版。
+                let (raw, is_server_tag) = if let Some(v) = meta.tag_name.strip_prefix("server-v") {
+                    (v, true)
+                } else if let Some(v) = meta.tag_name.strip_prefix('v') {
+                    (v, false)
+                } else {
+                    return None;
+                };
                 let parsed = semver::Version::parse(raw).ok()?;
-                (parsed.pre.is_empty() && parsed.build.is_empty()).then_some(parsed)
+                if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+                    return None;
+                }
+                (is_server_tag || parsed <= legacy_coupled_cutoff).then_some(parsed)
             })
             .max()
             .context("未找到可用的稳定版服务端发布")?;
@@ -481,9 +489,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let api = serve_once(
             json!([
-                {"tag_name":"v9.9.8","draft":false,"prerelease":false},
+                {"tag_name":"v9.9.10","draft":false,"prerelease":false},
+                {"tag_name":"v0.4.9","draft":false,"prerelease":false},
                 {"tag_name":"server-v9.9.9","draft":false,"prerelease":false},
-                {"tag_name":"server-v9.9.10-rc.1","draft":false,"prerelease":true}
+                {"tag_name":"server-v9.9.11-rc.1","draft":false,"prerelease":true}
             ])
             .to_string(),
         )

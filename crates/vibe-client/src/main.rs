@@ -21,10 +21,12 @@ use std::{
 use tokio_tungstenite::tungstenite::http::Uri;
 use url::Url;
 use vibe_protocol::{
-    B64, Enrollment, Grant, PROTOCOL, VERSION, check_url, fingerprint, lock_dir, private_dir,
+    B64, Enrollment, Grant, PROTOCOL, check_url, fingerprint, lock_dir, private_dir,
     save_private,
     update::{UpdateOptions, Updater},
 };
+
+pub(crate) const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
 #[command(version, about = "Vibe Remote · 接入本机的原版开发工具")]
@@ -265,7 +267,7 @@ async fn main() -> Result<ExitCode> {
         .and_then(|arg| arg.to_str())
     {
         Some("--version" | "-V") => {
-            println!("vibe-desktop {VERSION}");
+            println!("vibe-desktop {CLIENT_VERSION}");
             return Ok(ExitCode::SUCCESS);
         }
         None | Some("--gui") => return gui::start(),
@@ -337,7 +339,7 @@ async fn configure(dir: &Path, action: Action, mode: Mode<'_>) -> Result<Option<
                 &url,
                 "enroll",
                 None,
-                json!({"name":name,"version":VERSION,"protocol":PROTOCOL,"key":key,"code":code}),
+                json!({"name":name,"version":CLIENT_VERSION,"protocol":PROTOCOL,"key":key,"code":code}),
                 mode,
             )
             .await?;

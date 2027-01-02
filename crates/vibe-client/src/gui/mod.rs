@@ -168,7 +168,7 @@ impl App {
                         self.state.activity_reason
                     )
                 };
-                Some(json!({"current":vibe_protocol::VERSION,"available":false,"note":note}))
+                Some(json!({"current":crate::CLIENT_VERSION,"available":false,"note":note}))
             }
             Some("check") if self.check(false) => {
                 self.child.as_mut()?.remote_check = Some(id);
@@ -179,7 +179,7 @@ impl App {
             }
             Some("install") if self.install() => {
                 self.state.log("管理员已从工作台发起客户端更新", "info");
-                Some(json!({"current":vibe_protocol::VERSION, "available":false,
+                Some(json!({"current":crate::CLIENT_VERSION, "available":false,
                     "note":"客户端已接受更新请求，校验通过后将自动重启并重连"}))
             }
             Some("install") if !self.state.activity_reason.is_empty() => {
