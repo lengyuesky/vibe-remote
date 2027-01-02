@@ -102,8 +102,12 @@ async function codex() {
         item({ type: 'agentMessage', text })
       }
       const total = params.input[0].text === '分支' ? 160000 : params.input[0].text === '主线' ? 190000 : 12352
+      if (params.input[0].text === '主线') await delay(80)
+      const outputTokens = params.input[0].text === '主线' ? 40 : 7
       send({ method: 'thread/tokenUsage/updated', params: { threadId, tokenUsage: {
-        total: { inputTokens: total - 7, outputTokens: 7, totalTokens: total }, modelContextWindow: 200000,
+        last: { inputTokens: total - outputTokens, outputTokens, totalTokens: total },
+        total: { inputTokens: (total - outputTokens) * 3, outputTokens: outputTokens * 3, totalTokens: total * 3 },
+        modelContextWindow: 200000,
       } } })
       send({ method: 'turn/completed', params: { threadId, turn } })
     } else if (method === 'turn/steer') {
@@ -247,6 +251,7 @@ async function test(web, env, step) {
   await tabs.getByText('原会话', { exact: true }).click()
   await send('主线', '原文')
   await panel.locator('.context-meter.danger[aria-valuenow="95"]').waitFor()
+  await panel.locator('.usage').getByText(/tok\/s/).waitFor()
   const prompts = panel.locator('article.user .plain')
   assert.deepEqual(await prompts.allInnerTexts(), ['起点', '主线'])
   await tabs.getByText('副本 · 原会话', { exact: true }).click()

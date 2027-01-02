@@ -18,6 +18,7 @@ pub(super) struct Stream {
     approvals: HashMap<String, Value>,
     context: Option<u64>,
     used: Option<u64>,
+    timer: StepTimer,
 }
 
 fn reply(key: &Value, option: Option<&str>, out: &mut Output) {
@@ -66,6 +67,20 @@ fn detail(tool: &Value) -> String {
 }
 
 impl Stream {
+    pub fn started() -> Self {
+        let mut stream = Self::default();
+        stream.timer.start();
+        stream
+    }
+
+    fn sync_timer(&mut self) {
+        if self.active_tools.is_empty() && self.approvals.is_empty() {
+            self.timer.resume();
+        } else {
+            self.timer.pause();
+        }
+    }
+
     pub fn permission(&mut self, frame: &Value, active: bool, out: &mut Output) {
         let key = &frame["id"];
         let params = &frame["params"];
@@ -96,6 +111,7 @@ impl Stream {
             return;
         }
         self.approvals.insert(call.into(), key.clone());
+        self.sync_timer();
         out.emit(Event::Request(Approval {
             id: id(),
             title: format!("OpenCode · {title}"),
@@ -112,6 +128,7 @@ impl Stream {
             return;
         }
         self.approvals.remove(call);
+        self.sync_timer();
         let choice = if answer.allow { "allow" } else { "deny" };
         reply(&request["id"], request[choice].as_str(), out);
     }
@@ -180,6 +197,7 @@ impl Stream {
                 let finished = matches!(status, "completed" | "failed" | "cancelled");
                 if !finished {
                     self.active_tools.insert(call.into());
+                    self.sync_timer();
                 }
                 let msg = self.tools.entry(call.into()).or_insert_with(|| {
                     let mut m = Message::new("tool", "").identified(&msg_id);
@@ -208,6 +226,7 @@ impl Stream {
                     if let Some(key) = self.approvals.remove(call) {
                         out.emit(Event::Resolved(key));
                     }
+                    self.sync_timer();
                 }
             }
             "usage_update" => {
@@ -219,6 +238,8 @@ impl Stream {
     }
 
     pub fn finish(&mut self, result: &Value, out: &mut Output) {
+        let elapsed = self.timer.elapsed();
+        self.timer.reset();
         self.approvals.clear();
         self.chunk = None;
         self.tools.clear();
@@ -234,9 +255,12 @@ impl Stream {
                 .used
                 .or_else(|| usage["totalTokens"].as_u64())
                 .unwrap_or_else(|| input.saturating_add(output));
-            out.emit(Event::Usage(
-                json!({"input":input,"output":output,"total":total,"context":self.context}),
-            ));
+            let mut payload =
+                json!({"input":input,"output":output,"total":total,"context":self.context});
+            if let Some(speed) = elapsed.and_then(|d| token_speed(output, d)) {
+                payload["speed"] = json!(speed);
+            }
+            out.emit(Event::Usage(payload));
         }
         match str_at(result, "stopReason") {
             "end_turn" => {}

@@ -311,3 +311,73 @@ fn groups_parallel_codex_tools_and_counts_consecutive_tool_steps() -> Result<()>
     assert_eq!(by_id["r2"], by_id["a1"]);
     Ok(())
 }
+
+#[test]
+fn token_usage_prefers_last_context_and_calculates_speed_excluding_tools() -> Result<()> {
+    let mut codex = adapter();
+    let mut out = Output::default();
+    codex.frame(
+        json!({"method":"turn/started","params":{"turn":{"id":"turn-usage"}}}),
+        &mut out,
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(65));
+    // 工具执行期间应暂停模型计时，不拉低 token 速度。
+    codex.frame(
+        json!({"method":"item/started","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"sleep 1","status":"inProgress"}}}),
+        &mut out,
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    codex.frame(
+        json!({"method":"item/completed","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"sleep 1","status":"completed"}}}),
+        &mut out,
+    )?;
+    codex.frame(
+        json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "last":{"inputTokens":210000,"outputTokens":1000,"totalTokens":211000},
+            "total":{"inputTokens":2373000,"outputTokens":35000,"totalTokens":2408000},
+            "modelContextWindow":828000
+        }}}),
+        &mut out,
+    )?;
+    let usage = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Usage(v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage["input"], 210000);
+    assert_eq!(usage["output"], 1000);
+    assert_eq!(usage["total"], 211000);
+    assert_eq!(usage["context"], 828000);
+    assert_eq!(
+        usage["cumulative"],
+        json!({"input":2373000,"output":35000,"total":2408000})
+    );
+    // 扣除 120ms 工具耗时后，有效生成耗时约 65ms，1000 tokens 速度应显著大于 1000/0.185 ≈ 5400。
+    let speed = usage["speed"].as_f64().unwrap();
+    assert!(speed > 6000.0, "expected tool duration excluded, got {speed}");
+
+    // 缺少 last 时回退到 total，兼容旧协议与极简测试夹具。
+    out.events.clear();
+    codex.frame(
+        json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "total":{"inputTokens":12000,"outputTokens":50,"totalTokens":12050},
+            "modelContextWindow":200000
+        }}}),
+        &mut out,
+    )?;
+    let fallback = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Usage(v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(fallback["input"], 12000);
+    assert_eq!(fallback["output"], 50);
+    assert_eq!(fallback["total"], 12050);
+    Ok(())
+}

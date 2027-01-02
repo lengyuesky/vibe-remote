@@ -5,7 +5,10 @@ use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use models::models;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::process::Command;
 use vibe_agent_api::*;
 
@@ -14,6 +17,8 @@ pub struct Claude {
     fork: Option<(String, String)>,
     partials: HashMap<String, String>,
     stream_turns: HashMap<String, String>,
+    pending_approvals: HashSet<String>,
+    timer: StepTimer,
     text_seen: bool,
     running: bool,
 }
@@ -25,8 +30,17 @@ impl Claude {
             fork,
             partials: HashMap::new(),
             stream_turns: HashMap::new(),
+            pending_approvals: HashSet::new(),
+            timer: StepTimer::default(),
             text_seen: false,
             running: false,
+        }
+    }
+    fn sync_timer(&mut self) {
+        if self.pending_approvals.is_empty() {
+            self.timer.resume();
+        } else {
+            self.timer.pause();
         }
     }
     fn send(&mut self, input: Input, out: &mut Output) -> Result<()> {
@@ -49,6 +63,8 @@ impl Claude {
             self.text_seen = false;
             self.partials.clear();
             self.stream_turns.clear();
+            self.pending_approvals.clear();
+            self.timer.start();
         }
         self.running = true;
         out.send(json!({"type":"user","uuid":input.id,"session_id":self.session,"parent_tool_use_id":null,
@@ -65,9 +81,20 @@ impl Claude {
         let context = frame["modelUsage"]
             .as_object()
             .and_then(|models| models.values().find_map(|m| m["contextWindow"].as_u64()));
-        out.emit(Event::Usage(
-            json!({"input":input,"output":output,"total":input+output,"context":context}),
-        ));
+        let elapsed = frame["duration_api_ms"]
+            .as_u64()
+            .filter(|&ms| ms > 0)
+            .or_else(|| frame["duration_ms"].as_u64().filter(|&ms| ms > 0))
+            .map(Duration::from_millis)
+            .or_else(|| self.timer.elapsed());
+        let mut payload =
+            json!({"input":input,"output":output,"total":input+output,"context":context});
+        if let Some(speed) = elapsed.and_then(|d| token_speed(output, d)) {
+            payload["speed"] = json!(speed);
+        }
+        out.emit(Event::Usage(payload));
+        self.pending_approvals.clear();
+        self.timer.reset();
         self.running = false;
         if frame["is_error"] == true || frame["subtype"] != "success" {
             let reason = if let Some(code) = frame["api_error_status"].as_u64() {
@@ -238,8 +265,13 @@ impl Adapter for Claude {
     }
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()> {
         match action {
-            Action::Send(input, _)|Action::Steer(input)=> self.send(input,out)?,
-            Action::Answer(reply)=>out.send(Self::answer(reply)),
+            Action::Send(input, _) | Action::Steer(input) => self.send(input, out)?,
+            Action::Answer(reply) => {
+                self.pending_approvals
+                    .remove(&reply.request["request_id"].to_string());
+                self.sync_timer();
+                out.send(Self::answer(reply));
+            }
             Action::Interrupt=>out.send(json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}})),
             Action::Compact=>self.send(Input{id:id(),text:"/compact".into(),attachments:vec![]},out)?,
             Action::Revert(_)=>bail!("本机 Claude Code 暂无结构化回退接口"),
@@ -250,8 +282,24 @@ impl Adapter for Claude {
         let subtype = str_at(&frame, "subtype");
         let assistant = str_at(&frame, "parent_tool_use_id");
         match str_at(&frame, "type") {
-            "control_request" => Self::request(frame, out),
-            "control_cancel_request" => out.emit(Event::Resolved(frame["request_id"].clone())),
+            "control_request" => {
+                let key = frame["request_id"].to_string();
+                let before = out.events.len();
+                Self::request(frame, out);
+                if out.events[before..]
+                    .iter()
+                    .any(|event| matches!(event, Event::Request(_)))
+                {
+                    self.pending_approvals.insert(key);
+                    self.sync_timer();
+                }
+            }
+            "control_cancel_request" => {
+                self.pending_approvals
+                    .remove(&frame["request_id"].to_string());
+                self.sync_timer();
+                out.emit(Event::Resolved(frame["request_id"].clone()));
+            }
             "control_response" => {
                 let response = &frame["response"];
                 if response["request_id"] == "init" {
@@ -565,5 +613,50 @@ mod tests {
             &mut out,
         );
         assert_eq!(out.frames[0]["response"]["subtype"], "error");
+    }
+
+    #[test]
+    fn result_reports_token_speed_from_api_duration() -> Result<()> {
+        let launch = Launch {
+            program: "claude".into(),
+            cwd: ".".into(),
+            options: Options::default(),
+            native_id: None,
+            fork: false,
+            stream: false,
+        };
+        let mut claude = Claude::new(&launch, None);
+        let mut out = Output::default();
+        claude.frame(
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "result": "ok",
+                "duration_api_ms": 2000,
+                "duration_ms": 9000,
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 20,
+                    "cache_read_input_tokens": 30,
+                    "output_tokens": 90
+                },
+                "modelUsage": {"claude": {"contextWindow": 200000}}
+            }),
+            &mut out,
+        )?;
+        let usage = out
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::Usage(v) => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(usage["input"], 150);
+        assert_eq!(usage["output"], 90);
+        assert_eq!(usage["total"], 240);
+        assert_eq!(usage["context"], 200000);
+        assert_eq!(usage["speed"], 45.0);
+        Ok(())
     }
 }

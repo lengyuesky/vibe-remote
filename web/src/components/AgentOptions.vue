@@ -24,8 +24,18 @@ const levels: Record<string, string> = {
 const fallbackEfforts: Record<string, string[]> = {
   codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
-  opencode: ['low', 'medium', 'high'],
+  opencode: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+}
+function normalizeModel(agent: string, raw?: string | null) {
+  const value = (raw || '').trim()
+  if (!value || agent !== 'opencode') return value
+  const idx = value.indexOf('#')
+  if (idx > 0 && idx < value.length - 1) {
+    const variant = value.slice(idx + 1)
+    if (!variant.includes('/') && !/\s/.test(variant)) return value.slice(0, idx)
+  }
+  return value
 }
 
 watch(options, () => { manual.value = false; resetEffort.value = false })
@@ -46,23 +56,26 @@ watch([() => props.hostId, () => props.agent, () => props.cwd, refresh], async (
   }
 }, { immediate: true })
 
+const defaultModel = computed(() => normalizeModel(props.agent, catalog.value?.defaultModel))
 const models = computed(() => {
-  const names = new Set(catalog.value?.models.map(m => m.model) ?? props.models)
-  if (options.value.model) names.add(options.value.model)
+  const source = catalog.value?.models.map(m => normalizeModel(props.agent, m.model)) ?? props.models?.map(m => normalizeModel(props.agent, m)) ?? []
+  const names = new Set(source.filter(Boolean))
+  const current = normalizeModel(props.agent, options.value.model)
+  if (current) names.add(current)
   return [...names]
 })
 const choice = computed({
-  get: () => manual.value ? '-' : options.value.model || '',
+  get: () => manual.value ? '-' : normalizeModel(props.agent, options.value.model),
   set(value: string) {
     // 模型 ID 不能以短横线开头。
     manual.value = value === '-'
     if (!manual.value) options.value.model = value || undefined
   },
 })
-const model = computed(() => options.value.model || catalog.value?.defaultModel)
-const entry = computed(() => catalog.value?.models.find(m => m.model === model.value))
+const model = computed(() => normalizeModel(props.agent, options.value.model) || defaultModel.value)
+const entry = computed(() => catalog.value?.models.find(m => normalizeModel(props.agent, m.model) === model.value))
 const defaultEffort = computed(() => entry.value?.defaultEffort ??
-  (model.value === catalog.value?.defaultModel ? catalog.value?.defaultEffort : undefined))
+  (model.value === defaultModel.value ? catalog.value?.defaultEffort : undefined))
 const efforts = computed(() => {
   if (entry.value?.efforts) return entry.value.efforts
   const fallback = [...(fallbackEfforts[props.agent] || [])]
@@ -88,7 +101,7 @@ watch(() => entry.value?.efforts, available => {
         </button>
       </div>
       <select class="control" aria-label="模型" v-model="choice">
-        <option value="">{{ agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ catalog?.defaultModel ? ' · ' + catalog.defaultModel : '' }}</option>
+        <option value="">{{ agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ defaultModel ? ' · ' + defaultModel : '' }}</option>
         <option v-for="name in models" :key="name" :value="name">{{ name }}</option>
         <option value="-">手动填写…</option>
       </select>

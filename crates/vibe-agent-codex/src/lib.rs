@@ -9,7 +9,10 @@ pub use models::models;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tokio::process::Command;
 use vibe_agent_api::*;
 
@@ -43,6 +46,26 @@ fn initialize(name: &str, version: &str) -> Value {
     }})
 }
 
+fn usage_breakdown(bucket: &Value) -> Option<(u64, u64, u64)> {
+    if !bucket.is_object() {
+        return None;
+    }
+    let input = bucket["inputTokens"].as_u64().unwrap_or_default();
+    let output = bucket["outputTokens"].as_u64().unwrap_or_default();
+    let total = bucket["totalTokens"]
+        .as_u64()
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| input.saturating_add(output));
+    (input > 0 || output > 0 || total > 0).then_some((input, output, total))
+}
+
+fn is_tool_item(item: &Value) -> bool {
+    matches!(
+        str_at(item, "type"),
+        "commandExecution" | "mcpToolCall" | "collabAgentToolCall" | "fileChange"
+    )
+}
+
 pub struct Codex {
     launch: Launch,
     thread_id: String,
@@ -61,6 +84,10 @@ pub struct Codex {
     step_had_tool: bool,
     step_finished: bool,
     item_steps: HashMap<String, String>,
+    active_tools: HashSet<String>,
+    pending_approvals: HashSet<String>,
+    timer: StepTimer,
+    last_total_output: u64,
 }
 
 impl Codex {
@@ -83,6 +110,10 @@ impl Codex {
             step_had_tool: false,
             step_finished: false,
             item_steps: HashMap::new(),
+            active_tools: HashSet::new(),
+            pending_approvals: HashSet::new(),
+            timer: StepTimer::default(),
+            last_total_output: 0,
         }
     }
     fn reset_steps(&mut self) {
@@ -91,6 +122,18 @@ impl Codex {
         self.step_had_tool = false;
         self.step_finished = false;
         self.item_steps.clear();
+        self.active_tools.clear();
+        self.pending_approvals.clear();
+        self.timer.reset();
+    }
+    fn sync_timer(&mut self) {
+        if !self.active_tools.is_empty() || !self.pending_approvals.is_empty() {
+            self.timer.pause();
+        } else if self.step_finished {
+            self.timer.start();
+        } else {
+            self.timer.resume();
+        }
     }
     fn step_for(&mut self, item_id: &str, role: &str) -> Option<String> {
         if !matches!(role, "reasoning" | "assistant" | "tool") {
@@ -194,7 +237,19 @@ impl Codex {
             });
         }
         if self.turn_id.as_deref() != Some(turn_id) {
-            self.reset_steps();
+            let preserve_timer = self.turn_id.is_none() && self.timer.elapsed().is_some();
+            self.step = None;
+            self.step_is_reasoning = false;
+            self.step_had_tool = false;
+            self.step_finished = false;
+            self.item_steps.clear();
+            self.active_tools.clear();
+            self.pending_approvals.clear();
+            if !preserve_timer {
+                self.timer.start();
+            }
+        } else {
+            self.timer.ensure_started();
         }
         self.turn_id = Some(turn_id.to_string());
         if std::mem::take(&mut self.stop_on_start) {
@@ -403,12 +458,15 @@ impl Adapter for Codex {
         let mut params = json!({"threadId":self.thread_id});
         let (id, method) = match action {
             Action::Answer(answer) => {
+                self.pending_approvals.remove(&answer.request["id"].to_string());
+                self.sync_timer();
                 self.reviews.resolved(&answer.request["id"]);
                 out.send(permissions::response(answer)?);
                 return Ok(());
             }
             Action::Send(input, options) => {
                 self.starting = Some(input.id.clone());
+                self.timer.start();
                 params["input"] = json!(user_input(&input));
                 params["clientUserMessageId"] = json!(input.id);
                 if !options.model.is_empty() {
@@ -464,7 +522,16 @@ impl Adapter for Codex {
         };
         let p = &frame["params"];
         if frame.get("id").is_some() {
+            let key = frame["id"].to_string();
+            let before = out.events.len();
             permissions::request(frame, &mut self.reviews, out);
+            if out.events[before..]
+                .iter()
+                .any(|event| matches!(event, Event::Request(_)))
+            {
+                self.pending_approvals.insert(key);
+                self.sync_timer();
+            }
             return Ok(());
         }
         if let Some(tid) = p["threadId"].as_str()
@@ -521,10 +588,48 @@ impl Adapter for Codex {
                 if self.step.is_some() {
                     self.step_finished = true;
                 }
-                let total = &p["tokenUsage"]["total"];
-                out.emit(Event::Usage(json!({"input":total["inputTokens"],"output":total["outputTokens"],"total":total["totalTokens"],"context":p["tokenUsage"]["modelContextWindow"]})));
+                let last = usage_breakdown(&p["tokenUsage"]["last"]);
+                let cumulative = usage_breakdown(&p["tokenUsage"]["total"]);
+                let step_output = if let Some((_, out_tokens, _)) = last {
+                    if let Some((_, c_out, _)) = cumulative {
+                        self.last_total_output = c_out;
+                    }
+                    out_tokens
+                } else if let Some((_, c_out, _)) = cumulative {
+                    let delta = c_out.saturating_sub(self.last_total_output);
+                    self.last_total_output = c_out;
+                    delta
+                } else {
+                    0
+                };
+                let speed = self
+                    .timer
+                    .elapsed()
+                    .and_then(|elapsed| token_speed(step_output, elapsed));
+                if let Some((input, output, total)) = last.or(cumulative) {
+                    let mut payload = json!({
+                        "input": input,
+                        "output": output,
+                        "total": total,
+                        "context": p["tokenUsage"]["modelContextWindow"]
+                    });
+                    if let Some((c_in, c_out, c_total)) = cumulative {
+                        payload["cumulative"] =
+                            json!({"input": c_in, "output": c_out, "total": c_total});
+                    }
+                    if let Some(speed) = speed {
+                        payload["speed"] = json!(speed);
+                    }
+                    out.emit(Event::Usage(payload));
+                }
+                self.timer.start();
+                if !self.active_tools.is_empty() || !self.pending_approvals.is_empty() {
+                    self.timer.pause();
+                }
             }
             "serverRequest/resolved" => {
+                self.pending_approvals.remove(&p["requestId"].to_string());
+                self.sync_timer();
                 self.reviews.resolved(&p["requestId"]);
                 out.emit(Event::Resolved(p["requestId"].clone()));
             }
@@ -539,6 +644,15 @@ impl Adapter for Codex {
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 let complete = method == "item/completed";
+                let item_id = str_at(item, "id");
+                if is_tool_item(item) && !item_id.is_empty() {
+                    if complete {
+                        self.active_tools.remove(item_id);
+                    } else {
+                        self.active_tools.insert(item_id.to_owned());
+                    }
+                    self.sync_timer();
+                }
                 if complete {
                     self.reviews.remove(p);
                 } else {

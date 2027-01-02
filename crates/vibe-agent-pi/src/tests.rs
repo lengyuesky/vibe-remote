@@ -291,3 +291,30 @@ fn emits_thinking_level_from_state_when_supported() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn reports_token_speed_for_assistant_message() -> Result<()> {
+    let mut pi = start_turn()?;
+    let mut out = Output::default();
+    pi.frame(
+        json!({"type":"message_start","message":{"role":"assistant"}}),
+        &mut out,
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(65));
+    pi.frame(
+        json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop",
+            "content":[{"type":"text","text":"完成"}],
+            "usage":{"input":100,"output":20,"totalTokens":120}}}),
+        &mut out,
+    )?;
+    let usage = out
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Usage(v) => Some(v),
+            _ => None,
+        })
+        .unwrap();
+    assert!(usage["speed"].as_f64().is_some_and(|s| s > 0.0));
+    Ok(())
+}

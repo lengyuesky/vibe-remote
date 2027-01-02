@@ -23,18 +23,41 @@ const effortNames: Record<string, string> = {
 const fallbackEfforts: Record<string, string[]> = {
   codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
-  opencode: ['low', 'medium', 'high'],
+  opencode: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+}
+function splitOpencodeModel(raw: string) {
+  const trimmed = raw.trim()
+  const idx = trimmed.indexOf('#')
+  if (idx > 0 && idx < trimmed.length - 1) {
+    const model = trimmed.slice(0, idx)
+    const variant = trimmed.slice(idx + 1)
+    if (!variant.includes('/') && !/\s/.test(variant)) {
+      return { model, variant: fallbackEfforts.opencode.includes(variant) ? variant : '' }
+    }
+  }
+  return { model: trimmed, variant: '' }
 }
 const props = defineProps<{ hostId: string; session: Session; active: boolean; visible?: boolean; trusted?: boolean; enabled: boolean; canEdit: boolean }>()
 const emit = defineEmits<{ edit: [] }>()
 const detectedCatalog = ref<ModelCatalog | null>(null)
 const catalogLoading = ref(false)
 const updating = ref<'' | 'model' | 'effort'>('')
-const explicitModel = computed(() => props.session.options.model || props.session.activeModel || props.session.defaultModel || '')
-const explicitEffort = computed(() => props.session.options.effort || props.session.activeEffort || props.session.defaultEffort || '')
-const currentModel = computed(() => explicitModel.value || detectedCatalog.value?.defaultModel || '')
-const currentModelEntry = computed(() => detectedCatalog.value?.models?.find(m => m.model === currentModel.value))
+function normalizeModel(raw?: string | null) {
+  const value = (raw || '').trim()
+  if (!value) return ''
+  return props.session.agent === 'opencode' ? splitOpencodeModel(value).model : value
+}
+function modelInlineEffort(raw?: string | null) {
+  if (props.session.agent !== 'opencode' || !raw) return ''
+  return splitOpencodeModel(raw).variant
+}
+const selectedModel = computed(() => normalizeModel(props.session.options.model))
+const catalogDefaultModel = computed(() => normalizeModel(detectedCatalog.value?.defaultModel))
+const explicitModel = computed(() => normalizeModel(props.session.options.model || props.session.activeModel || props.session.defaultModel))
+const explicitEffort = computed(() => props.session.options.effort || props.session.activeEffort || props.session.defaultEffort || modelInlineEffort(props.session.options.model || props.session.activeModel || props.session.defaultModel))
+const currentModel = computed(() => explicitModel.value || catalogDefaultModel.value)
+const currentModelEntry = computed(() => detectedCatalog.value?.models?.find(m => normalizeModel(m.model) === currentModel.value))
 const defaultEffort = computed(() => {
   const entry = currentModelEntry.value
   if (entry) {
@@ -42,15 +65,20 @@ const defaultEffort = computed(() => {
     if (entry.defaultEffort) return entry.defaultEffort
   }
   const catalog = detectedCatalog.value
-  if (catalog?.defaultEffort && (!currentModel.value || !catalog.defaultModel || currentModel.value === catalog.defaultModel)) {
+  const inlineDefault = modelInlineEffort(catalog?.defaultModel)
+  if (inlineDefault && (!currentModel.value || !catalogDefaultModel.value || currentModel.value === catalogDefaultModel.value)) {
+    return inlineDefault
+  }
+  if (catalog?.defaultEffort && (!currentModel.value || !catalogDefaultModel.value || currentModel.value === catalogDefaultModel.value)) {
     return catalog.defaultEffort
   }
   return ''
 })
 const currentEffort = computed(() => explicitEffort.value || defaultEffort.value)
 const availableModels = computed(() => {
-  const names = new Set(detectedCatalog.value?.models?.map(m => m.model) ?? props.session.features?.models)
-  if (props.session.options.model) names.add(props.session.options.model)
+  const source = detectedCatalog.value?.models?.map(m => normalizeModel(m.model)) ?? props.session.features?.models?.map(normalizeModel) ?? []
+  const names = new Set(source.filter(Boolean))
+  if (selectedModel.value) names.add(selectedModel.value)
   if (currentModel.value) names.add(currentModel.value)
   return [...names]
 })
@@ -58,8 +86,9 @@ const availableEfforts = computed(() => {
   const list = currentModelEntry.value?.efforts
     ? [...currentModelEntry.value.efforts]
     : [...(fallbackEfforts[props.session.agent] || [])]
-  const selected = props.session.options.effort
-  if (selected && !list.includes(selected)) list.push(selected)
+  for (const level of [props.session.options.effort, currentEffort.value]) {
+    if (level && !list.includes(level)) list.push(level)
+  }
   return list
 })
 const showEffort = computed(() => props.session.agent !== 'shell' && (availableEfforts.value.length > 0 || !!currentEffort.value))
@@ -161,11 +190,16 @@ async function applyOption(patch: { model?: string; effort?: string }) {
   const next: Options = Object.fromEntries(
     Object.entries(props.session.options).filter(([, value]) => !!value),
   ) as Options
-  if ('model' in patch) {
-    if (patch.model) next.model = patch.model
+  if (next.model) {
+    const clean = normalizeModel(next.model)
+    if (clean) next.model = clean
     else delete next.model
-    const targetName = next.model || detectedCatalog.value?.defaultModel || ''
-    const targetEntry = detectedCatalog.value?.models?.find(m => m.model === targetName)
+  }
+  if ('model' in patch) {
+    if (patch.model) next.model = normalizeModel(patch.model)
+    else delete next.model
+    const targetName = next.model || catalogDefaultModel.value
+    const targetEntry = detectedCatalog.value?.models?.find(m => normalizeModel(m.model) === targetName)
     if (targetEntry?.efforts && next.effort && !targetEntry.efforts.includes(next.effort)) {
       delete next.effort
     }
@@ -481,12 +515,12 @@ async function saveQueued() {
             </button>
             <div v-if="modelOpen" class="menu" role="menu" aria-label="选择模型">
               <div v-if="restartBlocked" class="menu-caption warning">请等当前队列结束后切换模型</div>
-              <button role="menuitemradio" tabindex="-1" :aria-checked="!session.options.model"
+              <button role="menuitemradio" tabindex="-1" :aria-checked="!selectedModel"
                 :disabled="restartBlocked || !!updating" @click="applyOption({ model: '' })">
-                <span class="ellipsis">{{ session.agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ detectedCatalog?.defaultModel ? ' · ' + detectedCatalog.defaultModel : '' }}</span>
+                <span class="ellipsis">{{ session.agent === 'opencode' ? '沿用 OpenCode 设置' : '本机默认' }}{{ catalogDefaultModel ? ' · ' + catalogDefaultModel : '' }}</span>
               </button>
               <button v-for="name in availableModels" :key="name" role="menuitemradio" tabindex="-1"
-                :aria-checked="session.options.model === name"
+                :aria-checked="selectedModel === name"
                 :disabled="restartBlocked || !!updating" @click="applyOption({ model: name })">
                 <span class="ellipsis">{{ name }}</span>
               </button>

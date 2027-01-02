@@ -7,7 +7,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
-use vibe_agent_api::{Action, Approval, Input, Message, Options, Revert, clipped, id, now};
+use vibe_agent_api::{
+    Action, Approval, Input, Message, Options, Revert, clipped, id, now, opencode_model,
+    split_opencode_model,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -479,6 +482,43 @@ impl Session {
     }
 }
 
+fn normalize_opencode_session(session: &mut Session) {
+    if session.agent != "opencode" {
+        return;
+    }
+    let split = |raw: &str| {
+        let (base, variant) = split_opencode_model(raw);
+        if variant.is_some() && opencode_model(base) {
+            let effort = variant
+                .filter(|s| Options::supports_effort("opencode", s))
+                .map(str::to_owned);
+            Some((base.to_owned(), effort))
+        } else {
+            None
+        }
+    };
+    if let Some((base, effort)) = split(&session.options.model) {
+        session.options.model = base;
+        if session.options.effort.is_empty()
+            && let Some(level) = effort
+        {
+            session.options.effort = level;
+        }
+    }
+    if let Some((base, effort)) = session.active_model.as_deref().and_then(split) {
+        session.active_model = Some(base);
+        if session.active_effort.is_none() {
+            session.active_effort = effort;
+        }
+    }
+    if let Some((base, effort)) = session.default_model.as_deref().and_then(split) {
+        session.default_model = Some(base);
+        if session.default_effort.is_none() {
+            session.default_effort = effort;
+        }
+    }
+}
+
 pub(crate) fn open(dir: &Path) -> Result<(Connection, Settings, HashMap<String, Session>)> {
     let db = Connection::open(dir.join("agents.sqlite3"))?;
     db.execute_batch("PRAGMA journal_mode=WAL;
@@ -498,6 +538,7 @@ pub(crate) fn open(dir: &Path) -> Result<(Connection, Settings, HashMap<String, 
         let mut stmt = db.prepare("SELECT meta FROM sessions")?;
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
             let mut session: Session = serde_json::from_str(&row?)?;
+            normalize_opencode_session(&mut session);
             session.control(None);
             session.revision += 1;
             if session.running() || !session.approvals.is_empty() || !session.queue.is_empty() {
@@ -623,5 +664,35 @@ fn interrupted_fork_remains_read_only_after_restart() -> Result<()> {
     assert!(restored.fork_pending);
     assert!(restored.copying_from.is_none());
     assert!(restored.native_id.is_none());
+    Ok(())
+}
+
+#[test]
+fn open_cleans_legacy_opencode_model_variant_suffix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, _, _) = open(dir.path())?;
+    let mut legacy = Session::new(
+        "pc",
+        ".".into(),
+        "opencode",
+        "chat",
+        "旧会话",
+        Options {
+            model: "magpie/pirten/gemini-4-neon-high#xhigh".into(),
+            ..Default::default()
+        },
+    );
+    legacy.active_model = Some("magpie/pirten/gemini-4-neon-high#xhigh".into());
+    legacy.persist(&db)?;
+    drop(db);
+    let (_, _, sessions) = open(dir.path())?;
+    let restored = &sessions[&legacy.id];
+    assert_eq!(restored.options.model, "magpie/pirten/gemini-4-neon-high");
+    assert_eq!(restored.options.effort, "xhigh");
+    assert_eq!(
+        restored.active_model.as_deref(),
+        Some("magpie/pirten/gemini-4-neon-high")
+    );
+    assert_eq!(restored.active_effort.as_deref(), Some("xhigh"));
     Ok(())
 }

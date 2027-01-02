@@ -22,17 +22,34 @@ fn config<'a>(result: &'a Value, key: &str) -> Option<&'a Value> {
         .find(|o| o["id"] == key)
 }
 
-fn current_model<'a>(result: &'a Value) -> Option<&'a str> {
-    config(result, "model")
+fn current_model(result: &Value) -> Option<(&str, Option<&str>)> {
+    let raw = config(result, "model")
         .and_then(|o| o["currentValue"].as_str())
         .or_else(|| result["models"]["currentModelId"].as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    let (base, variant) = split_opencode_model(raw);
+    let effort = variant.filter(|s| Options::supports_effort("opencode", s));
+    (!base.is_empty()).then_some((base, effort))
 }
 
 fn current_effort<'a>(result: &'a Value) -> Option<&'a str> {
     config(result, "effort")
         .and_then(|o| o["currentValue"].as_str())
         .filter(|s| Options::supports_effort("opencode", s))
+}
+
+fn normalize_launch(launch: &Launch) -> Launch {
+    let mut normalized = launch.clone();
+    let (base, variant) = split_opencode_model(&launch.options.model);
+    if variant.is_some() && opencode_model(base) {
+        normalized.options.model = base.to_owned();
+        if normalized.options.effort.is_empty()
+            && let Some(level) = variant.filter(|s| Options::supports_effort("opencode", s))
+        {
+            normalized.options.effort = level.to_owned();
+        }
+    }
+    normalized
 }
 
 pub struct OpenCode {
@@ -48,7 +65,7 @@ pub struct OpenCode {
 impl OpenCode {
     pub fn new(launch: &Launch) -> Self {
         Self {
-            launch: launch.clone(),
+            launch: normalize_launch(launch),
             waiting: Some("init".into()),
             session: String::new(),
             ready: false,
@@ -112,18 +129,19 @@ impl OpenCode {
             Some(o) => (array(&o["options"]), "value"),
             None => (array(&result["models"]["availableModels"]), "modelId"),
         };
-        let names: Vec<_> = choices
-            .iter()
-            .map(|o| str_at(o, key))
-            .filter(|s| opencode_model(s))
-            .map(str::to_owned)
-            .collect();
+        let mut names: Vec<String> = Vec::new();
+        for o in choices {
+            let name = split_opencode_model(str_at(o, key)).0;
+            if opencode_model(name) && !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
         if !names.is_empty() {
             out.emit(Event::Features("models", names));
         }
         if !model.is_empty() {
             if let Some(o) = option {
-                if o["currentValue"] != *model {
+                if split_opencode_model(str_at(o, "currentValue")).0 != *model {
                     self.request(
                         "model",
                         "session/set_config_option",
@@ -132,7 +150,8 @@ impl OpenCode {
                     );
                     return Ok(());
                 }
-            } else if result["models"]["currentModelId"] != *model {
+            } else if split_opencode_model(str_at(&result["models"], "currentModelId")).0 != *model
+            {
                 // 旧版 OpenCode 只实现了 ACP 的 models 接口。
                 self.request(
                     "legacy-model",
@@ -165,12 +184,14 @@ impl OpenCode {
                 return Ok(());
             }
         }
-        if let Some(current) = current_model(result) {
+        let mut inline_effort = None;
+        if let Some((current, variant)) = current_model(result) {
             out.emit(Event::Model(current.to_owned()));
+            inline_effort = variant;
         } else if !self.launch.options.model.is_empty() {
             out.emit(Event::Model(self.launch.options.model.clone()));
         }
-        if let Some(current) = current_effort(result) {
+        if let Some(current) = current_effort(result).or(inline_effort) {
             out.emit(Event::Effort(current.to_owned()));
         } else if !self.launch.options.effort.is_empty() {
             out.emit(Event::Effort(self.launch.options.effort.clone()));
@@ -204,8 +225,10 @@ impl OpenCode {
             "model" | "legacy-model" => {
                 if key == "model" {
                     ensure!(
-                        config(result, "model")
-                            .is_some_and(|o| o["currentValue"] == self.launch.options.model),
+                        config(result, "model").is_some_and(|o| {
+                            split_opencode_model(str_at(o, "currentValue")).0
+                                == self.launch.options.model
+                        }),
                         "OpenCode 未应用所选模型"
                     );
                 }
@@ -226,7 +249,7 @@ impl OpenCode {
 
 impl Adapter for OpenCode {
     fn start(&self, launch: &Launch) -> Result<Command> {
-        launch.options.validate("opencode")?;
+        normalize_launch(launch).options.validate("opencode")?;
         let mut cmd = Command::new(&launch.program);
         cmd.arg("acp");
         Ok(cmd)
@@ -247,7 +270,7 @@ impl Adapter for OpenCode {
                 if !text.is_empty() {
                     parts.insert(0, json!({"type":"text","text":text}));
                 }
-                self.stream = stream::Stream::default();
+                self.stream = stream::Stream::started();
                 self.request(
                     &key,
                     "session/prompt",

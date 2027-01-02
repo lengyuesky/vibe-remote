@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
@@ -62,9 +62,24 @@ fn valid_model(model: &str) -> bool {
     model.len() <= 250 && !model.starts_with('-') && !model.contains(char::is_control)
 }
 
+pub fn split_opencode_model(name: &str) -> (&str, Option<&str>) {
+    let trimmed = name.trim();
+    if let Some((base, variant)) = trimmed.split_once('#')
+        && !base.is_empty()
+        && !variant.is_empty()
+        && !variant.contains('/')
+        && !variant.contains(char::is_whitespace)
+        && !variant.contains(char::is_control)
+    {
+        return (base, Some(variant));
+    }
+    (trimmed, None)
+}
+
 pub fn opencode_model(name: &str) -> bool {
     valid_model(name)
         && !name.contains(char::is_whitespace)
+        && !name.contains('#')
         && name.split_once('/').is_some_and(|(provider, model)| {
             !provider.is_empty()
                 && !model.is_empty()
@@ -72,6 +87,65 @@ pub fn opencode_model(name: &str) -> bool {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         })
+}
+
+/// 至少 50ms 且有实际输出 token 时才报告生成速度，避免瞬时响应产生噪声或除零异常。
+pub fn token_speed(output_tokens: u64, elapsed: Duration) -> Option<f64> {
+    if output_tokens == 0 || elapsed < Duration::from_millis(50) {
+        return None;
+    }
+    let secs = elapsed.as_secs_f64();
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let tps = (output_tokens as f64 / secs * 10.0).round() / 10.0;
+    (tps.is_finite() && tps > 0.0).then_some(tps)
+}
+
+/// 计量单次或单轮模型响应耗时，自动扣除工具执行与审批等待时间。
+#[derive(Debug, Default)]
+pub struct StepTimer {
+    started: Option<Instant>,
+    paused_at: Option<Instant>,
+    paused: Duration,
+}
+
+impl StepTimer {
+    pub fn start(&mut self) {
+        self.started = Some(Instant::now());
+        self.paused_at = None;
+        self.paused = Duration::ZERO;
+    }
+
+    pub fn ensure_started(&mut self) {
+        if self.started.is_none() {
+            self.start();
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if self.started.is_some() && self.paused_at.is_none() {
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused = self.paused.saturating_add(at.elapsed());
+        }
+    }
+
+    pub fn elapsed(&self) -> Option<Duration> {
+        let start = self.started?;
+        let extra = self.paused_at.map_or(Duration::ZERO, |at| at.elapsed());
+        Some(start.elapsed().saturating_sub(self.paused.saturating_add(extra)))
+    }
+
+    pub fn reset(&mut self) {
+        self.started = None;
+        self.paused_at = None;
+        self.paused = Duration::ZERO;
+    }
 }
 
 impl ModelCatalog {
@@ -422,4 +496,41 @@ pub trait Adapter: Send {
     fn initialize(&self) -> Initialize<'_>;
     fn frame(&mut self, value: Value, out: &mut Output) -> Result<()>;
     fn input(&mut self, action: Action, out: &mut Output) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_and_validates_opencode_models() {
+        assert_eq!(
+            split_opencode_model("magpie/pirten/gemini-4-neon-high#xhigh"),
+            ("magpie/pirten/gemini-4-neon-high", Some("xhigh"))
+        );
+        assert_eq!(split_opencode_model("demo/model"), ("demo/model", None));
+        assert!(opencode_model("magpie/pirten/gemini-4-neon-high"));
+        assert!(!opencode_model("magpie/pirten/gemini-4-neon-high#xhigh"));
+    }
+
+    #[test]
+    fn token_speed_ignores_zero_and_too_short_durations() {
+        assert_eq!(token_speed(0, Duration::from_secs(1)), None);
+        assert_eq!(token_speed(50, Duration::from_millis(10)), None);
+        assert_eq!(token_speed(100, Duration::from_secs(2)), Some(50.0));
+        assert_eq!(token_speed(123, Duration::from_secs(2)), Some(61.5));
+    }
+
+    #[test]
+    fn step_timer_excludes_paused_intervals() {
+        let mut timer = StepTimer::default();
+        timer.start();
+        std::thread::sleep(Duration::from_millis(30));
+        timer.pause();
+        std::thread::sleep(Duration::from_millis(50));
+        timer.resume();
+        let elapsed = timer.elapsed().unwrap();
+        assert!(elapsed >= Duration::from_millis(20));
+        assert!(elapsed < Duration::from_millis(65));
+    }
 }

@@ -2,7 +2,7 @@
 use crate::history::content_text;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use vibe_agent_api::{Event, Message, Output, id, str_at};
+use vibe_agent_api::{Event, Message, Output, StepTimer, id, str_at, token_speed};
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -11,6 +11,7 @@ pub(super) struct Stream {
     step: Option<String>,
     assistant: Option<String>,
     tools: HashMap<String, (String, Option<String>)>,
+    timer: StepTimer,
 }
 
 impl Stream {
@@ -19,6 +20,7 @@ impl Stream {
         self.step = None;
         self.assistant = None;
         self.tools.clear();
+        self.timer.reset();
     }
 
     fn assistant_end(&mut self, msg: &Value, out: &mut Output) {
@@ -31,6 +33,8 @@ impl Stream {
             message.assistant_turn = self.step.clone();
             out.message(message);
         }
+        let elapsed = self.timer.elapsed();
+        self.timer.reset();
         let usage = &msg["usage"];
         if usage.is_object() {
             let count = |key: &str| usage[key].as_u64().unwrap_or_default();
@@ -39,9 +43,12 @@ impl Stream {
                 .saturating_add(count("cacheWrite"));
             let output = count("output");
             let total = count("totalTokens").max(input.saturating_add(output));
-            out.emit(Event::Usage(
-                json!({"input":input,"output":output,"total":total,"context":self.context}),
-            ));
+            let mut payload =
+                json!({"input":input,"output":output,"total":total,"context":self.context});
+            if let Some(speed) = elapsed.and_then(|d| token_speed(output, d)) {
+                payload["speed"] = json!(speed);
+            }
+            out.emit(Event::Usage(payload));
         }
     }
 
@@ -100,6 +107,7 @@ impl Stream {
             "message_start" if msg["role"] == "assistant" => {
                 self.step = Some(id());
                 self.assistant = None;
+                self.timer.start();
             }
             "message_update" => {
                 let update = &frame["assistantMessageEvent"];

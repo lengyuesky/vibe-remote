@@ -44,7 +44,14 @@ export interface Session {
   status: 'idle' | 'running' | 'approval' | 'question' | 'error' | 'interrupted' | 'ended'
   approvals: Approval[]
   queue: { id: string; text: string; attachments: string[] }[]
-  usage?: { input: number; output: number; total: number; context?: number }
+  usage?: {
+    input: number
+    output: number
+    total: number
+    context?: number
+    speed?: number
+    cumulative?: { input: number; output: number; total: number }
+  }
   pid?: number
   features?: { models?: string[]; commands?: string[]; skills?: string[]; mcp?: string[] }
 }

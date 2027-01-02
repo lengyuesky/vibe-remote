@@ -207,7 +207,7 @@ fn cancellation_waits_for_matching_response_and_errors_stay_local() -> Result<()
 
 #[test]
 fn options_reject_foreign_permissions_and_invalid_models() {
-    for model in ["--help", "no-provider", "/empty", "a/", "a/b\nc"] {
+    for model in ["--help", "no-provider", "/empty", "a/", "a/b\nc", "a/b#xhigh"] {
         assert!(
             Options {
                 model: model.into(),
@@ -301,5 +301,61 @@ fn assistant_steps_group_parallel_tools_and_advance_after_completion() -> Result
         update(json!({"sessionUpdate":"tool_call_update","toolCallId":"t3","status":"completed","title":"edit A"})),
     )?;
     assert_eq!(step(&late), s2);
+    Ok(())
+}
+
+#[test]
+fn normalizes_model_variant_suffix_and_reports_token_speed() -> Result<()> {
+    let mut c = OpenCode::new(&Launch {
+        program: "opencode".into(),
+        cwd: "/repo".into(),
+        options: Options {
+            model: "magpie/pirten/gemini-4-neon-high#xhigh".into(),
+            ..Default::default()
+        },
+        native_id: None,
+        fork: false,
+        stream: true,
+    });
+    assert_eq!(c.launch.options.model, "magpie/pirten/gemini-4-neon-high");
+    assert_eq!(c.launch.options.effort, "xhigh");
+    start(&mut c)?;
+    let open = frame(
+        &mut c,
+        json!({"id":"open","result":{"sessionId":"ses_test","configOptions":[
+            {"id":"model","currentValue":"magpie/pirten/gemini-4-neon-high#xhigh","options":[
+                {"value":"magpie/pirten/gemini-4-neon-high#xhigh"},
+                {"value":"magpie/pirten/gemini-4-neon-high"}
+            ]},
+            {"id":"effort","currentValue":"xhigh","options":[{"value":"high"},{"value":"xhigh"}]}
+        ]}}),
+    )?;
+    assert!(open.events.iter().any(|e| matches!(
+        e,
+        Event::Features("models", list) if list == &vec!["magpie/pirten/gemini-4-neon-high".to_owned()]
+    )));
+    assert!(open.events.iter().any(|e| matches!(
+        e,
+        Event::Model(m) if m == "magpie/pirten/gemini-4-neon-high"
+    )));
+    assert!(open.events.iter().any(|e| matches!(
+        e,
+        Event::Effort(level) if level == "xhigh"
+    )));
+    send(&mut c, "turn")?;
+    std::thread::sleep(std::time::Duration::from_millis(65));
+    let done = frame(
+        &mut c,
+        json!({"id":"turn","result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":30,"totalTokens":150}}}),
+    )?;
+    let usage = done
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Usage(v) => Some(v),
+            _ => None,
+        })
+        .unwrap();
+    assert!(usage["speed"].as_f64().is_some_and(|s| s > 0.0));
     Ok(())
 }

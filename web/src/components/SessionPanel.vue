@@ -27,11 +27,26 @@ function tokens(value: number) {
 function exactTokens(value: number) {
   return Number.isFinite(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'
 }
+function formatSpeed(value?: number) {
+  if (value == null || !Number.isFinite(value) || value <= 0) return ''
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} tok/s`
+}
+const tokenSpeed = computed(() => formatSpeed(s.value?.usage?.speed))
 const usageTitle = computed(() => {
   const u = s.value?.usage
   if (!u?.total) return ''
-  return `输入 ${exactTokens(u.input)} · 输出 ${exactTokens(u.output)} · 合计 ${exactTokens(u.total)} Token` +
-    (u.context ? ` · 窗口 ${exactTokens(u.context)}` : '')
+  const parts = [
+    `输入 ${exactTokens(u.input)}`,
+    `输出 ${exactTokens(u.output)}`,
+    `合计 ${exactTokens(u.total)} Token`,
+  ]
+  if (u.context) parts.push(`窗口 ${exactTokens(u.context)}`)
+  if (tokenSpeed.value) parts.push(`速度 ${tokenSpeed.value}`)
+  let text = parts.join(' · ')
+  if (u.cumulative?.total && u.cumulative.total !== u.total) {
+    text += `（会话累计：输入 ${exactTokens(u.cumulative.input)} · 输出 ${exactTokens(u.cumulative.output)} · 合计 ${exactTokens(u.cumulative.total)} Token）`
+  }
+  return text
 })
 const contextPercent = computed(() => {
   const usage = s.value?.usage
@@ -418,9 +433,9 @@ async function confirmRequest() {
           :title="partialTurns ? `用户 ${turnCount} 轮 · 已知助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮，旧版接入端或缓存可能缺少部分历史` : `用户 ${turnCount} 轮 · 助手 ${assistantTurns} 轮（含工具调用）· 合计 ${totalTurns} 轮`"
           :aria-label="`用户 ${turnCount} 轮，${partialTurns ? '已知' : ''}助手 ${assistantTurns} 轮，总计 ${totalTurns} 轮`"
         >对话 {{ turnCount }}/{{ totalTurns }} 轮 · 助手 {{ assistantTurns }}</span>
-        <span v-if="s.usage?.total" class="grow" :title="usageTitle">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span></span>
+        <span v-if="s.usage?.total" class="grow" :title="usageTitle">输入 {{ tokens(s.usage.input) }} · 输出 {{ tokens(s.usage.output) }} · 合计 {{ tokens(s.usage.total) }} Token<span v-if="s.usage.context"> · 窗口 {{ tokens(s.usage.context) }}</span><span v-if="tokenSpeed"> · {{ tokenSpeed }}</span></span>
         <span v-if="contextPercent != null" class="context-meter" :class="contextPercent >= 95 ? 'danger' : contextPercent >= 80 ? 'warning' : 'accent'"
-          role="progressbar" aria-label="上下文窗口占比" :aria-valuenow="Math.min(100, Number(contextPercent.toFixed(1)))" :title="`累计 Token / 上下文窗口：${contextPercent.toFixed(1)}%`">
+          role="progressbar" aria-label="上下文窗口占比" :aria-valuenow="Math.min(100, Number(contextPercent.toFixed(1)))" :title="`当前上下文 Token / 上下文窗口：${contextPercent.toFixed(1)}%`">
           <i :style="{ width: Math.min(100, contextPercent) + '%' }" />
         </span>
       </div>
