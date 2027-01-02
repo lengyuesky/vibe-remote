@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { RefreshCw, RotateCcw, Cpu, MemoryStick, HardDrive, Activity, Database, History } from 'lucide-vue-next'
+import { RefreshCw, RotateCcw, Cpu, MemoryStick, HardDrive, Activity, Database, History, ChevronRight } from 'lucide-vue-next'
 import { rpc, state } from '../bridge'
+import { openSettingsPage } from '../bench'
 import { confirmDialog } from '../dialog'
 import { machines, online } from '../catalog'
-import type { HostInfo, Settings } from '../groups'
+import type { HostInfo, HostStorage, Settings } from '../groups'
 import { alertUser, bytes, report } from '../ui'
 import AgentStatus from './AgentStatus.vue'
 import UpdatePanel from './UpdatePanel.vue'
@@ -13,6 +14,7 @@ const props = defineProps<{ id: string; management?: boolean }>()
 const defaults: Settings = { idleMinutes: 30, maxParallel: 8, codexHistory: true, claudeHistory: true, piHistory: true, opencodeHistory: true }
 const keys = Object.keys(defaults) as (keyof Settings)[]
 const info = ref<HostInfo>()
+const storage = ref<HostStorage>()
 const base = ref<Settings>()
 const settings = ref<Settings>()
 const busy = ref(false)
@@ -24,8 +26,14 @@ defineExpose({ dirty, busy })
 let sequence = 0
 async function metrics() {
   const n = ++sequence
-  const data = await rpc<HostInfo>(props.id, 'host.info')
-  if (n === sequence) info.value = data
+  const [data, hostStorage] = await Promise.all([
+    rpc<HostInfo>(props.id, 'host.info'),
+    rpc<HostStorage>(props.id, 'host.storage').catch(() => undefined),
+  ])
+  if (n === sequence) {
+    info.value = data
+    storage.value = hostStorage
+  }
 }
 function setSettings(config: Settings, patch: Partial<Settings> = {}) {
   base.value = config
@@ -119,6 +127,14 @@ watch(() => online(props.id), ready => { if (ready) load() }, { immediate: true 
       <div class="row wrap muted small"><span>会话 {{ machines[id]?.sessions.length || 0 }}</span><span>运行实例 {{ machines[id]?.sessions.filter(s => s.pid).length || 0 }}</span><span>活动终端 {{ machines[id]?.sessions.filter(s => s.mode === 'terminal' && s.pid).length || 0 }}</span>
         <button v-if="state.admin" type="button" class="btn small" :disabled="busy || loading" @click="clear">清理缓存</button>
       </div>
+      <div class="storage-summary row spread wrap">
+        <div class="small">
+          <strong class="row"><Database />接入端数据</strong>
+          <p class="muted small" v-if="storage">总占用 {{ bytes(storage.totalBytes) }} · 消息 {{ storage.sessions.messages }} 条 · 附件 {{ storage.attachments.files }} 个<span v-if="storage.reclaimableBytes"> · 可释放 {{ bytes(storage.reclaimableBytes) }}</span></p>
+          <p class="muted small" v-else>缓存 {{ info.cacheBytes != null ? bytes(info.cacheBytes) : '—' }} · 查看与维护主机数据</p>
+        </div>
+        <button type="button" class="btn small" :disabled="busy" @click="openSettingsPage('storage', id)">管理数据<ChevronRight /></button>
+      </div>
       <div class="stack tight"><strong>授权根目录</strong><code v-for="path of info.roots" :key="path">{{ path }}</code><span class="muted">普通 Shell 由主机{{ info.shell ? '启用' : '关闭' }}</span></div>
     </template>
     <AgentStatus v-if="!management" :id="id" />
@@ -136,6 +152,8 @@ fieldset { padding: 0; margin: 0; border: none; min-width: 0; }
 .stats > div { padding: 10px 12px; background: var(--panel); border-radius: 8px; font-size: 13px; font-weight: 500; }
 .stats span { font-size: 12px; color: var(--muted); font-weight: 400; margin-bottom: 6px; }
 .tight { gap: 5px; }
+.storage-summary { padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); gap: 8px; }
+.storage-summary strong svg { width: 14px; height: 14px; color: var(--accent); }
 pre { margin: 10px 0; white-space: pre-wrap; font-size: 12px; }
 summary { cursor: pointer; }
 </style>

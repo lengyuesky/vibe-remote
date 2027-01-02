@@ -99,3 +99,66 @@ export interface HostInfo {
   cacheBytes?: number
   diagnostics: string[]
 }
+export interface SqliteDbMetrics {
+  bytes: number
+  walBytes: number
+  freelistBytes: number
+}
+export interface HostStorage {
+  collectedAt: number
+  diskFree: number | null
+  totalBytes: number
+  reclaimableBytes: number
+  segments: {
+    sessions: number
+    attachments: number
+    runtime: number
+    memoryCache: number
+  }
+  databases: {
+    agents: SqliteDbMetrics
+    host: SqliteDbMetrics
+    workspace: SqliteDbMetrics
+  }
+  sessions: {
+    total: number
+    active: number
+    archived: number
+    pinned: number
+    cleanableArchived: number
+    cleanableArchivedMessages: number
+    cleanableOlder7d: number
+    cleanableOlder7dMessages: number
+    cleanableOlder30d: number
+    cleanableOlder30dMessages: number
+    cleanableInactive: number
+    cleanableInactiveMessages: number
+    messages: number
+    hiddenHistory: number
+  }
+  attachments: {
+    files: number
+    bytes: number
+    expiredFiles: number
+    expiredBytes: number
+    cleanableFiles: number
+    cleanableBytes: number
+    protectedFiles: number
+  }
+  commands: {
+    total: number
+    completed: number
+    pending: number
+  }
+  memory: {
+    indexed: number
+    bytes: number
+    idleReleasable: number
+  }
+}
+export interface HostStorageMaintainResult {
+  ok: boolean
+  action: string
+  summary: Record<string, number | boolean>
+  storage: HostStorage
+}

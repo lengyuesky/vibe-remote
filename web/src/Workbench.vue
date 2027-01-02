@@ -112,8 +112,26 @@ const title = computed(() => {
     const t = focused.value
     return t.id ? session(t.hostId, t.id)?.title || t.title : t.title
   }
-  return { activity: '动态', projects: '项目', view: '工作台', files: currentProject.value?.name || '项目工具', devices: '设备管理' }[view.screen]
+  return { activity: '动态', projects: '项目', view: '工作台', files: currentProject.value?.name || '项目工具', devices: '设备管理', settings: '设置' }[view.screen]
 })
+const showMobileTop = computed(() => !mobile.value || !(view.screen === 'settings' && view.settingsPage))
+const showMobileNav = computed(() => mobile.value && view.screen !== 'view' && view.screen !== 'files' && !(view.screen === 'settings' && view.settingsPage))
+watch(mobile, small => {
+  if (small && view.dialog === 'settings') {
+    view.dialog = ''
+    view.screen = 'settings'
+  } else if (!small && view.screen === 'settings') {
+    view.screen = 'activity'
+    view.dialog = 'settings'
+  }
+})
+function switchMobileScreen(target: 'activity' | 'projects' | 'devices' | 'settings') {
+  if (view.screen === 'settings' && view.settingsPage && settings.value && !settings.value.canLeave()) return
+  if (target === 'projects') {
+    view.settingsPage = ''
+    view.screen = 'projects'
+  } else show(target)
+}
 const mobileTabs = ref(false)
 const returnTo = ref<'activity' | 'projects' | 'view'>('activity')
 const pending = computed(() => state.admin ? requests.value.length + pendingHosts.value.length : 0)
@@ -286,7 +304,7 @@ onUnmounted(() => {
 
 <template>
   <main class="bench">
-    <header class="top row">
+    <header v-if="showMobileTop" class="top row">
       <template v-if="mobile">
         <button v-if="view.screen === 'view' || view.screen === 'files'" class="icon" aria-label="返回" @click="mobileReturn"><ArrowLeft /></button>
         <img v-else :alt="state.site.name" src="/icon-192.png" />
@@ -322,7 +340,7 @@ onUnmounted(() => {
         <button class="icon" title="文件与 Git" aria-label="文件与 Git" @click="switchRight"><FolderKanban /></button>
       </template>
       <button class="icon" v-else title="命令面板" aria-label="命令面板" @click="show('search')"><Search /></button>
-      <button class="icon" v-if="!mobile || view.screen !== 'view' || !view.tabs.length" :title="'偏好设置 · ' + shortcutLabel('keySettings')" aria-label="偏好设置" @click="show('settings')"><Settings2 /></button>
+      <button class="icon" v-if="!mobile || (view.screen !== 'view' && view.screen !== 'settings') || (view.screen === 'view' && !view.tabs.length)" :title="'偏好设置 · ' + shortcutLabel('keySettings')" aria-label="偏好设置" @click="show('settings')"><Settings2 /></button>
     </header>
     <div class="announcement row" v-if="state.site.announcement && state.site.announcement !== dismissed" role="status">
       <Megaphone /><span class="grow">{{ state.site.announcement }}</span>
@@ -335,6 +353,7 @@ onUnmounted(() => {
         <Activity><StartView v-if="!hosts.length && !pending" /></Activity>
       </section>
       <section class="mobile-page" v-if="mobile && view.screen === 'devices'"><Devices /></section>
+      <section class="mobile-settings-page" v-if="mobile && view.screen === 'settings'"><Settings ref="settings" inline /></section>
       <Transition name="slide" :css="floatLeft && !prefs.reduceMotion">
         <aside class="left" :class="{ overlay: floatLeft }" v-show="left" :style="{ width: mobile ? '100%' : prefs.leftSize + 'px' }">
           <Projects @opened="dismissLeft" /><div class="grip" v-if="!mobile" @pointerdown="resize($event,'leftSize')" />
@@ -376,11 +395,11 @@ onUnmounted(() => {
       <span class="row" v-if="currentMachine?.agents.length"><span v-for="a of currentMachine.agents.filter(a => a.available && a.id !== 'shell')" :key="a.id" :title="a.version">{{ a.name }}</span></span>
       <span v-if="state.version">v{{ state.version }}</span>
     </footer>
-    <nav class="mobile-nav" aria-label="主导航" v-else-if="mobile && view.screen !== 'view' && view.screen !== 'files'">
-      <button :class="{ selected: view.screen === 'activity' }" @click="show('activity')"><Bell />动态<span class="badge" v-if="unread">{{ unread }}</span></button>
-      <button :class="{ selected: view.screen === 'projects' }" @click="view.screen = 'projects'"><FolderKanban />项目</button>
-      <button :class="{ selected: view.screen === 'devices' }" @click="show('devices')"><MonitorSmartphone />设备管理<span class="badge" v-if="pending">{{ pending }}</span></button>
-      <button :class="{ selected: view.dialog === 'settings' }" @click="show('settings')"><Settings2 />设置</button>
+    <nav class="mobile-nav" aria-label="主导航" v-else-if="showMobileNav">
+      <button :class="{ selected: view.screen === 'activity' }" @click="switchMobileScreen('activity')"><Bell />动态<span class="badge" v-if="unread">{{ unread }}</span></button>
+      <button :class="{ selected: view.screen === 'projects' }" @click="switchMobileScreen('projects')"><FolderKanban />项目</button>
+      <button :class="{ selected: view.screen === 'devices' }" @click="switchMobileScreen('devices')"><MonitorSmartphone />设备管理<span class="badge" v-if="pending">{{ pending }}</span></button>
+      <button :class="{ selected: view.screen === 'settings' }" @click="switchMobileScreen('settings')"><Settings2 />设置</button>
     </nav>
   </main>
   <Modal v-if="view.dialog === 'devices'" title="设备管理" :width="570" @close="show('')"><Devices /></Modal>
@@ -394,7 +413,7 @@ onUnmounted(() => {
   <PairHost v-if="view.dialog === 'pair'" />
   <ProjectPicker v-if="view.dialog === 'project'" :host-id="view.hostId" @close="show('')" @added="projectAdded" />
   <NewSession v-if="view.dialog === 'create'" />
-  <Settings v-if="view.dialog === 'settings'" ref="settings" />
+  <Settings v-if="!mobile && view.dialog === 'settings'" ref="settings" />
   <HistoryView v-if="view.dialog === 'history'" />
   <Palette v-if="view.dialog === 'search'" :panels="!firstHost" :shell="!!shellsAllowed" @left="switchLeft" @right="switchRight" @terminal="switchTerminal" />
 </template>
@@ -463,6 +482,7 @@ html[data-density=compact] .status-line { padding-block: 2px; }
 .status-line { flex: none; background: var(--titlebar); border-top: 1px solid var(--border); color: var(--muted); padding: 4px 13px; font-size: 11px; gap: 14px; }
 .status-line svg { height: 12px; width: 12px; }
 .mobile-page { overflow: auto; width: 100%; padding: 14px; }
+.mobile-settings-page { width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .mobile-nav { display: flex; padding: 4px 6px calc(4px + var(--safe-bottom)); background: var(--titlebar); border-top: 1px solid var(--border); }
 .mobile-nav button { display: flex; align-items: center; justify-content: center; flex: 1; gap: 3px; padding: 9px 0 6px; flex-direction: column; color: var(--muted); font-size: 11px; }
 .mobile-nav button.selected { color: var(--accent); background: var(--accent-soft); font-weight: 550; border-radius: 12px; }

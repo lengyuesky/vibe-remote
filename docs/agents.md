@@ -102,6 +102,8 @@ type Settings = {idleMinutes:number,maxParallel:number,codexHistory:boolean,clau
 | agent.settings | {} | Settings |
 | agent.configure | Partial<Settings> | Settings |
 | agent.clearCache | {} | {ok:true} |
+| host.storage | {} | 脱敏后的接入端存储统计（`agents.sqlite3`、`host.sqlite3`、`workspace.sqlite3`、临时附件、内存缓存与可清理计数，不含路径与正文） |
+| host.storage.maintain | {action,scope?} | 仅管理员。执行分项维护（`clearCache`、`clearAttachments`、`pruneSessions`、`clearCommands`、`restoreHiddenHistory`、`vacuum`）并返回结果摘要与最新存储快照 |
 | session.list | {} | Session[]，含归档。v0.4.3 起可带临时字段 background（后台任务数）和 copyingFrom（复制中的源会话 ID）；重启时不会恢复这些运行状态 |
 | session.get | {id} | {session:Session,messages:Message[],terminal:string,seq:number,turns:number,totalTurns?:number}，turns 为用户发起的轮数（不含 supplement），totalTurns 为 turns 加去重后的 assistant 消息数，均按接入端保存的完整历史统计。旧版不返回 totalTurns |
 | session.create | {agent,cwd,mode,title?,options?,cols?,rows?} | Session，默认取得控制权。普通终端 agent=shell，mode=terminal |

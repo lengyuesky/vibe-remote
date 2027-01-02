@@ -6,10 +6,12 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
+pub use files::AttachmentStats;
 use tokio::sync::Semaphore;
 
 #[derive(Clone)]
@@ -99,6 +101,43 @@ impl Workspace {
 
     pub fn roots(&self) -> &[PathBuf] {
         &self.0.roots
+    }
+
+    pub fn private_dir(&self) -> &Path {
+        &self.0.private
+    }
+
+    fn active_uploads(&self) -> HashSet<String> {
+        self.0
+            .uploads
+            .lock()
+            .map(|u| u.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn attachment_stats(&self, protected: &HashSet<PathBuf>) -> AttachmentStats {
+        let active = self.active_uploads();
+        files::attachment_stats(&self.0.private, protected, &active)
+    }
+
+    pub fn clear_attachments(
+        &self,
+        protected: &HashSet<PathBuf>,
+        only_expired: bool,
+    ) -> (usize, u64) {
+        let active = self.active_uploads();
+        files::clear_attachments(&self.0.private, protected, &active, only_expired)
+    }
+
+    pub fn db_metrics(&self) -> Result<(u64, u64, u64)> {
+        let db = self.db()?;
+        let path = self.0.private.join("workspace.sqlite3");
+        Ok(sqlite_metrics(&db, &path))
+    }
+
+    pub fn compact_db(&self, run_vacuum: bool) -> Result<()> {
+        let db = self.db()?;
+        compact_sqlite(&db, run_vacuum)
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -285,4 +324,39 @@ impl Workspace {
             _ => bail!("未知的工作区操作"),
         }
     }
+}
+
+pub fn sqlite_metrics(db: &Connection, path: &Path) -> (u64, u64, u64) {
+    let file_len = |p: PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let main_bytes = file_len(path.to_path_buf());
+    let mut wal_name = path.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal_bytes = file_len(PathBuf::from(wal_name));
+    let mut shm_name = path.as_os_str().to_os_string();
+    shm_name.push("-shm");
+    let shm_bytes = file_len(PathBuf::from(shm_name));
+    let page_size: u64 = db
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let freelist_count: u64 = db
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let freelist_bytes = page_size.saturating_mul(freelist_count);
+    let total_bytes = main_bytes
+        .saturating_add(wal_bytes)
+        .saturating_add(shm_bytes);
+    (total_bytes, wal_bytes, freelist_bytes)
+}
+
+pub fn compact_sqlite(db: &Connection, run_vacuum: bool) -> Result<()> {
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    if run_vacuum {
+        db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    db.execute_batch("PRAGMA shrink_memory;")?;
+    Ok(())
 }

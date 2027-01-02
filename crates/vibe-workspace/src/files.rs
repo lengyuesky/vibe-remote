@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, Metadata},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -53,6 +53,130 @@ pub(crate) fn expire_attachments(private: &Path) {
             }
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AttachmentStats {
+    pub files: usize,
+    pub bytes: u64,
+    pub expired_files: usize,
+    pub expired_bytes: u64,
+    pub cleanable_files: usize,
+    pub cleanable_bytes: u64,
+    pub protected_files: usize,
+}
+
+fn dir_files_and_bytes(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    (files, bytes)
+}
+
+fn is_protected_dir(dir: &Path, protected: &HashSet<PathBuf>) -> bool {
+    protected.iter().any(|path| path.starts_with(dir))
+}
+
+pub(crate) fn attachment_stats(
+    private: &Path,
+    protected: &HashSet<PathBuf>,
+    active_uploads: &HashSet<String>,
+) -> AttachmentStats {
+    let mut stats = AttachmentStats::default();
+    let folder = private.join("attachments");
+    if dunce::canonicalize(&folder).as_ref().ok() != Some(&folder) {
+        return stats;
+    }
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return stats;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if Uuid::parse_str(&name).is_err() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = folder.join(&name);
+        let (files, bytes) = dir_files_and_bytes(&path);
+        stats.files += files;
+        stats.bytes = stats.bytes.saturating_add(bytes);
+        let busy = active_uploads.contains(&name) || is_protected_dir(&path, protected);
+        if busy {
+            stats.protected_files += files;
+            continue;
+        }
+        stats.cleanable_files += files;
+        stats.cleanable_bytes = stats.cleanable_bytes.saturating_add(bytes);
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > ATTACHMENT_TTL);
+        if expired {
+            stats.expired_files += files;
+            stats.expired_bytes = stats.expired_bytes.saturating_add(bytes);
+        }
+    }
+    stats
+}
+
+pub(crate) fn clear_attachments(
+    private: &Path,
+    protected: &HashSet<PathBuf>,
+    active_uploads: &HashSet<String>,
+    only_expired: bool,
+) -> (usize, u64) {
+    let folder = private.join("attachments");
+    if dunce::canonicalize(&folder).as_ref().ok() != Some(&folder) {
+        return (0, 0);
+    }
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return (0, 0);
+    };
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if Uuid::parse_str(&name).is_err() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = folder.join(&name);
+        if active_uploads.contains(&name) || is_protected_dir(&path, protected) {
+            continue;
+        }
+        if only_expired {
+            let expired = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ATTACHMENT_TTL);
+            if !expired {
+                continue;
+            }
+        }
+        let (files, bytes) = dir_files_and_bytes(&path);
+        if fs::remove_dir_all(&path).is_ok() {
+            removed_files += files;
+            freed_bytes = freed_bytes.saturating_add(bytes);
+        }
+    }
+    (removed_files, freed_bytes)
 }
 
 fn version(m: &Metadata) -> Result<String> {

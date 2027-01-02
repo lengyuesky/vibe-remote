@@ -7,7 +7,7 @@ import { hosts, host, loadProjects, machines, online, removed, session, upsert }
 import type { Session } from './groups'
 import { mobile, prefs, report } from './ui'
 
-export type Screen = 'activity' | 'devices' | 'projects' | 'view' | 'files'
+export type Screen = 'activity' | 'devices' | 'projects' | 'settings' | 'view' | 'files'
 export type Dialog = 'pair' | 'devices' | 'settings' | 'create' | 'history' | 'project' | 'search' | 'activity' | ''
 export type Tab = {
   key: string
@@ -20,6 +20,7 @@ export type Tab = {
 }
 export const view = reactive({
   screen: 'activity' as Screen, dialog: '' as Dialog, hostId: '', cwd: '', historyAgent: '',
+  settingsPage: '', settingsHostId: '',
   tabs: [] as Tab[], primary: '', secondary: '', focus: '', split: 'horizontal',
   maximized: false, shell: '', showShell: false, rightOverlay: false,
 })
@@ -38,10 +39,26 @@ export function switchHost(id: string, cwd?: string) {
 }
 export function show(dialog: Dialog, historyAgent = '') {
   view.historyAgent = historyAgent
-  if (mobile.value && (dialog === 'devices' || dialog === 'activity')) {
+  if (mobile.value && (dialog === 'devices' || dialog === 'activity' || dialog === 'settings')) {
     view.dialog = ''
+    if (dialog === 'settings' && view.screen !== 'settings') view.settingsPage = ''
+    else if (dialog !== 'settings') view.settingsPage = ''
     view.screen = dialog
-  } else view.dialog = dialog
+  } else {
+    if (dialog !== 'settings') view.settingsPage = ''
+    view.dialog = dialog
+  }
+}
+export function openSettingsPage(page = '', hostId = '') {
+  if (hostId) view.settingsHostId = hostId
+  if (mobile.value) {
+    view.dialog = ''
+    view.screen = 'settings'
+    view.settingsPage = page
+  } else {
+    view.settingsPage = page
+    view.dialog = 'settings'
+  }
 }
 export function create(hostId = view.hostId, cwd = view.cwd) {
   switchHost(hostId, cwd)
@@ -230,7 +247,7 @@ export function useLayout() {
   onUnmounted(() => {
     disposed = true
     clearTimeout(saveTimer)
-    Object.assign(view, { screen: 'activity', dialog: '', hostId: '', cwd: '', tabs: [], primary: '', secondary: '', focus: '', shell: '', showShell: false, maximized: false, rightOverlay: false })
+    Object.assign(view, { screen: 'activity', dialog: '', hostId: '', cwd: '', settingsPage: '', settingsHostId: '', tabs: [], primary: '', secondary: '', focus: '', shell: '', showShell: false, maximized: false, rightOverlay: false })
   })
   return startPage
 }

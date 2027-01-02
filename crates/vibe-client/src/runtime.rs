@@ -4,14 +4,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio::sync::{RwLock, broadcast};
 use vibe_agent::Manager;
 use vibe_protocol::{Command, VERSION, db, digest, now, update::Updater};
-use vibe_workspace::Workspace;
+use vibe_workspace::{Workspace, compact_sqlite, sqlite_metrics};
 
 pub enum Updates {
     Cli(Updater),
@@ -24,6 +24,7 @@ pub struct Runtime {
     pub agents: Manager,
     pub events: broadcast::Sender<Value>,
     store: Mutex<Connection>,
+    store_path: PathBuf,
     metrics: Arc<Mutex<sysinfo::System>>,
     since: Instant,
     shell: bool,
@@ -44,7 +45,8 @@ impl Runtime {
             config.programs.clone(),
             events.clone(),
         )?;
-        let store = db(&dir.join("host.sqlite3"))?;
+        let store_path = dir.join("host.sqlite3");
+        let store = db(&store_path)?;
         store.execute_batch(
             "CREATE TABLE IF NOT EXISTS commands(
                 browser TEXT,id TEXT,fingerprint TEXT,created INTEGER,result TEXT,
@@ -70,6 +72,7 @@ impl Runtime {
             events,
             agents,
             store: Mutex::new(store),
+            store_path,
             metrics: Arc::new(Mutex::new(system)),
             since: Instant::now(),
             shell: config.shell,
@@ -123,7 +126,7 @@ impl Runtime {
         );
         if matches!(
             method,
-            "agent.configure" | "agent.clearCache" | "host.update"
+            "agent.configure" | "agent.clearCache" | "host.update" | "host.storage.maintain"
         ) {
             ensure!(admin, "请使用已通过双重验证的管理员账号");
         }
@@ -162,6 +165,7 @@ impl Runtime {
             method,
             "host.ping"
                 | "host.info"
+                | "host.storage"
                 | "fs.list"
                 | "fs.search"
                 | "fs.read"
@@ -224,6 +228,8 @@ impl Runtime {
         match method {
             "host.ping" => Ok(json!({"time":now()})),
             "host.info" => self.info().await,
+            "host.storage" => self.storage().await,
+            "host.storage.maintain" => self.maintain(&params).await,
             "host.update" => {
                 let op = params["op"].as_str().context("请指定操作")?;
                 if op == "install" && !matches!(self.updates, Updates::Desktop(_)) {
@@ -283,6 +289,183 @@ impl Runtime {
         value["roots"] = json!(self.workspace.roots());
         value["shell"] = json!(self.shell);
         Ok(value)
+    }
+    async fn disk_free(&self) -> Result<Option<u64>> {
+        let dir = self.workspace.private_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            sysinfo::Disks::new_with_refreshed_list()
+                .ok()
+                .and_then(|disks| {
+                    disks
+                        .iter()
+                        .filter(|v| dir.starts_with(v.mount_point()))
+                        .max_by_key(|v| v.mount_point().as_os_str().len())
+                        .map(|v| v.available_space())
+                })
+        })
+        .await
+        .map_err(Into::into)
+    }
+    async fn storage(&self) -> Result<Value> {
+        let protected = self.agents.protected_attachments().await;
+        let agents = self.agents.storage_report().await?;
+        let attachments = self.workspace.attachment_stats(&protected);
+        let (ws_bytes, ws_wal, ws_freelist) = self.workspace.db_metrics()?;
+        let (host_bytes, host_wal, host_freelist, cmd_total, cmd_completed, cmd_pending) = {
+            let db = self.store.lock().unwrap();
+            let (bytes, wal, freelist) = sqlite_metrics(&db, &self.store_path);
+            let total: usize = db
+                .query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let completed: usize = db
+                .query_row(
+                    "SELECT count(*) FROM commands WHERE result IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            (bytes, wal, freelist, total, completed, total.saturating_sub(completed))
+        };
+        let disk_free = self.disk_free().await?;
+        let runtime_bytes = host_bytes.saturating_add(ws_bytes);
+        let total_bytes = agents
+            .db_bytes
+            .saturating_add(attachments.bytes)
+            .saturating_add(runtime_bytes)
+            .saturating_add(agents.cache_bytes);
+        let sqlite_reclaimable = agents
+            .db_wal_bytes
+            .saturating_add(agents.db_freelist_bytes)
+            .saturating_add(host_wal)
+            .saturating_add(host_freelist)
+            .saturating_add(ws_wal)
+            .saturating_add(ws_freelist);
+        let reclaimable_bytes = attachments
+            .cleanable_bytes
+            .saturating_add(agents.cache_bytes)
+            .saturating_add(sqlite_reclaimable);
+        Ok(json!({
+            "collectedAt": now(),
+            "diskFree": disk_free,
+            "totalBytes": total_bytes,
+            "reclaimableBytes": reclaimable_bytes,
+            "segments": {
+                "sessions": agents.db_bytes,
+                "attachments": attachments.bytes,
+                "runtime": runtime_bytes,
+                "memoryCache": agents.cache_bytes,
+            },
+            "databases": {
+                "agents": { "bytes": agents.db_bytes, "walBytes": agents.db_wal_bytes, "freelistBytes": agents.db_freelist_bytes },
+                "host": { "bytes": host_bytes, "walBytes": host_wal, "freelistBytes": host_freelist },
+                "workspace": { "bytes": ws_bytes, "walBytes": ws_wal, "freelistBytes": ws_freelist },
+            },
+            "sessions": {
+                "total": agents.total_sessions,
+                "active": agents.active_sessions,
+                "archived": agents.archived_sessions,
+                "pinned": agents.pinned_sessions,
+                "cleanableArchived": agents.cleanable_archived,
+                "cleanableArchivedMessages": agents.cleanable_archived_messages,
+                "cleanableOlder7d": agents.cleanable_older_7d,
+                "cleanableOlder7dMessages": agents.cleanable_older_7d_messages,
+                "cleanableOlder30d": agents.cleanable_older_30d,
+                "cleanableOlder30dMessages": agents.cleanable_older_30d_messages,
+                "cleanableInactive": agents.cleanable_inactive,
+                "cleanableInactiveMessages": agents.cleanable_inactive_messages,
+                "messages": agents.total_messages,
+                "hiddenHistory": agents.hidden_history,
+            },
+            "attachments": {
+                "files": attachments.files,
+                "bytes": attachments.bytes,
+                "expiredFiles": attachments.expired_files,
+                "expiredBytes": attachments.expired_bytes,
+                "cleanableFiles": attachments.cleanable_files,
+                "cleanableBytes": attachments.cleanable_bytes,
+                "protectedFiles": attachments.protected_files,
+            },
+            "commands": {
+                "total": cmd_total,
+                "completed": cmd_completed,
+                "pending": cmd_pending,
+            },
+            "memory": {
+                "indexed": agents.indexed,
+                "bytes": agents.cache_bytes,
+                "idleReleasable": agents.idle_releasable,
+            },
+        }))
+    }
+    async fn maintain(&self, params: &Value) -> Result<Value> {
+        let action = params["action"].as_str().context("请指定维护操作")?;
+        let summary = match action {
+            "clearCache" => {
+                let (freed_bytes, released_idle) = self.agents.clear_cache().await?;
+                json!({ "freedBytes": freed_bytes, "releasedIdle": released_idle })
+            }
+            "clearAttachments" => {
+                let scope = params["scope"].as_str().unwrap_or("all");
+                ensure!(matches!(scope, "all" | "expired"), "未知的附件清理范围");
+                let protected = self.agents.protected_attachments().await;
+                let (removed_files, freed_bytes) = self
+                    .workspace
+                    .clear_attachments(&protected, scope == "expired");
+                json!({ "removedFiles": removed_files, "freedBytes": freed_bytes })
+            }
+            "pruneSessions" => {
+                let scope = params["scope"].as_str().context("请指定会话清理范围")?;
+                let (removed_sessions, removed_messages) = self.agents.prune_sessions(scope).await?;
+                json!({ "removedSessions": removed_sessions, "removedMessages": removed_messages })
+            }
+            "clearCommands" => {
+                let removed = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM commands WHERE result IS NOT NULL", [])?;
+                json!({ "removedCommands": removed })
+            }
+            "restoreHiddenHistory" => {
+                let restored = self.agents.restore_hidden_history().await?;
+                json!({ "restoredHidden": restored })
+            }
+            "vacuum" => {
+                let before = self.storage().await?;
+                let db_total = before["databases"]["agents"]["bytes"].as_u64().unwrap_or(0)
+                    + before["databases"]["host"]["bytes"].as_u64().unwrap_or(0)
+                    + before["databases"]["workspace"]["bytes"].as_u64().unwrap_or(0);
+                let disk_free = before["diskFree"].as_u64();
+                // 仅在磁盘剩余空间至少为数据库总大小 2 倍以上时执行 VACUUM，避免低空间时临时副本失败。
+                let run_vacuum = disk_free.is_none_or(|free| free > db_total.saturating_mul(2).saturating_add(32 * 1024 * 1024));
+                self.agents.compact_db(run_vacuum).await?;
+                self.workspace.compact_db(run_vacuum)?;
+                {
+                    let db = self.store.lock().unwrap();
+                    compact_sqlite(&db, run_vacuum)?;
+                }
+                let after = self.storage().await?;
+                let after_total = after["databases"]["agents"]["bytes"].as_u64().unwrap_or(0)
+                    + after["databases"]["host"]["bytes"].as_u64().unwrap_or(0)
+                    + after["databases"]["workspace"]["bytes"].as_u64().unwrap_or(0);
+                return Ok(json!({
+                    "ok": true,
+                    "action": action,
+                    "summary": {
+                        "freedBytes": db_total.saturating_sub(after_total),
+                        "vacuumed": run_vacuum,
+                    },
+                    "storage": after,
+                }));
+            }
+            _ => anyhow::bail!("未知的存储维护操作"),
+        };
+        let storage = self.storage().await?;
+        Ok(json!({ "ok": true, "action": action, "summary": summary, "storage": storage }))
     }
 }
 
@@ -403,6 +586,117 @@ mod tests {
         assert!(pending["error"].as_str().unwrap().contains("核对实际结果"));
         assert!(!root.path().join("不同").exists());
         assert!(!root.path().join("未知").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_storage_and_maintain_enforce_permissions_and_protect_active_attachments() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::new(data.path(), &test_config(root.path()), Updates::Unmanaged)?;
+        // 普通已授权浏览器只读查看 host.storage，不能执行维护。
+        let read = runtime
+            .handle(
+                "phone.1",
+                false,
+                Command {
+                    id: "st-1".into(),
+                    method: "host.storage".into(),
+                    params: json!({}),
+                },
+            )
+            .await?;
+        assert!(read["value"]["totalBytes"].as_u64().is_some());
+        assert!(
+            runtime
+                .handle(
+                    "phone.1",
+                    false,
+                    Command {
+                        id: "m-unauth".into(),
+                        method: "host.storage.maintain".into(),
+                        params: json!({"action":"clearCache"}),
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // 写入一个模拟附件并产生一条已完成命令回执。
+        let att_dir = runtime
+            .workspace
+            .private_dir()
+            .join("attachments")
+            .join("00000000-0000-4000-8000-000000000001");
+        std::fs::create_dir_all(&att_dir)?;
+        std::fs::write(att_dir.join("note.txt"), "hello attachment")?;
+        runtime
+            .handle(
+                "desktop.1",
+                true,
+                Command {
+                    id: "mk-1".into(),
+                    method: "fs.mkdir".into(),
+                    params: json!({"path": root.path().join("demo")}),
+                },
+            )
+            .await?;
+
+        let before = runtime
+            .handle(
+                "desktop.1",
+                true,
+                Command {
+                    id: "st-2".into(),
+                    method: "host.storage".into(),
+                    params: json!({}),
+                },
+            )
+            .await?;
+        assert_eq!(before["value"]["attachments"]["files"], 1);
+        assert_eq!(before["value"]["attachments"]["cleanableFiles"], 1);
+        assert!(before["value"]["commands"]["completed"].as_u64().unwrap() >= 1);
+
+        let cleared_att = runtime
+            .handle(
+                "desktop.1",
+                true,
+                Command {
+                    id: "m-att".into(),
+                    method: "host.storage.maintain".into(),
+                    params: json!({"action":"clearAttachments","scope":"all"}),
+                },
+            )
+            .await?;
+        assert_eq!(cleared_att["value"]["summary"]["removedFiles"], 1);
+        assert_eq!(cleared_att["value"]["storage"]["attachments"]["files"], 0);
+
+        let cleared_cmd = runtime
+            .handle(
+                "desktop.1",
+                true,
+                Command {
+                    id: "m-cmd".into(),
+                    method: "host.storage.maintain".into(),
+                    params: json!({"action":"clearCommands"}),
+                },
+            )
+            .await?;
+        assert!(cleared_cmd["value"]["summary"]["removedCommands"].as_u64().unwrap() >= 1);
+
+        let vacuumed = runtime
+            .handle(
+                "desktop.1",
+                true,
+                Command {
+                    id: "m-vac".into(),
+                    method: "host.storage.maintain".into(),
+                    params: json!({"action":"vacuum"}),
+                },
+            )
+            .await?;
+        assert_eq!(vacuumed["value"]["ok"], true);
+        assert!(vacuumed["value"]["storage"]["databases"]["agents"]["bytes"].as_u64().is_some());
         Ok(())
     }
 }

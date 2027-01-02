@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use state::{Session, Settings};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::{Mutex, broadcast};
 use vibe_agent_api::{History, ModelCatalog, Options, now, str_at};
-use vibe_workspace::Workspace;
+use vibe_workspace::{Workspace, compact_sqlite, sqlite_metrics};
 
 type Shared = Arc<Mutex<Store>>;
 struct CachedHistory {
@@ -32,6 +32,31 @@ type Index = HashMap<(String, String), CachedHistory>;
 pub struct UpdateActivity {
     pub idle_chats: usize,
     blockers: BTreeMap<&'static str, usize>,
+}
+
+/// 脱敏后的接入端会话与数据库存储汇总，不含会话标题、路径或消息正文。
+#[derive(Default, Debug, Clone)]
+pub struct AgentStorage {
+    pub db_bytes: u64,
+    pub db_wal_bytes: u64,
+    pub db_freelist_bytes: u64,
+    pub total_sessions: usize,
+    pub active_sessions: usize,
+    pub archived_sessions: usize,
+    pub pinned_sessions: usize,
+    pub cleanable_archived: usize,
+    pub cleanable_archived_messages: usize,
+    pub cleanable_older_7d: usize,
+    pub cleanable_older_7d_messages: usize,
+    pub cleanable_older_30d: usize,
+    pub cleanable_older_30d_messages: usize,
+    pub cleanable_inactive: usize,
+    pub cleanable_inactive_messages: usize,
+    pub total_messages: usize,
+    pub hidden_history: usize,
+    pub indexed: usize,
+    pub cache_bytes: u64,
+    pub idle_releasable: usize,
 }
 
 impl UpdateActivity {
@@ -60,6 +85,7 @@ struct Store {
 }
 struct Context {
     db: Connection,
+    db_path: PathBuf,
     workspace: Workspace,
     settings: Settings,
     events: broadcast::Sender<Value>,
@@ -114,6 +140,7 @@ impl Manager {
         programs: BTreeMap<String, String>,
         events: broadcast::Sender<Value>,
     ) -> Result<Self> {
+        let db_path = dir.join("agents.sqlite3");
         let (db, settings, sessions) = state::open(dir)?;
         let programs = detect::programs(shell, programs);
         let state = Arc::new_cyclic(|weak| {
@@ -121,6 +148,7 @@ impl Manager {
                 sessions,
                 ctx: Context {
                     db,
+                    db_path,
                     workspace,
                     settings,
                     events,
@@ -156,21 +184,163 @@ impl Manager {
     /// 授权目录下的原生索引按来源和会话去重。缓存按可释放的内容字节计算。
     pub async fn stats(&self) -> (usize, u64) {
         let store = self.state.lock().await;
-        let mut ids = HashSet::new();
-        let mut bytes = 0;
-        for cached in store.ctx.history.values() {
-            bytes += cached.bytes;
-            ids.extend(
-                cached
-                    .entries
-                    .iter()
-                    .map(|row| (&row.agent, &row.cwd, &row.native_id)),
-            );
+        store.memory_stats()
+    }
+    /// 返回队列中尚未发出的附件路径，清理临时附件时必须保留。
+    pub async fn protected_attachments(&self) -> HashSet<PathBuf> {
+        let store = self.state.lock().await;
+        let mut protected = HashSet::new();
+        for session in store.sessions.values() {
+            for input in &session.queue {
+                for path in &input.attachments {
+                    protected.insert(PathBuf::from(path));
+                }
+            }
         }
-        for session in store.sessions.values().filter(|s| s.process.is_none()) {
-            bytes += session.terminal.len() as u64;
+        protected
+    }
+    pub async fn storage_report(&self) -> Result<AgentStorage> {
+        let store = self.state.lock().await;
+        let (indexed, cache_bytes) = store.memory_stats();
+        let (db_bytes, db_wal_bytes, db_freelist_bytes) =
+            sqlite_metrics(&store.ctx.db, &store.ctx.db_path);
+        let copying: HashSet<&str> = store
+            .sessions
+            .values()
+            .filter_map(|s| s.copying_from.as_deref())
+            .collect();
+        let mut msg_counts = HashMap::<String, usize>::new();
+        let mut total_messages = 0usize;
+        {
+            let mut stmt = store
+                .ctx
+                .db
+                .prepare("SELECT session_id, count(*) FROM messages GROUP BY session_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (sid, count) = row?;
+                let count = usize::try_from(count).unwrap_or(0);
+                total_messages += count;
+                msg_counts.insert(sid, count);
+            }
         }
-        (ids.len(), bytes)
+        let hidden_history: usize = store
+            .ctx
+            .db
+            .query_row("SELECT count(*) FROM hidden", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let cutoff_7d = now().saturating_sub(7 * 86_400_000);
+        let cutoff_30d = now().saturating_sub(30 * 86_400_000);
+        let mut report = AgentStorage {
+            db_bytes,
+            db_wal_bytes,
+            db_freelist_bytes,
+            total_sessions: store.sessions.len(),
+            total_messages,
+            hidden_history,
+            indexed,
+            cache_bytes,
+            ..Default::default()
+        };
+        for s in store.sessions.values() {
+            if s.occupied() {
+                report.active_sessions += 1;
+            }
+            if s.archived {
+                report.archived_sessions += 1;
+            }
+            if s.pinned {
+                report.pinned_sessions += 1;
+            }
+            if store.ctx.supports(&s.agent, "resume") && s.releasable(store.ctx.settings.idle_minutes)
+            {
+                report.idle_releasable += 1;
+            }
+            if !store.session_cleanable(s, &copying) {
+                continue;
+            }
+            let msgs = msg_counts.get(&s.id).copied().unwrap_or(0);
+            report.cleanable_inactive += 1;
+            report.cleanable_inactive_messages += msgs;
+            if s.archived {
+                report.cleanable_archived += 1;
+                report.cleanable_archived_messages += msgs;
+            }
+            if s.updated_at < cutoff_7d {
+                report.cleanable_older_7d += 1;
+                report.cleanable_older_7d_messages += msgs;
+            }
+            if s.updated_at < cutoff_30d {
+                report.cleanable_older_30d += 1;
+                report.cleanable_older_30d_messages += msgs;
+            }
+        }
+        Ok(report)
+    }
+    pub async fn clear_cache(&self) -> Result<(u64, usize)> {
+        let mut store = self.state.lock().await;
+        let (_, before_bytes) = store.memory_stats();
+        let released = store.cleanup_with_count(true)?;
+        Ok((before_bytes, released))
+    }
+    /// 批量清理符合条件的非活跃网页会话记录。严格跳过运行中、排队、审批、后台任务、复制中及常驻会话，
+    /// 且不写入 hidden 表，保留原版 CLI 原生历史以便后续随时找回。
+    pub async fn prune_sessions(&self, scope: &str) -> Result<(usize, usize)> {
+        let cutoff = match scope {
+            "archived" | "inactive" => None,
+            "older7d" => Some(now().saturating_sub(7 * 86_400_000)),
+            "older30d" => Some(now().saturating_sub(30 * 86_400_000)),
+            _ => bail!("未知的会话清理范围"),
+        };
+        let mut store = self.state.lock().await;
+        let copying: HashSet<String> = store
+            .sessions
+            .values()
+            .filter_map(|s| s.copying_from.clone())
+            .collect();
+        let copying_refs: HashSet<&str> = copying.iter().map(String::as_str).collect();
+        let targets: Vec<String> = store
+            .sessions
+            .values()
+            .filter(|s| {
+                store.session_cleanable(s, &copying_refs)
+                    && match scope {
+                        "archived" => s.archived,
+                        "inactive" => true,
+                        _ => cutoff.is_some_and(|limit| s.updated_at < limit),
+                    }
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if targets.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut removed_messages = 0usize;
+        {
+            let tx = store.ctx.db.transaction()?;
+            for id in &targets {
+                removed_messages += tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+                tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+            }
+            tx.commit()?;
+        }
+        for id in &targets {
+            store.sessions.remove(id);
+            store.ctx.emit(json!({"type":"removed","id":id}));
+        }
+        Ok((targets.len(), removed_messages))
+    }
+    pub async fn restore_hidden_history(&self) -> Result<usize> {
+        let mut store = self.state.lock().await;
+        let restored = store.ctx.db.execute("DELETE FROM hidden", [])?;
+        store.ctx.history.clear();
+        Ok(restored)
+    }
+    pub async fn compact_db(&self, run_vacuum: bool) -> Result<()> {
+        let store = self.state.lock().await;
+        compact_sqlite(&store.ctx.db, run_vacuum)
     }
     pub async fn busy(&self) -> bool {
         self.state
@@ -486,21 +656,50 @@ impl Store {
         Ok(())
     }
 
+    fn memory_stats(&self) -> (usize, u64) {
+        let mut ids = HashSet::new();
+        let mut bytes = 0;
+        for cached in self.ctx.history.values() {
+            bytes += cached.bytes;
+            ids.extend(
+                cached
+                    .entries
+                    .iter()
+                    .map(|row| (&row.agent, &row.cwd, &row.native_id)),
+            );
+        }
+        for session in self.sessions.values().filter(|s| s.process.is_none()) {
+            bytes += session.terminal.len() as u64;
+        }
+        (ids.len(), bytes)
+    }
+    fn session_cleanable(&self, session: &Session, copying: &HashSet<&str>) -> bool {
+        !session.occupied()
+            && !session.pinned
+            && !session.fork_pending
+            && !copying.contains(session.id.as_str())
+    }
     fn room(&self) -> bool {
         self.sessions.values().filter(|s| s.running()).count() < self.ctx.settings.max_parallel
     }
     fn cleanup(&mut self, clear: bool) -> Result<()> {
+        self.cleanup_with_count(clear)?;
+        Ok(())
+    }
+    fn cleanup_with_count(&mut self, clear: bool) -> Result<usize> {
         let ctx = &mut self.ctx;
         if clear {
             ctx.history.clear();
             ctx.checked = 0;
         }
+        let mut released = 0usize;
         for session in self.sessions.values_mut() {
             if ctx.supports(&session.agent, "resume")
                 && session.releasable(ctx.settings.idle_minutes)
             {
                 session.release();
                 session.publish(ctx)?;
+                released += 1;
             }
             if clear && session.process.is_none() {
                 session.terminal = String::new();
@@ -510,7 +709,7 @@ impl Store {
             ctx.db
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
         }
-        Ok(())
+        Ok(released)
     }
     fn insert(&mut self, mut session: Session) -> Result<Value> {
         session.publish(&self.ctx)?;
@@ -666,4 +865,93 @@ async fn failed_fork_unblocks_source_and_keeps_copy_read_only() -> Result<()> {
         }
     })
     .await?
+}
+
+#[tokio::test]
+async fn storage_prune_respects_protection_and_keeps_native_history_visible() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().canonicalize()?.join("repo");
+    std::fs::create_dir(&cwd)?;
+    let data = dir.path().join("client");
+    let workspace = Workspace::new(&data, vec![cwd.clone()])?;
+    let (tx, mut rx) = broadcast::channel(32);
+    let manager = Manager::new(&data, workspace, false, BTreeMap::new(), tx)?;
+    {
+        let mut store = manager.state.lock().await;
+        let make = |title: &str, archived: bool, pinned: bool, age_days: u64, queued: bool| {
+            let mut s = Session::new(
+                "pc",
+                cwd.display().to_string(),
+                "codex",
+                "chat",
+                title,
+                Options::default(),
+            );
+            s.native_id = Some(vibe_agent_api::id());
+            s.archived = archived;
+            s.pinned = pinned;
+            s.updated_at = now().saturating_sub(age_days * 86_400_000);
+            if queued {
+                s.queue.push(vibe_agent_api::Input {
+                    id: vibe_agent_api::id(),
+                    text: "待发".into(),
+                    attachments: vec!["/tmp/a.txt".into()],
+                });
+            }
+            s
+        };
+        let archived = make("归档旧会话", true, false, 40, false);
+        let old = make("30天前非归档", false, false, 35, false);
+        let pinned = make("常驻旧会话", true, true, 50, false);
+        let queued = make("排队旧会话", true, false, 50, true);
+        let recent = make("最近会话", false, false, 1, false);
+        for s in [archived, old, pinned, queued, recent] {
+            s.record(&store.ctx.db, &vibe_agent_api::Message::new("user", "hi"))?;
+            s.record(
+                &store.ctx.db,
+                &vibe_agent_api::Message::new("assistant", "ok"),
+            )?;
+            store.insert(s)?;
+        }
+        store.ctx.db.execute(
+            "INSERT INTO hidden(agent,native_id) VALUES ('codex','manual-hidden')",
+            [],
+        )?;
+    }
+    let report = manager.storage_report().await?;
+    assert_eq!(report.total_sessions, 5);
+    assert_eq!(report.cleanable_archived, 1);
+    assert_eq!(report.cleanable_archived_messages, 2);
+    assert_eq!(report.cleanable_older_30d, 2);
+    assert_eq!(report.cleanable_inactive, 3);
+    assert_eq!(report.hidden_history, 1);
+    assert_eq!(manager.protected_attachments().await.len(), 1);
+
+    let (removed, msgs) = manager.prune_sessions("archived").await?;
+    assert_eq!((removed, msgs), (1, 2));
+    // 批量清理不写入 hidden 表，保留原版 CLI 历史可见性。
+    let after_archived = manager.storage_report().await?;
+    assert_eq!(after_archived.hidden_history, 1);
+    assert_eq!(after_archived.total_sessions, 4);
+
+    let (removed_30d, msgs_30d) = manager.prune_sessions("older30d").await?;
+    assert_eq!((removed_30d, msgs_30d), (1, 2));
+    // 常驻、排队、最近会话均保留。
+    let after_30d = manager.storage_report().await?;
+    assert_eq!(after_30d.total_sessions, 3);
+    assert_eq!(after_30d.pinned_sessions, 1);
+    assert_eq!(after_30d.active_sessions, 1);
+
+    let restored = manager.restore_hidden_history().await?;
+    assert_eq!(restored, 1);
+    assert_eq!(manager.storage_report().await?.hidden_history, 0);
+
+    let mut removed_events = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if ev["type"] == "removed" {
+            removed_events += 1;
+        }
+    }
+    assert_eq!(removed_events, 2);
+    Ok(())
 }

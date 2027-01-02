@@ -7,8 +7,18 @@ const button = (scope, name) => scope.getByRole('button', { name, exact: true })
 const choose = (page, title, action) => button(page.getByRole('dialog', { name: title, exact: true }), action).click()
 const pages = ['通用', '外观', '对话', '智能体', '终端', '编辑器', 'Git', '通知', '快捷键',
   '账号与安全', '主机管理', '系统管理', '存储与数据', '高级', '关于']
+const mobilePages = ['通用', '外观', '对话', '通知', '智能体', '终端', '编辑器', 'Git',
+  '主机管理', '存储与数据', '账号与安全', '系统管理', '高级', '关于']
 
-async function openSettings(page) {
+async function openSettings(page, phone = false) {
+  if (phone) {
+    const nav = page.getByRole('navigation', { name: '主导航' })
+    if (await nav.isVisible()) await nav.getByRole('button', { name: '设置', exact: true }).tap()
+    else await button(page, '偏好设置').tap()
+    const panel = page.locator('.settings-inline')
+    await panel.waitFor()
+    return panel
+  }
   await button(page, '偏好设置').click()
   const dialog = page.getByRole('dialog', { name: '偏好设置' })
   await dialog.waitFor()
@@ -19,23 +29,26 @@ async function layouts({ web, mobile, step }) {
   await mobile.setViewportSize({ width: 320, height: 568 })
   for (const page of [web, mobile]) {
     const phone = page === mobile
-    const dialog = await openSettings(page)
-    const nav = dialog.getByRole('navigation', { name: '设置分类' })
-    assert.deepEqual(await nav.getByRole('button').allInnerTexts(), pages)
+    const panel = await openSettings(page, phone)
+    const nav = panel.getByRole('navigation', { name: '设置分类' })
+    const expected = phone ? mobilePages : pages
     if (phone) {
-      step('手机设置入场结束后完整覆盖可视视口')
-      await dialog.evaluate(async el => { await Promise.all(el.getAnimations().map(animation => animation.finished)) })
-      const box = await dialog.boundingBox()
-      assert.equal(box.width, 320)
-      assert.equal(box.height, 568)
+      step('手机设置为主屏 iOS 分组列表，保留底栏且隐藏纯桌面快捷键项')
+      assert.equal(await page.getByRole('dialog', { name: '偏好设置' }).count(), 0)
+      assert(await page.getByRole('navigation', { name: '主导航' }).isVisible())
+      assert.deepEqual(await nav.locator('.ios-row .ios-label').allInnerTexts(), expected)
+      assert.equal(await button(nav, '退出登录').count(), 1)
+    } else {
+      assert.deepEqual(await nav.getByRole('button').allInnerTexts(), expected)
     }
-    for (const name of pages) {
+    for (const name of expected) {
       step((phone ? '手机' : '桌面') + '设置可访问且无横向溢出 · ' + name)
       if (phone) await button(nav, name).tap()
       else await button(nav, name).click()
-      const content = dialog.getByRole('region', { name, exact: true })
+      const content = panel.getByRole('region', { name, exact: true })
       await content.waitFor()
       assert.equal(await nav.isVisible(), !phone)
+      if (phone) assert(!await page.getByRole('navigation', { name: '主导航' }).isVisible())
       if (name === '主机管理') await content.getByLabel('最大并行任务数').waitFor()
       if (name === '智能体') {
         await content.getByText('Codex', { exact: true }).waitFor()
@@ -46,14 +59,15 @@ async function layouts({ web, mobile, step }) {
         await content.getByText(/服务端响应 \d+ ms/).waitFor()
       }
       assert(await content.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
-      if (phone) await button(dialog, '返回设置列表').tap()
+      if (phone) await button(panel, '返回设置列表').tap()
     }
     step('设置搜索同时匹配多个词，回车打开首个匹配项')
-    const search = dialog.getByLabel('搜索设置')
+    const search = panel.getByLabel('搜索设置')
     await search.fill('字号 缩放')
-    assert.deepEqual(await nav.getByRole('button').allInnerTexts(), ['外观'])
+    if (phone) assert.deepEqual(await nav.locator('.ios-row .ios-label').allInnerTexts(), ['外观'])
+    else assert.deepEqual(await nav.getByRole('button').allInnerTexts(), ['外观'])
     await search.press('Enter')
-    await dialog.getByLabel('界面密度').waitFor()
+    await panel.getByLabel('界面密度').waitFor()
     if (!phone) await search.fill('')
   }
 }
@@ -61,10 +75,10 @@ async function layouts({ web, mobile, step }) {
 async function preferences({ web, mobile, api, step }) {
   step('桌面主题同步至手机，密度仅限本机')
   const desk = web.getByRole('dialog', { name: '偏好设置' })
-  const phone = mobile.getByRole('dialog')
+  const phone = mobile.locator('.settings-inline')
   const back = button(phone, '返回设置列表')
   const sync = phone.getByRole('checkbox', { name: /同步当前账号的偏好/ })
-  const active = (dialog, name) => dialog.getByRole('button', { name, pressed: true, exact: true }).waitFor()
+  const active = (scope, name) => scope.getByRole('button', { name, pressed: true, exact: true }).waitFor()
   await desk.getByLabel('界面密度').selectOption('compact')
   await button(desk, '深色').click()
   await active(phone, '深色')
@@ -81,7 +95,7 @@ async function preferences({ web, mobile, api, step }) {
   await button(phone, '外观').tap()
   await button(phone, '浅色').tap()
   await mobile.reload()
-  await openSettings(mobile)
+  await openSettings(mobile, true)
   await button(phone, '外观').tap()
   await active(phone, '浅色')
   await back.tap()
@@ -92,12 +106,13 @@ async function preferences({ web, mobile, api, step }) {
   await back.tap()
   await button(phone, '外观').tap()
   await active(phone, '深色')
-  await button(phone, '关闭').tap()
+  await back.tap()
 
   step('偏好导出仅含个人设置，恢复外观不改变终端')
   await button(desk, '终端').click()
   await desk.getByLabel('光标样式').selectOption('bar')
   await button(desk, '存储与数据').click()
+  await desk.getByRole('tab', { name: '本机浏览器' }).click()
   const [download] = await Promise.all([web.waitForEvent('download'), button(desk, '导出偏好').click()])
   const data = JSON.parse(await readFile(await download.path(), 'utf8'))
   assert.deepEqual(Object.keys(data).sort(), ['format', 'preferences'])
@@ -123,6 +138,7 @@ async function preferences({ web, mobile, api, step }) {
   step('导入拒绝未知字段且不部分生效，原始导出文件可还原')
   async function load(file, result) {
     await button(desk, '存储与数据').click()
+    await desk.getByRole('tab', { name: '本机浏览器' }).click()
     await desk.locator('input[type=file]').setInputFiles({
       name: 'preferences.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)),
     })
@@ -292,8 +308,18 @@ async function cacheKeys(page, seed = false) {
 
 async function storage({ web, host, step }) {
   const dialog = web.getByRole('dialog')
+  step('从主机管理快捷入口直达开发主机数据可视化与压缩整理')
+  await button(dialog, '主机管理').click()
+  await dialog.getByText('接入端数据', { exact: true }).waitFor()
+  await button(dialog, '管理数据').click()
+  await dialog.getByText('Vibe Remote 接入端总占用', { exact: true }).waitFor()
+  await dialog.locator('.storage-bar').waitFor()
+  await button(dialog, '压缩整理数据库').click()
+  await choose(web, '压缩整理数据库', '开始压缩')
+  await button(web.getByRole('status').filter({ hasText: /数据库整理完成|已完成 WAL 整理/ }), '关闭通知').click()
+
   await cacheKeys(web, true)
-  await button(dialog, '存储与数据').click()
+  await dialog.getByRole('tab', { name: '本机浏览器' }).click()
   const remaining = new Set(['catalog', 'trace', 'layout', 'draft', 'receipt'])
   for (const [key, name] of [['catalog', '项目与会话目录'], ['trace', '会话消息与终端快照'], ['layout', '工作台标签与布局']]) {
     step('清理' + name + '，保留其他分类、草稿、回执和信任信息')
@@ -311,7 +337,7 @@ async function policy({ web, mobile, api, step }) {
   step('未保存的站点设置可以取消离开，同步时不覆盖手机草稿')
   const { loginDevices } = await api('state')
   const desk = web.getByRole('dialog')
-  const phone = await openSettings(mobile)
+  const phone = await openSettings(mobile, true)
   await button(phone, '系统管理').tap()
   await phone.getByLabel('站点名称').fill('手机草稿')
   await button(desk, '系统管理').click()
@@ -333,7 +359,7 @@ async function policy({ web, mobile, api, step }) {
   assert(await button(phone, '保存站点设置').isDisabled())
   await button(phone, '重新载入').tap()
   assert.equal(await phone.getByLabel('站点名称').inputValue(), '临时工作台')
-  await button(phone, '关闭').tap()
+  await button(phone, '返回设置列表').tap()
 
   step('新策略仅改变新登录和配对的有效期')
   const current = await api('state')
@@ -415,6 +441,10 @@ async function account({ web, browser, origin, host, step }) {
   assert(await panel.getByLabel('最大并行任务数').isDisabled())
   assert.equal(await panel.getByRole('button', { name: '检查更新' }).count(), 0)
   assert.equal(await button(panel, '保存设置').count(), 0)
+  await button(panel, '存储与数据').click()
+  await panel.getByText('Vibe Remote 接入端总占用', { exact: true }).waitFor()
+  await panel.getByText('仅管理员可执行开发主机清理与维护操作。', { exact: true }).waitFor()
+  assert.equal(await button(panel, '压缩整理数据库').count(), 0)
 
   step('普通账号改名时拒绝同名，成功后已有授权不变，管理员同步看到新用户名')
   await openSettings(web)

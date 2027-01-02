@@ -6,7 +6,7 @@ import { mobile } from './ui'
 // 只将位置写入浏览器历史。刷新或切换账号后不能从旧记录重新打开配对、新建等弹窗。
 export function useMobileHistory(canLeave: () => boolean) {
   const enabled = computed(() => mobile.value || ios)
-  const route = () => ({ screen: view.screen, dialog: view.dialog, historyAgent: view.historyAgent })
+  const route = () => ({ screen: view.screen, dialog: view.dialog, historyAgent: view.historyAgent, settingsPage: view.settingsPage })
   const pages: ReturnType<typeof route>[] = []
   let id = ''
   let index = 0
@@ -38,7 +38,7 @@ export function useMobileHistory(canLeave: () => boolean) {
     start = undefined
     const next = event.state?.vibeRemoteRoute
     if (!enabled.value || next?.id !== id || index === next.index || !pages[next.index]) return
-    if (view.dialog && !canLeave()) {
+    if ((view.dialog || (view.screen === 'settings' && view.settingsPage)) && !canLeave()) {
       history.go(index - next.index)
       return
     }
@@ -46,12 +46,13 @@ export function useMobileHistory(canLeave: () => boolean) {
     Object.assign(view, pages[index])
   }
   watch(enabled, reset)
-  watch([() => view.screen, () => view.dialog], ([screen, dialog]) => {
+  watch([() => view.screen, () => view.dialog, () => view.settingsPage], ([screen, dialog, settingsPage]) => {
     const current = pages[index]
-    if (!current || (screen === current.screen && dialog === current.dialog)) return
-    // 关闭弹窗时退回原页；从新建/搜索进入会话时替换弹窗，避免返回又打开它。
+    if (!current || (screen === current.screen && dialog === current.dialog && settingsPage === current.settingsPage)) return
+    // 关闭弹窗或从设置详情返回列表时退回原历史项，避免产生重复返回记录。
     const previous = pages[index - 1]
-    if (current.dialog && !dialog && previous?.screen === screen && !previous.dialog && back()) return
+    if (current.dialog && !dialog && previous?.screen === screen && !previous.dialog && previous.settingsPage === settingsPage && back()) return
+    if (current.screen === 'settings' && current.settingsPage && screen === 'settings' && !settingsPage && previous?.screen === 'settings' && !previous.settingsPage && back()) return
     record(!current.dialog)
   })
 
