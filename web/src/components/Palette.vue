@@ -1,35 +1,65 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Search } from 'lucide-vue-next'
+import { computed, ref, watch, type Component } from 'vue'
+import {
+  Bell, Columns2, FileCode, FolderPlus, GitCompareArrows, History, Laptop, MessageSquare,
+  MonitorSmartphone, Moon, PanelLeft, PanelRight, Plus, Search, Server, Settings2, SquareTerminal, Sun,
+} from 'lucide-vue-next'
 import { activity, hosts, online } from '../catalog'
-import { activate, create, openSession, show, switchHost, view } from '../bench'
+import { activate, create, openSession, show, split, switchHost, view } from '../bench'
 import { state } from '../bridge'
-import { mobile } from '../ui'
+import { mobile, prefs, theme } from '../ui'
 import { shortcutLabel } from '../preferences'
+import MatchText from './MatchText.vue'
 import Modal from './Modal.vue'
+const props = defineProps<{ panels: boolean; shell: boolean }>()
+const emit = defineEmits<{ left: []; right: []; terminal: [] }>()
 const query = ref('')
 const cursor = ref(0)
 const list = ref<HTMLElement>()
-interface Item { label: string; subtitle: string; exec: () => void }
+interface Item { group: string; icon: Component; label: string; subtitle: string; exec: () => void }
 const actions = computed(() => {
   const items: Item[] = []
-  if (online(view.hostId)) {
-    items.push({ label: '新建会话', subtitle: shortcutLabel('keyCreate'), exec: () => create() })
-    items.push({ label: '添加项目', subtitle: '项目', exec: () => show('project') })
-    items.push({ label: '原生会话历史', subtitle: '会话', exec: () => show('history') })
-  }
-  if (state.admin) items.push({ label: '添加主机', subtitle: '设备', exec: () => show('pair') })
-  items.push({ label: '任务收件箱', subtitle: '动态 · ' + shortcutLabel('keyActivity'), exec: () => show('activity') },
-    { label: '设备管理', subtitle: '主机与浏览器', exec: () => show('devices') },
-    { label: '偏好设置', subtitle: shortcutLabel('keySettings'), exec: () => show('settings') })
-  for (const h of hosts.value) items.push({ label: h.name, subtitle: '切换主机', exec: () => { switchHost(h.id); if (mobile.value) view.screen = 'projects' } })
-  for (const t of view.tabs.filter(t => t.doc)) items.push({ label: t.title, subtitle: '打开的文件', exec: () => activate(t) })
-  for (const { host, session: s } of activity.value) items.push({ label: s.title, subtitle: host.name + ' / ' + s.agent, exec: () => openSession(host.id, s) })
   const q = query.value.trim().toLowerCase()
-  return items.filter(i => (i.label + i.subtitle).toLowerCase().includes(q)).slice(0,80)
+  let group = '常用命令'
+  function add(icon: Component, label: string, subtitle: string, exec: () => void) {
+    if (items.length < 80 && (label.toLowerCase().includes(q) || subtitle.toLowerCase().includes(q))) {
+      items.push({ group, icon, label, subtitle, exec })
+    }
+  }
+  if (online(view.hostId)) {
+    add(Plus, '新建会话', shortcutLabel('keyCreate'), () => create())
+    add(FolderPlus, '添加项目', '项目', () => show('project'))
+    add(History, '原生会话历史', '会话', () => show('history'))
+  }
+  if (state.admin) add(Server, '添加主机', '设备', () => show('pair'))
+  add(Bell, '任务收件箱', '动态 · ' + shortcutLabel('keyActivity'), () => show('activity'))
+  add(MonitorSmartphone, '设备管理', '主机与浏览器', () => show('devices'))
+  add(Settings2, '偏好设置', shortcutLabel('keySettings'), () => show('settings'))
+
+  group = '工作台操作'
+  const dark = theme.value === 'dark'
+  add(dark ? Sun : Moon, dark ? '切换到浅色主题' : '切换到深色主题', '外观', () => { prefs.theme = dark ? 'light' : 'dark' })
+  if (!mobile.value) {
+    if (view.tabs.length > 1) add(Columns2, '切换分屏查看', view.secondary ? '结束分屏' : '开启分屏', () => split())
+    if (props.panels) {
+      add(PanelLeft, '切换左栏', shortcutLabel('keyLeft'), () => emit('left'))
+      add(PanelRight, '切换右栏', shortcutLabel('keyRight'), () => emit('right'))
+    }
+    if (props.shell && online(view.hostId)) add(SquareTerminal, '切换普通终端', shortcutLabel('keyTerminal'), () => emit('terminal'))
+  }
+  group = '主机'
+  for (const h of hosts.value) add(Laptop, h.name, '切换主机', () => { switchHost(h.id); if (mobile.value) view.screen = 'projects' })
+  group = '已打开的文件'
+  for (const t of view.tabs) if (t.doc) add(t.doc.kind === 'diff' ? GitCompareArrows : FileCode, t.title, t.doc.path, () => activate(t))
+  group = '会话'
+  for (const { host, session: s } of activity.value) {
+    add(s.mode === 'terminal' ? SquareTerminal : MessageSquare, s.title || '新会话', host.name + ' / ' + s.agent, () => openSession(host.id, s))
+  }
+  return items
 })
-watch(query, () => { cursor.value = 0 })
-watch(cursor, v => { list.value?.children[v]?.scrollIntoView({ block: 'nearest' }) }, { flush: 'post' })
+watch(query, () => { cursor.value = 0; list.value?.scrollTo(0, 0) })
+watch(actions, items => { if (cursor.value >= items.length) cursor.value = 0 })
+watch(cursor, () => { list.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' }) }, { flush: 'post' })
 function move(step:number) {
   const len = actions.value.length
   cursor.value = len === 0 ? 0 : (cursor.value + len + step) % len
@@ -53,7 +83,14 @@ function run(item?: Item) {
     <div class="stack">
       <label class="row"><Search /><input v-model="query" class="control" placeholder="搜索命令、会话、主机或已打开的文件" @keydown="navigate" autofocus /></label>
       <div class="results" ref="list">
-        <button v-for="(item,i) of actions" :key="i" class="menu-item" :class="{ highlighted: i === cursor }" @click="run(item)"><span class="ellipsis grow">{{ item.label }}</span><span class="ellipsis muted small">{{ item.subtitle }}</span></button>
+        <template v-for="(item,i) of actions" :key="i">
+          <h3 v-if="item.group !== actions[i - 1]?.group" class="muted small">{{ item.group }}</h3>
+          <button class="menu-item" :class="{ highlighted: i === cursor }" @click="run(item)">
+            <component :is="item.icon" class="subtle" />
+            <span class="ellipsis grow"><MatchText :text="item.label" :query="query" /></span>
+            <span class="ellipsis muted small"><MatchText :text="item.subtitle" :query="query" /></span>
+          </button>
+        </template>
         <p class="muted" v-if="!actions.length">未找到匹配项</p>
       </div>
     </div>
@@ -61,6 +98,9 @@ function run(item?: Item) {
 </template>
 <style scoped>
 .results { max-height: 50dvh; overflow: auto; }
+.results h3 { padding: 4px 9px; }
+.results h3:not(:first-child) { border-top: 1px solid var(--border); margin-top: 7px; padding-top: 9px; }
+.highlighted :deep(svg) { color: var(--accent); }
 .highlighted { background: var(--active); }
 .results button > span:last-child { max-width: 46%; }
 </style>

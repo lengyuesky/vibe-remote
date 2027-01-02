@@ -47,20 +47,48 @@ async function terminal(page, step) {
   // WebKit 吞掉 click 时焦点也会保留。用临时 Shell 读取实际字节，避免把命令回显当成结果。
   const output = text => page.waitForFunction(t => document.querySelector('.xterm-rows')?.textContent.includes(t), text)
   if (process.platform !== 'win32') {
-    await field.pressSequentially(String.raw`echo key-'ready'; read -r key; [ "$key" = "$(printf '\033[D')" ] && echo key-'ok'`, { delay: 10 })
+    await field.pressSequentially(String.raw`echo key-'ready'; read -r key; [ "$key" = "$(printf '\033[D/')" ] && echo key-'ok'`, { delay: 10 })
     await field.press('Enter')
     await output('key-ready')
+    // Ctrl+U 应清空这一行，随后方向键、斜杠和回车交给 Shell 验证。
+    await field.pressSequentially('discard')
+    const ctrl = keys.getByText('Ctrl', { exact: true })
+    await ctrl.tap()
+    assert.equal(await ctrl.getAttribute('aria-pressed'), 'true')
+    await field.press('u')
+    assert.equal(await ctrl.getAttribute('aria-pressed'), 'false')
   }
   await keys.getByText('←', { exact: true }).tap()
   assert(await field.evaluate(el => el === document.activeElement))
   if (process.platform !== 'win32') {
-    await field.press('Enter')
+    await keys.getByText('/', { exact: true }).tap()
+    await keys.getByText('Enter', { exact: true }).tap()
     await output('key-ok')
   }
   await keyboard.tap()
   assert(!await field.evaluate(el => el === document.activeElement))
   await viewport(page)
   await page.setViewportSize({ width: 1024, height: 768 })
+}
+
+async function resizeSplit(page, vertical) {
+  const grip = page.getByRole('separator', { name: '调整分屏比例' })
+  const pane = page.locator('.pane:visible:not(.second)')
+  const size = async () => (await pane.boundingBox())[vertical ? 'height' : 'width']
+  const initial = await size()
+  const rect = await grip.boundingBox()
+  const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + (vertical ? 0 : 50), y + (vertical ? 50 : 0), { steps: 4 })
+  await page.mouse.up()
+  assert(Math.abs(await size() - initial - 50) < 2)
+  await grip.dblclick()
+  assert(Math.abs(await size() - initial) < 2)
+  await grip.press(vertical ? 'ArrowUp' : 'ArrowLeft')
+  assert(await size() < initial)
+  await grip.press('Enter')
+  assert.equal(await grip.getAttribute('aria-valuenow'), '50')
 }
 
 async function workbench(page, step) {
@@ -80,11 +108,15 @@ async function workbench(page, step) {
   await page.locator('.panels.split').waitFor()
   assert.equal(await page.locator('.pane:visible').count(), 2)
   for (const button of await page.locator('.pane:visible .send').all()) await visible(button)
+  step('左右分屏拖动、键盘调整与双击复位')
+  await resizeSplit(page, false)
   await page.getByLabel('切换左栏').tap()
   await page.locator('.left.overlay').getByTitle('原会话', { exact: true }).tap()
   await page.locator('.left.overlay').waitFor({ state: 'hidden' })
   await tabs.getByTitle('切换分屏方向').tap()
   await page.locator('.panels.split.vertical').waitFor()
+  step('上下分屏拖动、键盘调整与双击复位')
+  await resizeSplit(page, true)
 
   step('横屏高度不足时保留当前会话，转回竖屏后恢复上下分屏')
   await page.setViewportSize({ width: 844, height: 320 })
@@ -154,6 +186,36 @@ async function workbench(page, step) {
   const editor = pane.locator('.cm-content')
   await editor.waitFor()
   assert(await editor.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16))
+
+  step('命令面板分组、搜索高亮和分屏快捷操作')
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await page.getByLabel('命令面板').tap()
+  const commands = page.getByRole('dialog', { name: '命令面板' })
+  await commands.waitFor()
+  assert.deepEqual(await commands.locator('h3').allTextContents(), ['常用命令', '工作台操作', '主机', '已打开的文件', '会话'])
+  await commands.getByText('切换普通终端').waitFor()
+  await commands.locator('input').fill('分屏查看')
+  await commands.locator('mark').filter({ hasText: '分屏查看' }).tap()
+  await page.locator('.panels.split').waitFor()
+  await tabs.getByTitle('结束分屏').tap()
+
+  step('小屏主机菜单在视口内，方向键循环导航和 Esc 返回焦点')
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.getByLabel('返回', { exact: true }).tap()
+  await page.getByRole('navigation', { name: '主导航' }).getByText('项目').tap()
+  const host = page.getByRole('button', { name: '切换主机' })
+  assert.equal(await host.getAttribute('aria-haspopup'), 'menu')
+  await host.tap()
+  assert.equal(await host.getAttribute('aria-expanded'), 'true')
+  await visible(page.getByRole('menu', { name: '切换主机' }))
+  await host.press('ArrowDown')
+  const items = page.getByRole('menuitem')
+  assert(await items.first().evaluate(el => document.activeElement === el))
+  await page.keyboard.press('ArrowUp')
+  assert(await items.last().evaluate(el => document.activeElement === el))
+  await page.keyboard.press('Escape')
+  assert.equal(await host.getAttribute('aria-expanded'), 'false')
+  assert(await host.evaluate(el => document.activeElement === el))
 }
 
 module.exports = { terminal, workbench }

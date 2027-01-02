@@ -9,10 +9,18 @@ const fromWeb = createRequire(resolve(root, 'package.json'))
 const fixture = `
   import { createApp, h, KeepAlive, ref } from 'vue'
   import './style.css'
+  import ConfirmDialog from './components/ConfirmDialog.vue'
+  import HistoryView from './components/HistoryView.vue'
+  import { confirmDialog, promptDialog } from './dialog'
+  import { alertUser, toasts } from './ui'
   import GeneralSettings from './components/GeneralSettings.vue'
   import NewSession from './components/NewSession.vue'
   import ToolSettings from './components/ToolSettings.vue'
   import TerminalView from './components/TerminalView.vue'
+  import TabBar from './components/TabBar.vue'
+  import Palette from './components/Palette.vue'
+  import FindFiles from './workspace/FindFiles.vue'
+  import FileTree from './workspace/FileTree.vue'
   import WorkspaceEditor from './workspace/WorkspaceEditor.vue'
   import GitPanel from './workspace/GitPanel.vue'
   import { openDocument, quickCreate, view } from './bench'
@@ -22,6 +30,7 @@ const fixture = `
   const section = ref('terminal')
   const showGit = ref(true)
   Object.assign(window, { prefs, resetPreferences, importPreferences, section, showGit, state, view, machines, quickCreate, calls: [], copied: [] })
+  Object.assign(window, { confirmDialog, promptDialog, alertUser, toasts })
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => window.copied.push(text) } })
   const codex = { id: 'codex', name: 'Codex', available: true, capabilities: ['chat'] }
   const claude = { id: 'claude', name: 'Claude Code', available: true, capabilities: ['chat'] }
@@ -35,12 +44,20 @@ const fixture = `
   openDocument({ ...doc, kind: 'diff', staged: false })
   window.diffLine = 'new'
   const session = { id: 'one', epoch: 1, controller: 'browser', status: 'idle' }
-  createApp({ render: () => [
+  createApp({ render: () => section.value === 'workspace' ? [
+    h('div', { style: 'min-width:0' }, [h(TabBar)]),
+    h(FileTree, { hostId: 'local', path: '/test' }),
+    h(FindFiles, { hostId: 'local', path: '/test' }),
+    view.dialog === 'search' ? h(Palette, { panels: true, shell: false }) : null,
+    h(ConfirmDialog),
+  ] : [
     h('aside', section.value === 'session' ? h(NewSession) :
       h(['general', 'shortcuts'].includes(section.value) ? GeneralSettings : ToolSettings, { section: section.value })),
     h(TerminalView, { hostId: 'local', session, content: 'terminal', reset: 0, offset: 0, active: true, loaded: true }),
-    ...view.tabs.filter(tab => tab.doc).map(tab => h(WorkspaceEditor, { key: tab.key, hostId: tab.hostId, doc: tab.doc })),
+    ...view.tabs.filter(tab => tab.doc).map(tab => h(WorkspaceEditor, { key: tab.key, hostId: tab.hostId, doc: tab.doc, onOpen: openDocument })),
     h(KeepAlive, () => showGit.value ? h(GitPanel, { hostId: 'local', path: '/test', onOpen: openDocument }) : null),
+    h(ConfirmDialog),
+    view.dialog === 'history' ? h(HistoryView) : null,
   ] }).mount('#app')
 `
 const bridge = `
@@ -53,6 +70,9 @@ const bridge = `
   export function onEvent() {} export function updatePreferences() {}
   export async function rpc(host, method, args) {
     window.calls.push([method, args])
+    if (method === 'history.list') return Array.from({ length: 2000 }, (_, i) => ({
+      title: '历史 ' + (i + 1), nativeId: 'record-' + (i + 1), cwd: '/test', agent: 'codex', updatedAt: 1,
+    }))
     if (method === 'agent.models') {
       if (args.agent !== 'pi') return { models: [] }
       return {
@@ -66,6 +86,9 @@ const bridge = `
       return { ...args, id: 'created-' + window.calls.length, status: 'idle', approvals: [] }
     }
     if (method === 'fs.read') return { version: '1', size: 3, data: btoa('abc') }
+    if (method === 'fs.list') return { entries: [{ path: '/test/example.txt', name: 'example.txt' }], total: 1 }
+    if (method === 'fs.search') return { hits: [{ path: '/test/a[1].txt', name: 'a[1].txt', relative: 'dir/a[1].txt',
+      preview: args.mode === 'text' ? '<b>A[1]</b> + a[1]' : undefined }] }
     if (method === 'git.status') {
       const branch = window.branch || 'main'
       await window.holdStatus
@@ -74,10 +97,158 @@ const bridge = `
     if (method === 'git.diff') {
       const line = window.diffLine
       await window.holdDiff
-      return { text: '--- a/file\\n+++ b/file\\n@@ -1,2 +1,2 @@\\n same\\n-old\\n\\\\ No newline at end of file\\n+' + line }
+      return { text: '--- a/file\\n+++ b/file\\n@@ -1,2 +1,2 @@\\n same\\n-old\\n\\\\ No newline at end of file\\n+' + line +
+        '\\n@@ -12,21 +16,21 @@ data\\n' + ' same\\n'.repeat(20) + '-abc😀 101 xx\\n+abc🙂 151 xx' }
     }
   }
 `
+
+async function feedback(page) {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.evaluate(() => {
+    window.answers = Promise.all([
+      promptDialog('编辑备注', { initialValue: '初始值', multiline: true }),
+      confirmDialog('第二个请求', { cancelText: '返回编辑' }),
+    ])
+  })
+  const prompt = page.getByRole('dialog', { name: '编辑备注' })
+  const input = prompt.getByRole('textbox')
+  const animations = dialog => dialog.evaluate(el => [el.parentElement, el].map(node => getComputedStyle(node).animationName))
+  assert.deepEqual(await animations(prompt), ['none', 'none'])
+  assert.equal(await input.inputValue(), '初始值')
+  await input.fill('第一行')
+  await input.press('Enter')
+  await page.keyboard.insertText('第二行')
+  await page.evaluate(() => { prefs.reduceMotion = true })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await input.press('Control+Enter')
+  const next = page.getByRole('dialog', { name: '确认操作' })
+  await next.getByText('第二个请求').waitFor()
+  assert.deepEqual(await animations(next), ['none', 'none'])
+  await page.evaluate(() => { prefs.reduceMotion = false })
+  await page.emulateMedia({ reducedMotion: null })
+  assert.equal(await page.getByRole('dialog').count(), 1)
+  // 自定义的具有 tabindex 的元素也在首尾焦点循环内。
+  await next.evaluate(el => {
+    const last = document.createElement('span')
+    last.tabIndex = 0
+    last.textContent = '详情'
+    el.append(last)
+  })
+  await next.getByLabel('关闭').press('Shift+Tab')
+  assert(await next.getByText('详情').evaluate(el => el === document.activeElement))
+  await page.keyboard.press('Tab')
+  assert(await next.getByLabel('关闭').evaluate(el => el === document.activeElement))
+  await next.getByRole('button', { name: '返回编辑' }).click()
+  assert.deepEqual(await page.evaluate(() => answers), ['第一行\n第二行', false])
+
+  await page.evaluate(() => { alertUser('错误', true); alertUser('成功') })
+  await page.clock.fastForward(3100)
+  assert.deepEqual(await page.evaluate(() => toasts.value.map(t => t.message)), ['错误'])
+  await page.clock.fastForward(3500)
+  assert.equal(await page.evaluate(() => toasts.value.length), 0)
+
+  await page.evaluate(() => { view.dialog = 'history' })
+  const history = page.getByRole('dialog', { name: '原生会话历史' })
+  const entries = history.locator('.history-row')
+  await history.getByText('加载更多（60 / 2000）').waitFor()
+  assert.equal(await entries.count(), 60)
+  await history.locator('.history-list').evaluate(el => { el.scrollTop = el.scrollHeight })
+  await history.getByText('加载更多（120 / 2000）').waitFor()
+  assert.equal(await entries.count(), 120)
+  await history.getByRole('button', { name: /加载更多/ }).click()
+  assert.equal(await entries.count(), 180)
+  const search = history.getByRole('textbox')
+  await search.fill('record-2000')
+  assert.equal(await entries.count(), 1)
+  await history.getByText('历史 2000', { exact: true }).waitFor()
+  await search.fill('')
+  assert.equal(await entries.count(), 60)
+  assert.equal(await history.locator('.history-list').evaluate(el => el.scrollTop), 0)
+  await page.keyboard.press('Escape')
+  await history.waitFor({ state: 'hidden' })
+}
+
+async function workspace(page) {
+  await page.evaluate(() => {
+    const docs = view.tabs.filter(tab => tab.doc)
+    for (let i = 0; i < 6; i++) docs.push({ ...docs[0], key: 'tab' + i, title: '标签 ' + i })
+    Object.assign(view, { tabs: docs, primary: docs[0].key, focus: docs[0].key, secondary: '', dialog: 'search' })
+    machines.local.sessions.push({ title: '<i>demo[1]</i>', agent: 'codex', id: 'demo' })
+    prefs.confirmClose = true
+    window.section.value = 'workspace'
+  })
+  const panel = page.getByRole('dialog', { name: '命令面板' })
+  await panel.waitFor()
+  assert.deepEqual(await panel.locator('h3').allTextContents(), ['常用命令', '工作台操作', '主机', '已打开的文件', '会话'])
+  assert.equal(await panel.locator('.menu-item:not(:has(svg))').count(), 0)
+  assert.equal(await panel.getByText('切换普通终端').count(), 0)
+  const query = panel.locator('input')
+  await query.fill('DEMO[1]')
+  assert.equal(await panel.locator('mark').textContent(), 'demo[1]')
+  assert.equal(await panel.locator('.results i').count(), 0)
+  await query.fill('切换')
+  await query.press('ArrowUp')
+  assert.match(await panel.locator('.highlighted').innerText(), /切换主机/)
+  await query.press('ArrowDown')
+  assert.match(await panel.locator('.highlighted').innerText(), /主题/)
+  const initialTheme = await page.locator('html').getAttribute('data-theme')
+  await query.press('Enter')
+  await panel.waitFor({ state: 'hidden' })
+  assert.notEqual(await page.locator('html').getAttribute('data-theme'), initialTheme)
+
+  const search = page.getByLabel('搜索项目')
+  await search.fill('a[1]')
+  await search.press('Enter')
+  const preview = page.locator('.hit code')
+  await preview.waitFor()
+  assert.deepEqual(await preview.locator('mark').allTextContents(), ['A[1]', 'a[1]'])
+  assert.equal(await preview.textContent(), '<b>A[1]</b> + a[1]')
+  assert.equal(await preview.locator('b').count(), 0)
+  await page.getByText('文件名', { exact: true }).click()
+  await search.press('Enter')
+  await page.locator('.hit mark').first().waitFor()
+  assert.deepEqual(await page.locator('.hit mark').allTextContents(), ['a[1]', 'a[1]'])
+
+  const row = page.locator('.tree .item')
+  const popup = page.locator('.backdrop .menu')
+  for (const zoom of [85, 130]) {
+    await page.evaluate(value => { prefs.zoom = value }, zoom)
+    const rect = await row.boundingBox()
+    await row.click({ button: 'right', position: { x: 12, y: 12 } })
+    const menu = await popup.boundingBox()
+    assert(Math.abs(menu.x - rect.x - 12) <= 2 && Math.abs(menu.y - rect.y - 12) <= 2)
+    await page.keyboard.press('Escape')
+    await row.dispatchEvent('contextmenu', { clientX: 1278, clientY: 718 })
+    const edge = await popup.boundingBox()
+    assert(edge.x + edge.width <= 1280 && edge.y + edge.height <= 720)
+    await page.keyboard.press('Escape')
+  }
+  await page.evaluate(() => { prefs.zoom = 100 })
+
+  const tabs = page.locator('.tabs')
+  await tabs.locator('.fade-right').waitFor()
+  await tabs.locator('.scroll').evaluate(el => { el.scrollLeft = el.scrollWidth })
+  await tabs.locator('.fade-left:not(.fade-right)').waitFor()
+  await tabs.locator('.scroll').evaluate(el => { el.scrollLeft = 0 })
+  await tabs.locator('.fade-right:not(.fade-left)').waitFor()
+  const tab = tabs.locator('.tab')
+  const transfer = await page.evaluateHandle(() => new DataTransfer())
+  const second = await tab.nth(1).boundingBox()
+  await tab.first().dispatchEvent('dragstart', { dataTransfer: transfer })
+  await tab.nth(1).dispatchEvent('dragover', { dataTransfer: transfer, clientX: second.x + second.width - 5 })
+  await tabs.locator('.insert-after').waitFor()
+  await tab.nth(1).dispatchEvent('drop', { dataTransfer: transfer })
+  assert.equal(await tab.first().locator('.target').textContent(), 'example.txt · Diff')
+  assert.equal(await tabs.locator('.insert-after').count(), 0)
+  for (const action of ['取消', '关闭其他标签']) {
+    await tab.first().click({ button: 'right' })
+    await page.getByRole('button', { name: '关闭其他标签' }).click()
+    const modal = page.getByRole('dialog', { name: '关闭其他标签' })
+    await modal.getByRole('button', { name: action, exact: true }).click()
+    assert.equal(await tab.count(), action === '取消' ? 8 : 1)
+  }
+}
 
 async function run() {
   const { output } = await fromWeb('vite').build({
@@ -116,6 +287,7 @@ async function run() {
     const reset = () => page.evaluate(() => resetPreferences(window.section.value))
     const count = method => page.evaluate(method => calls.filter(c => c[0] === method).length, method)
     await page.getByText('terminal', { exact: true }).first().waitFor()
+    await feedback(page)
     const family = field('终端字体')
     const fonts = '"JetBrains Mono", Menlo, monospace'
     await family.fill(fonts)
@@ -146,17 +318,44 @@ async function run() {
       target.dispatchEvent(paste)
     })
     let prompt = ''
-    page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss() })
+    const pasteDialog = page.getByRole('dialog', { name: '确认粘贴到终端' })
     await paste()
-    assert.match(prompt, /换行/)
+    await pasteDialog.getByText(/换行/).waitFor()
+    await pasteDialog.getByText('取消').click()
     assert.equal(await count('terminal.input'), 0)
-    page.once('dialog', dialog => dialog.accept())
     await paste()
+    await pasteDialog.getByText('继续粘贴', { exact: true }).click()
     assert.equal(await count('terminal.input'), 1)
+    assert.equal(await page.evaluate(() => calls.find(c => c[0] === 'terminal.input')[1].data), 'test\r')
     await reset()
     assert.equal(await scrollback.inputValue(), '6000')
     await paste()
     assert.equal(await count('terminal.input'), 2)
+
+    // 使用模拟时钟检查长按的重复次数、松手后的 click 去重和取消后的停发。
+    await page.setViewportSize({ width: 740, height: 800 })
+    const keys = page.locator('.terminal-keys')
+    const key = text => keys.getByText(text, { exact: true })
+    const inputData = () => page.evaluate(() => calls.filter(c => c[0] === 'terminal.input').slice(2).map(c => c[1].data).join(''))
+    await key('Ctrl').click()
+    assert.equal(await key('Ctrl').getAttribute('aria-pressed'), 'true')
+    await page.locator('.xterm-helper-textarea').press('a')
+    assert.equal(await key('Ctrl').getAttribute('aria-pressed'), 'false')
+    for (const text of ['Ctrl D', 'Ctrl L', '/', 'Enter']) await key(text).click()
+    assert.equal(await inputData(), '\x01\x04\x0c/\r')
+    const arrow = key('↓')
+    const press = () => arrow.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true })
+    await press()
+    await page.clock.runFor(570)
+    await arrow.dispatchEvent('pointerup')
+    await arrow.dispatchEvent('click', { detail: 1 })
+    const repeated = await inputData()
+    assert.match(repeated, /(?:\x1b\[B){3,}$/)
+    await press()
+    await arrow.dispatchEvent('pointercancel')
+    await page.clock.runFor(500)
+    assert.equal(await inputData(), repeated)
+    await page.setViewportSize({ width: 1280, height: 720 })
 
     await section('editor')
     await field('缩进宽度').selectOption('4')
@@ -180,18 +379,40 @@ async function run() {
     await field('差异自动换行').check()
     await field('刷新方式').selectOption('manual')
     await field('暂存和取消暂存').check()
+    const unified = page.locator('.diff-body:not(.split)')
+    await unified.waitFor()
+    assert.deepEqual(await unified.locator('.context').first().locator('.number').allTextContents(), ['1', '1'])
+    assert.deepEqual(await unified.locator('.removed').last().locator('.number').allTextContents(), ['32', ''])
+    assert.deepEqual(await unified.locator('.added').last().locator('.number').allTextContents(), ['', '36'])
+    assert.deepEqual(await unified.locator('.added').last().locator('mark').allTextContents(), ['🙂', '5'])
+    await page.setViewportSize({ width: 2000, height: 800 })
     const diff = page.locator('.diff.wrapped .split')
-    const before = await diff.locator('.removed').boundingBox()
-    const after = await diff.locator('.added').boundingBox()
+    const before = await diff.locator('.removed').first().boundingBox()
+    const after = await diff.locator('.added').first().boundingBox()
     assert(before.x < after.x && before.y === after.y)
-    assert.match(await diff.locator('.removed').textContent(), /No newline at end of file/)
-    page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss() })
+    assert.match(await diff.locator('.removed').first().textContent(), /No newline at end of file/)
+    assert.deepEqual(await diff.locator('.added .number').allTextContents(), ['2', '36'])
+    assert.deepEqual(await diff.locator('.removed').last().locator('mark').allTextContents(), ['😀', '0'])
+    const activeHunk = diff.locator('.hunk[aria-current=true]')
+    await page.getByLabel('下一处变更').click()
+    assert.match(await activeHunk.innerText(), /-1,2/)
+    await page.getByLabel('上一处变更').click()
+    assert.match(await activeHunk.innerText(), /-12,21/)
+    assert(await page.locator('.diff').evaluate(el => el.scrollTop > 0))
+    await page.getByLabel('下一处变更').click()
+    assert.match(await activeHunk.innerText(), /-1,2/)
+    await page.getByLabel('打开原文件').click()
+    assert.equal(await page.evaluate(() => view.tabs.find(tab => tab.key === view.focus).doc.kind), 'file')
+    assert.equal(await code.textContent(), '    abc')
+    const stage = page.getByRole('dialog', { name: '暂存变更', exact: true })
+    const unstage = page.getByRole('dialog', { name: '取消暂存变更' })
     await page.getByLabel('暂存 example.txt', { exact: true }).click()
-    assert.match(prompt, /暂存以下 1 项/)
+    await stage.getByText(/暂存以下 1 项/).waitFor()
+    await stage.getByRole('button', { name: '取消' }).click()
     assert.equal(await count('git.stage'), 0)
-    page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss() })
     await page.getByLabel('取消暂存全部').click()
-    assert.match(prompt, /取消暂存以下 1 项/)
+    await unstage.getByText(/取消暂存以下 1 项/).waitFor()
+    await page.keyboard.press('Escape')
     assert.equal(await count('git.unstage'), 0)
     const reads = await count('git.status')
     const diffs = await count('git.diff')
@@ -203,7 +424,7 @@ async function run() {
     await page.evaluate(() => { window.diffLine = 'updated' })
     await reopen.click()
     assert.equal(await count('git.diff'), diffs + 1)
-    assert.equal(await diff.locator('.added').textContent(), '+updated')
+    assert.equal(await diff.locator('.added .content').first().textContent(), '+updated')
 
     // 已发出的读取还未返回时再次打开，最终仍应显示最新版本。
     await page.evaluate(() => { window.holdDiff = new Promise(resolve => { window.releaseDiff = resolve }) })
@@ -233,8 +454,8 @@ async function run() {
     assert.equal(await count('git.diff'), diffs + 5)
     await page.getByLabel('刷新变更').click()
     assert.equal(await count('git.status'), reads + 1)
-    page.once('dialog', dialog => dialog.accept())
     await page.getByLabel('暂存 example.txt', { exact: true }).click()
+    await stage.getByRole('button', { name: '暂存' }).click()
     assert.equal(await count('git.stage'), 1)
     assert.equal(await count('git.status'), reads + 2)
 
@@ -255,6 +476,17 @@ async function run() {
     await page.clock.fastForward(4200)
     assert(await count('git.status') > reads + 4)
     assert(await count('git.diff') > diffs + 5)
+
+    const reload = page.locator('.workspace-editor').filter({ has: code }).getByLabel('重新加载')
+    await reload.click()
+    const confirmReload = page.getByRole('dialog', { name: '重新加载文件' })
+    await confirmReload.getByText('取消').click()
+    assert.equal(await code.textContent(), '    abc')
+    await reload.click()
+    await confirmReload.getByText('放弃修改并重新加载').click()
+    await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent === 'abc')
+    assert.equal(await code.textContent(), 'abc')
+    await page.setViewportSize({ width: 1280, height: 720 })
 
     await section('shortcuts')
     await field('搜索快捷键').fill('命令面板')
@@ -464,8 +696,9 @@ async function run() {
     assert.equal(await currentAgent.innerText(), 'Codex')
     assert.equal(await summary.innerText(), '模型与权限 · 沿用本机设置')
     assert.equal(await count('agent.configure'), 0)
+    await workspace(page)
     assert.deepEqual(errors, [])
-    console.log('已验证工具偏好、快捷键、智能体预选、会话配置恢复、取消与失败保护、账号及主机和项目隔离、终端模式与不可用回退')
+    console.log('已验证弹窗队列与多行输入、焦点循环、通知计时、历史分批渲染、工具偏好、快捷键、智能体预选、会话配置恢复、取消与失败保护、账号及主机和项目隔离、终端模式与不可用回退、终端辅助键、Diff、搜索、命令面板、标签与缩放菜单')
   } finally { await browser.close() }
 }
 

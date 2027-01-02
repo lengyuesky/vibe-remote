@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   ArrowLeft, Bell, Bot, ChevronRight, CodeXml, Database, GitBranch, Info, Keyboard, Laptop,
   LogOut, MessagesSquare, Palette, Radio, RotateCcw, Search, Server, ShieldCheck, SlidersHorizontal, SquareTerminal,
 } from 'lucide-vue-next'
 import { logout, state } from '../bridge'
 import { show, view } from '../bench'
+import { confirmDialog, currentDialog } from '../dialog'
 import { alertUser, mobile, report } from '../ui'
 import { bindings, localFailure, resetPreferences, sections, syncError, flushPreferences } from '../preferences'
 import Modal from './Modal.vue'
@@ -48,10 +49,27 @@ const editor = ref<{ dirty?: boolean; busy?: boolean }>()
 const content = ref<HTMLElement>()
 const busy = computed(() => !!editor.value?.busy)
 const dirty = computed(() => !!editor.value?.dirty)
-const canLeave = () => !busy.value && (!dirty.value || confirm('还有未保存的设置，放弃更改？'))
+function allowLeave() {
+  if (busy.value || currentDialog.value) return false
+  if (!dirty.value) return true
+  return confirmDialog('还有未保存的设置，放弃更改？', { title: '未保存的设置', confirmText: '放弃更改', danger: true })
+}
+// 工作台的历史返回和通知入口同步询问。先拦下跳转，让手机历史恢复原位，确认后再导航。
+let settingsIndex: number | undefined
+onMounted(() => { settingsIndex = history.state?.vibeRemoteRoute?.index })
+function canLeave() {
+  const allowed = allowLeave()
+  if (typeof allowed === 'boolean') return allowed
+  const index = history.state?.vibeRemoteRoute?.index
+  const fromHistory = index !== undefined && index !== settingsIndex
+  allowed.then(discard => {
+    if (discard && view.dialog === 'settings') show(fromHistory ? '' : 'activity')
+  })
+  return false
+}
 defineExpose({ dirty, canLeave })
-function open(id: Page) {
-  if (active.value !== id && !canLeave()) return
+async function open(id: Page) {
+  if (active.value !== id && !await allowLeave()) return
   active.value = id
   detail.value = true
   nextTick(() => {
@@ -59,20 +77,24 @@ function open(id: Page) {
     content.value?.focus({ preventScroll: true })
   })
 }
-function back() {
-  if (canLeave()) detail.value = false
+async function back() {
+  if (await allowLeave()) detail.value = false
 }
-function close() {
-  if (canLeave()) show('')
+async function close() {
+  if (await allowLeave()) show('')
 }
-function reset() {
-  if (resettable.value && confirm('恢复「' + current.value[1] + '」的默认设置？已开启同步的账号偏好也会更新。')) {
-    resetPreferences(active.value as keyof typeof sections)
-    alertUser('已恢复默认值')
-  }
+async function reset() {
+  if (!resettable.value) return
+  const section = active.value as keyof typeof sections
+  if (!await confirmDialog('恢复「' + current.value[1] + '」的默认设置？已开启同步的账号偏好也会更新。',
+    { title: '恢复默认值', confirmText: '恢复', danger: true })) return
+  resetPreferences(section)
+  alertUser('已恢复默认值')
 }
-function signOut() {
-  if (!canLeave() || (view.tabs.some(t => t.dirty) && !confirm('退出后将丢失编辑器中未保存的更改，继续退出？'))) return
+async function signOut() {
+  if (!await allowLeave()) return
+  if (view.tabs.some(t => t.dirty) && !await confirmDialog('退出后将丢失编辑器中未保存的更改，继续退出？',
+    { title: '退出登录', confirmText: '退出登录', danger: true })) return
   logout().catch(report)
 }
 watch(mobile, small => { if (!small) detail.value = true })
@@ -166,5 +188,7 @@ html[data-touch] nav button { min-height: 43px; }
   .section-title { justify-content: flex-end; }
   .content { padding: 14px 16px 24px; }
   .content > .stack { gap: 12px; }
+  /* WebKit 会将长选项的文字计入外层弹窗的滚动宽度。 */
+  .content :deep(select.control) { overflow: hidden; text-overflow: ellipsis; }
 }
 </style>

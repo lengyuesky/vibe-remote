@@ -213,14 +213,12 @@ module.exports = async function remoteUpdate({ dir, env, web, host, hostState, a
       if (!start.checks) await screenshot('available')
       // 检查到确认之间，同一版本的附件被替换。复核摘要时必须在下载前停止。
       if (changeRelease) published = meta.replace(hash, sha('changed'))
-      const confirmation = web.waitForEvent('dialog').then(async prompt => {
-        const message = prompt.message()
-        await prompt.accept()
-        assert(message.includes(next))
-      })
-      await Promise.all([confirmation, panel.getByRole('button', { name: '安装并重启' }).click()])
-      await web.getByText(/客户端已接受更新请求/).waitFor()
-      await web.getByRole('button', { name: '关闭通知' }).click()
+      await panel.getByRole('button', { name: '安装并重启' }).click()
+      const confirmation = web.getByRole('dialog', { name: '安装更新' })
+      await confirmation.getByText(`确认安装 ${next} 并重启这台主机的客户端？`).waitFor()
+      await confirmation.getByRole('button', { name: '安装并重启' }).click()
+      const receipt = web.getByRole('status').filter({ hasText: '客户端已接受更新请求' })
+      await receipt.getByRole('button', { name: '关闭通知' }).click()
       if (changeRelease) {
         await waitFor(() => checks > start.checks + 1 && readdirSync(install).length === 1)
         published = meta

@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { Copy, Download, RefreshCw } from 'lucide-vue-next'
 import { autoUpdate, checkUpdate, installUpdate, state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, copyText, report } from '../ui'
 import { online } from '../catalog'
 const props = defineProps<{ hostId?: string; version?: string }>()
@@ -15,7 +16,8 @@ async function run(action: 'install' | 'check' | 'auto') {
   try {
     if (action === 'install') {
       const version = update.value?.version
-      if (!version || !confirm(`确认安装 ${version} 并重启${props.hostId ? '这台主机的客户端' : '服务端'}？`)) return
+      if (!version || !await confirmDialog(`确认安装 ${version} 并重启${props.hostId ? '这台主机的客户端' : '服务端'}？`,
+        { title: '安装更新', confirmText: '安装并重启', danger: true })) return
       const accepted = await installUpdate(props.hostId, version)
       if (props.hostId) result.value = undefined
       alertUser(accepted?.note || '已发出安装请求')

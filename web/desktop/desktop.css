@@ -1,22 +1,23 @@
 :root {
   color-scheme: light dark;
   --bg: #fff;
-  --rail: #f5f7fb;
-  --line: #e1e7f0;
+  --rail: #f6f8fc;
+  --line: #e0e6f0;
   --rule: #ebeff5;
-  --field: #d6deea;
+  --field: #cfd8e6;
   --fg: #182439;
-  --sub: #52627a;
-  --soft: #66748b;
-  --blue: #2455c6;
-  --tint: #e4edff;
-  --panel: #f2f6ff;
+  --sub: #55647a;
+  --soft: #697990;
+  --blue: #2458cc;
+  --tint: #e2ecff;
+  --panel: #ecf3ff;
   --sky: #d1e4ff;
   --primary: #295ddd;
-  --hover: #ebeff6;
-  --success: #078361;
-  --warn: #a55d0a;
-  --danger: #bb3442;
+  --on-primary: #fff;
+  --hover: #eaf0f8;
+  --success: #0a816c;
+  --warn: #a25a05;
+  --danger: #c1323e;
   --shadow: 0 1px 3px #162e5808;
   --mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   font: 13px/1.55 'Geist Variable', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -27,11 +28,11 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #171e2b; --rail: #111824; --line: #2c384b; --rule: #283345;
-    --field: #39475e; --fg: #eaf0fa; --sub: #b1bfd4; --soft: #99aac2;
-    --blue: #97bcff; --tint: #22395f; --panel: #1d2d46; --sky: #254370;
-    --primary: #3365d9; --hover: #253145; --success: #49dcb0;
-    --warn: #ffc473; --danger: #ff8891; --shadow: none;
+    --bg: #1a2230; --rail: #151c28; --line: #303d50; --rule: #283345;
+    --field: #41506a; --fg: #e5eaf1; --sub: #a4afbf; --soft: #8996a9;
+    --blue: #80b7ff; --tint: #243e68; --panel: #213956; --sky: #254370;
+    --primary: #8db9ff; --on-primary: #0d1c36; --hover: #273347; --success: #56d9bf;
+    --warn: #f2b05c; --danger: #ff858c; --shadow: none;
   }
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--field) transparent; }
@@ -64,9 +65,9 @@ svg.lucide { width: 17px; height: 17px; stroke-width: 1.8px; flex: none; }
 .icon:enabled:hover, nav button:enabled:hover, .access-link:hover { background: var(--hover); }
 .button { font-weight: 500; line-height: 20px; padding: 8px 16px; border: 1px solid var(--field); gap: 7px; background: var(--bg); box-shadow: var(--shadow); flex: none; }
 .button:enabled:hover { background: var(--rail); border-color: var(--soft); }
-.button.primary { color: white; background: var(--primary); border-color: transparent; }
+.button.primary { color: var(--on-primary); background: var(--primary); border-color: transparent; }
 .button.primary:enabled { box-shadow: 0 2px 5px #1542aa24; }
-.button.primary:enabled:hover { background: #204fc0; border-color: transparent; }
+.button.primary:enabled:hover { background: color-mix(in srgb, var(--primary), var(--fg) 10%); border-color: transparent; }
 .button.compact { padding: 5px 12px; font-size: 12px; gap: 6px; }
 .compact svg.lucide, .tray-note svg.lucide, .link svg.lucide, .icon svg.lucide, .tool svg.found { width: 15px; height: 15px; }
 
@@ -84,7 +85,9 @@ nav .dot { margin-left: auto; }
 .tools h3 { color: var(--soft); font-size: 11px; font-weight: 500; letter-spacing: .6px; margin-bottom: 7px; }
 .tool { height: 33px; font-weight: 500; gap: 9px; }
 .agent-icon { display: flex; color: var(--sub); }
-.agent-icon.claude { color: #d66a3c; }
+.agent-icon.codex { color: var(--blue); }
+.agent-icon.claude { color: #d2744f; }
+.agent-icon.shell { color: var(--success); }
 .agent-icon.claude svg { stroke-width: 3px; }
 .found { color: var(--success); }
 .missing { font-size: 11px; font-weight: 400; color: var(--soft); }
@@ -159,6 +162,7 @@ form .roots { max-height: min(14dvh, 162px); }
 .toggle { appearance: none; flex: none; width: 36px; height: 21px; padding: 2px; background: color-mix(in srgb, var(--soft) 58%, var(--bg)); border-radius: 20px; cursor: pointer; }
 .toggle::after { content: ''; display: block; background: #fff; box-shadow: 0 1px 3px #0002; width: 17px; height: 17px; border-radius: 50%; transition: transform .12s; }
 .toggle:checked { background: var(--primary); }
+.toggle:checked::after { background: var(--on-primary); }
 .toggle:checked::after { transform: translateX(15px); }
 .actions { padding: 18px 0 22px; margin-bottom: -22px; border-top: 1px solid var(--rule); position: sticky; bottom: 0; z-index: 2; background: var(--bg); }
 .actions .primary { min-width: 112px; }

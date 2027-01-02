@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto')
 const { readFile } = require('node:fs/promises')
 
 const button = (scope, name) => scope.getByRole('button', { name, exact: true })
+const choose = (page, title, action) => button(page.getByRole('dialog', { name: title, exact: true }), action).click()
 const pages = ['通用', '外观', '对话', '智能体', '终端', '编辑器', 'Git', '通知', '快捷键',
   '账号与安全', '主机管理', '系统管理', '存储与数据', '高级', '关于']
 
@@ -22,6 +23,8 @@ async function layouts({ web, mobile, step }) {
     const nav = dialog.getByRole('navigation', { name: '设置分类' })
     assert.deepEqual(await nav.getByRole('button').allInnerTexts(), pages)
     if (phone) {
+      step('手机设置入场结束后完整覆盖可视视口')
+      await dialog.evaluate(async el => { await Promise.all(el.getAnimations().map(animation => animation.finished)) })
       const box = await dialog.boundingBox()
       assert.equal(box.width, 320)
       assert.equal(box.height, 568)
@@ -57,7 +60,7 @@ async function layouts({ web, mobile, step }) {
 
 async function preferences({ web, mobile, api, step }) {
   step('桌面主题同步至手机，密度仅限本机')
-  const desk = web.getByRole('dialog')
+  const desk = web.getByRole('dialog', { name: '偏好设置' })
   const phone = mobile.getByRole('dialog')
   const back = button(phone, '返回设置列表')
   const sync = phone.getByRole('checkbox', { name: /同步当前账号的偏好/ })
@@ -110,8 +113,8 @@ async function preferences({ web, mobile, api, step }) {
     'editorSize', 'editorWrap', 'editorIndent', 'editorLines', 'gitDiff', 'gitWrap', 'gitRefresh', 'gitConfirmStage',
   ].sort())
   await button(desk, '外观').click()
-  web.once('dialog', d => d.accept())
   await button(desk, '恢复默认值').click()
+  await choose(web, '恢复默认值', '恢复')
   await active(desk, '跟随系统')
   assert.equal(await desk.getByLabel('界面密度').inputValue(), 'normal')
   await button(desk, '终端').click()
@@ -120,16 +123,35 @@ async function preferences({ web, mobile, api, step }) {
   step('导入拒绝未知字段且不部分生效，原始导出文件可还原')
   async function load(file, result) {
     await button(desk, '存储与数据').click()
-    web.once('dialog', d => d.accept())
     await desk.locator('input[type=file]').setInputFiles({
       name: 'preferences.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)),
     })
+    await choose(web, '导入偏好', '导入')
     await web.getByText(result).waitFor()
   }
   await load({ ...data, preferences: { ...data.preferences, policy: {} } }, /未导入/)
   await button(desk, '外观').click()
   await active(desk, '跟随系统')
   await load(data, '已导入个人偏好')
+  step('通知同时保留成功和错误，超过三条淘汰最早一条，手动关闭不影响其余通知')
+  const success = web.getByRole('status').filter({ hasText: '已导入个人偏好' })
+  const failure = web.getByRole('alert').filter({ hasText: '未导入' })
+  assert.equal(await success.getAttribute('aria-live'), 'polite')
+  assert.equal(await failure.getAttribute('aria-live'), 'assertive')
+  const oversized = web.getByRole('alert').filter({ hasText: '偏好文件不能超过' })
+  for (let i = 0; i < 2; i++) {
+    await desk.locator('input[type=file]').setInputFiles({
+      name: 'large.json', mimeType: 'application/json', buffer: Buffer.alloc(65537),
+    })
+    await oversized.nth(i).waitFor()
+  }
+  await failure.waitFor({ state: 'hidden' })
+  assert.equal(await button(web, '关闭通知').count(), 3)
+  await button(success, '关闭通知').click()
+  await success.waitFor({ state: 'hidden' })
+  assert.equal(await oversized.count(), 2)
+  await button(oversized.first(), '关闭通知').click()
+  await button(oversized, '关闭通知').click()
   await button(desk, '外观').click()
   await active(desk, '深色')
   assert.equal(await desk.getByLabel('界面密度').inputValue(), 'compact')
@@ -275,10 +297,9 @@ async function storage({ web, host, step }) {
   const remaining = new Set(['catalog', 'trace', 'layout', 'draft', 'receipt'])
   for (const [key, name] of [['catalog', '项目与会话目录'], ['trace', '会话消息与终端快照'], ['layout', '工作台标签与布局']]) {
     step('清理' + name + '，保留其他分类、草稿、回执和信任信息')
-    web.once('dialog', d => d.accept())
     await button(dialog.locator('.row').filter({ hasText: name }), '清理').click()
-    await web.getByText('已清理本地缓存').waitFor()
-    await button(web, '关闭通知').click()
+    await choose(web, '清理本地缓存', '清理')
+    await button(web.getByRole('status').filter({ hasText: '已清理本地缓存' }), '关闭通知').click()
     const keys = await cacheKeys(web)
     remaining.delete(key)
     assert.deepEqual(keys.filter(k => k.endsWith('/test')).sort(), [...remaining].map(k => 'cache/' + k + '/test').sort())
@@ -295,8 +316,8 @@ async function policy({ web, mobile, api, step }) {
   await phone.getByLabel('站点名称').fill('手机草稿')
   await button(desk, '系统管理').click()
   await desk.getByLabel('站点名称').fill('临时工作台')
-  web.once('dialog', d => d.dismiss())
   await button(desk, '通用').click()
+  await choose(web, '未保存的设置', '取消')
   assert.equal(await desk.getByLabel('站点名称').inputValue(), '临时工作台')
   await desk.getByLabel('登录页欢迎语').fill('欢迎进入临时工作台')
   await desk.getByLabel('系统公告').fill('临时测试公告')
@@ -358,6 +379,10 @@ async function account({ web, browser, origin, host, step }) {
   const devices = web.getByRole('dialog', { name: '设备管理' })
   await button(devices, '核对指纹').click()
   await devices.getByText(fingerprint, { exact: true }).waitFor()
+  assert(await devices.evaluate((el, id) => {
+    const ids = [...el.querySelectorAll('[id]')].map(node => node.id)
+    return new Set(ids).size === ids.length && document.getElementById('device-' + id)?.matches('.box')
+  }, host.id))
   const duration = devices.getByLabel('有效期')
   assert.equal(await duration.inputValue(), '7')
   assert.equal(await duration.locator('option[value="0"]').count(), 0)
@@ -435,8 +460,8 @@ async function account({ web, browser, origin, host, step }) {
   await guest.getByText('已修改密码，其他设备需要重新登录').waitFor()
   for (const action of ['强制退出', '停用账号', '恢复账号']) {
     step('普通账号管理 · ' + action)
-    web.once('dialog', d => d.accept())
     await button(desk, action).click()
+    await choose(web, action, action)
     if (action === '停用账号') await button(desk, '恢复账号').waitFor()
     else await button(desk, '停用账号').waitFor()
     if (action !== '恢复账号') await guest.getByPlaceholder('输入登录密码').waitFor()

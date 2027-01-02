@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { LoaderCircle, RotateCcw } from 'lucide-vue-next'
 import { savePolicy, state, type Policy } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, errorText } from '../ui'
 import AccountManager from './AccountManager.vue'
 
@@ -33,7 +34,9 @@ watch(() => draft.value.allowPermanent, enabled => {
 })
 async function save(reset = false) {
   if (!available.value || !state.policy || stale.value) return
-  if (reset && !confirm('恢复整个站点的默认设置并立即保存？账号、设备和现有授权会保留。')) return
+  if (reset && !await confirmDialog('恢复整个站点的默认设置并立即保存？账号、设备和现有授权会保留。',
+    { title: '恢复站点默认设置', confirmText: '恢复并保存', danger: true })) return
+  if (!available.value || stale.value) return
   busy.value = true
   error.value = ''
   const policy = reset ? defaults : { ...draft.value }

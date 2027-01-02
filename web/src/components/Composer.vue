@@ -8,6 +8,8 @@ import { basename, controls, keyboardOpen, mobile, prefs, report, touch } from '
 import type { Message, Session } from '../groups'
 import type { Search } from '../workspace/types'
 import { uploadAttachment } from '../workspace/files'
+import Modal from './Modal.vue'
+import { useChatMenu } from './useChatMenu'
 
 type Suggestion = { value: string; title: string; path?: string }
 type Draft = { text: string; attachments: string[] }
@@ -20,9 +22,25 @@ const field = ref<HTMLTextAreaElement>()
 const file = ref<HTMLInputElement>()
 const text = ref('')
 const attachments = ref<string[]>([])
-const selecting = ref(false)
+const { trigger: modeButton, open: selecting, toggle: toggleModes, close: closeModes, keydown: modeKey } = useChatMenu()
 const sending = ref(false)
-const uploading = ref(false)
+const dragDepth = ref(0)
+const upload = ref<{ index: number; total: number }>()
+const uploading = computed(() => !!upload.value)
+const maxFiles = 16
+const maxBytes = 96 * 1024
+const encoder = new TextEncoder()
+function textSize(value: string) { return encoder.encode(value.trim()).byteLength }
+function sizeNotice(bytes: number) {
+  if (bytes > maxBytes) return `正文超过 96 KiB，请减少 ${bytes - maxBytes} 字节`
+  if (bytes >= maxBytes * .8) return `正文 ${(bytes / 1024).toFixed(1)} / 96 KiB`
+  return ''
+}
+const size = computed(() => textSize(text.value))
+const sizeHint = computed(() => sizeNotice(size.value))
+const nearFileLimit = computed(() => attachments.value.length >= maxFiles * .8)
+const canSend = computed(() => props.enabled && !sending.value && !uploading.value && size.value <= maxBytes &&
+  attachments.value.length <= maxFiles && (size.value > 0 || attachments.value.length > 0))
 const draftLoaded = ref(false)
 const mode = ref<'steer' | 'queue' | 'interrupt'>('steer')
 const modes = { steer: '尽快补充', queue: '排到下一轮', interrupt: '停止并发送' }
@@ -72,10 +90,14 @@ watch([text, attachments], () => {
   timer = window.setTimeout(save, 300)
   nextTick(resize)
 }, { deep: true })
-watch(() => props.active, visible => { if (visible) nextTick(resize) })
+watch(() => props.active, visible => {
+  if (visible) nextTick(resize)
+  else { dragDepth.value = 0; selecting.value = false }
+})
+watch(() => props.enabled, enabled => { if (!enabled) { dragDepth.value = 0; selecting.value = false } })
 watch(mention, m => {
   if (m?.tab !== unique) return
-  if (!attachments.value.includes(m.path)) attachments.value.push(m.path)
+  addAttachment(m.path)
   mention.value = undefined
   nextTick(() => field.value?.focus())
 })
@@ -106,8 +128,8 @@ async function suggest(event?: Event) {
   } catch (err) { if (q && id === searchId) report(err) }
 }
 function choose(item: Suggestion) {
+  if (item.path && !addAttachment(item.path)) return
   text.value = text.value.slice(0, tokenStart) + item.value + ' ' + text.value.slice(tokenEnd)
-  if (item.path && !attachments.value.includes(item.path)) attachments.value.push(item.path)
   const pos = tokenStart + item.value.length + 1
   dismiss()
   nextTick(() => { field.value?.focus(); field.value?.setSelectionRange(pos, pos) })
@@ -121,19 +143,40 @@ function at() {
   const caret = before.length + insertion.length
   nextTick(() => { input.focus(); input.setSelectionRange(caret, caret); suggest() })
 }
+function dragEnter(event: DragEvent) {
+  if (props.enabled && !uploading.value && event.dataTransfer?.types.includes('Files')) dragDepth.value++
+}
+function addAttachment(path: string) {
+  if (attachments.value.includes(path)) return true
+  const reserved = upload.value ? upload.value.total - upload.value.index + 1 : 0
+  if (attachments.value.length + reserved >= maxFiles) {
+    report(`每条消息最多 ${maxFiles} 个附件，请先移除部分附件。`)
+    return false
+  }
+  attachments.value.push(path)
+  return true
+}
 async function attach(files?: FileList | null) {
-  if (!files?.length || !props.enabled || uploading.value) return
-  uploading.value = true
+  dragDepth.value = 0
+  const batch = Array.from(files || [])
+  if (file.value) file.value.value = ''
+  if (!batch.length || !props.enabled || uploading.value) return
+  if (attachments.value.length + batch.length > maxFiles) {
+    report(`每条消息最多 ${maxFiles} 个附件，本次未上传。`)
+    return
+  }
   try {
-    for (const f of Array.from(files)) {
+    for (const [i, f] of batch.entries()) {
+      if (disposed || !props.enabled) break
+      upload.value = { index: i + 1, total: batch.length }
       const p = await uploadAttachment(props.hostId, props.session.cwd, f)
       if (!disposed && !attachments.value.includes(p)) attachments.value.push(p)
     }
   } catch (error) { report(error) }
-  finally { uploading.value = false; if (file.value) file.value.value = '' }
+  finally { upload.value = undefined }
 }
 async function send() {
-  if (!props.enabled || sending.value || uploading.value || (!text.value.trim() && !attachments.value.length)) return
+  if (!canSend.value) return
   dismiss()
   sending.value = true
   const content = text.value
@@ -208,21 +251,34 @@ function restore(message: Message) {
   })
 }
 defineExpose({ canRestore, hasDraft, restore })
-function editQueued(id: string, prior: string) {
-  const next = prompt('编辑排队消息', prior)?.trim()
-  if (next && next !== prior) updateSession(props.hostId, props.session, 'queue', { queueId: id, text: next }).catch(report)
+const queued = ref<{ id: string; prior: string; text: string }>()
+const saving = ref(false)
+const queuedSize = computed(() => textSize(queued.value?.text || ''))
+const queueCurrent = computed(() => props.session.queue.some(q => q.id === queued.value?.id && q.text === queued.value.prior))
+const canSave = computed(() => props.enabled && !saving.value && queueCurrent.value && queuedSize.value > 0 &&
+  queuedSize.value <= maxBytes && queued.value?.text.trim() !== queued.value?.prior)
+async function saveQueued() {
+  if (!canSave.value || !queued.value) return
+  saving.value = true
+  try {
+    await updateSession(props.hostId, props.session, 'queue', { queueId: queued.value.id, text: queued.value.text.trim() })
+    queued.value = undefined
+  } catch (error) { report(error) }
+  finally { saving.value = false }
 }
 </script>
 <template>
-  <div class="compose-area" @mousedown="keepInputFocus" @drop.prevent="attach($event.dataTransfer?.files)" @dragover.prevent>
+  <div class="compose-area" @mousedown="keepInputFocus" @drop.prevent="attach($event.dataTransfer?.files)" @dragover.prevent
+    @dragenter.prevent="dragEnter" @dragleave="dragDepth = Math.max(0, dragDepth - 1)" @dragend="dragDepth = 0">
     <div class="queue" v-if="session.queue.length">
       <div class="row" v-for="q in session.queue" :key="q.id">
         <span class="small muted">待发送</span><span class="grow ellipsis">{{ q.text }}</span>
-        <button class="icon" title="编辑" :disabled="!enabled" @click="editQueued(q.id,q.text)"><Pencil /></button>
+        <button class="icon" title="编辑" aria-label="编辑排队消息" :disabled="!enabled" @click="queued = { id: q.id, prior: q.text, text: q.text }"><Pencil /></button>
         <button class="icon" title="取消排队" :disabled="!enabled" @click="updateSession(hostId, session, 'queue', { queueId: q.id, remove: true }).catch(report)"><X /></button>
       </div>
     </div>
     <div class="compose" @focusout="(e) => { if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dismiss() }">
+      <div v-if="dragDepth" class="drop-hint row" role="status"><Paperclip />{{ attachments.length >= maxFiles ? '附件已达上限' : '松开以上传附件' }}</div>
       <div class="menu suggestions" v-if="suggestions.length">
         <button v-for="(item, index) in suggestions" :key="item.title" :class="{ chosen: index === selected }" @mousedown.prevent @click="choose(item)"><FileText /><span class="ellipsis">{{ item.title }}</span></button>
       </div>
@@ -234,8 +290,13 @@ function editQueued(id: string, prior: string) {
         @compositionstart="touch && dismiss()" @compositionend="endComposition"
         @input="suggest" @keydown="key" @paste="attach($event.clipboardData?.files)" />
       <input ref="file" type="file" multiple hidden @change="attach(file?.files)" />
+      <div v-if="upload || sizeHint || nearFileLimit" class="compose-status row wrap small" role="status">
+        <span v-if="upload" class="accent">正在上传附件 {{ upload.index }}/{{ upload.total }}</span>
+        <span v-if="sizeHint" :class="size > maxBytes ? 'danger' : 'warning'">{{ sizeHint }}</span>
+        <span v-if="nearFileLimit" :class="attachments.length > maxFiles ? 'danger' : 'warning'">附件 {{ attachments.length }}/{{ maxFiles }}{{ attachments.length >= maxFiles ? '，已达上限' : '' }}</span>
+      </div>
       <div class="row toolbar">
-        <button class="icon" title="上传附件" aria-label="上传附件" :disabled="!enabled || uploading" @click="file?.click()"><LoaderCircle v-if="uploading" class="spin" /><Paperclip v-else /></button>
+        <button class="icon" title="上传附件" aria-label="上传附件" :disabled="!enabled || uploading || attachments.length >= maxFiles" @click="file?.click()"><LoaderCircle v-if="uploading" class="spin" /><Paperclip v-else /></button>
         <button class="icon" title="引用项目文件" aria-label="引用项目文件" :disabled="!enabled" @mousedown.prevent @click="at"><AtSign /></button>
         <div class="grow">
           <button class="row small muted model" :title="modelLabel + ' · 切换模型与思考强度'" aria-label="切换模型与思考强度"
@@ -243,23 +304,39 @@ function editQueued(id: string, prior: string) {
             <span class="ellipsis">{{ modelLabel }}</span><ChevronDown />
           </button>
         </div>
-        <div class="modes" v-if="active">
-          <button class="row small muted" @click="selecting = !selecting" :disabled="!enabled">{{ modes[mode] }}<ChevronDown /></button>
-          <div v-if="selecting" class="menu"><button v-for="(label,value) of modes" :key="value" @click="mode = value; selecting = false">{{ label }}</button></div>
+        <div class="modes" v-if="active" @keydown="modeKey">
+          <button ref="modeButton" class="row small muted" aria-haspopup="menu" :aria-expanded="selecting" @click="toggleModes" :disabled="!enabled">{{ modes[mode] }}<ChevronDown /></button>
+          <div v-if="selecting" class="menu" role="menu" aria-label="发送方式">
+            <button v-for="(label,value) of modes" :key="value" role="menuitemradio" tabindex="-1" :aria-checked="mode === value" @click="mode = value; closeModes()">{{ label }}</button>
+          </div>
         </div>
         <button class="icon stop" v-if="active" :disabled="!enabled" title="停止当前回合" aria-label="停止当前回合" @click="updateSession(hostId,session,'stop').catch(report)"><Square /></button>
-        <button class="icon send" :disabled="!enabled || uploading || sending || (!text.trim() && !attachments.length)" aria-label="发送" :title="sendTitle" @mousedown.prevent @click="send">
+        <button class="icon send" :disabled="!canSend" aria-label="发送" :title="sendTitle" @mousedown.prevent @click="send">
           <LoaderCircle v-if="sending" class="spin" /><ArrowUp v-else /><span v-if="touch">发送</span>
         </button>
       </div>
     </div>
   </div>
+  <Modal v-if="queued" title="编辑排队消息" :busy="saving" @close="queued = undefined">
+    <div class="stack">
+      <textarea class="control queue-editor" v-model="queued.text" rows="6" autofocus aria-label="排队消息" :disabled="saving" />
+      <p v-if="!queueCurrent && !saving" class="note warning">这条消息已发送、移除或更改，请重新核对队列。</p>
+      <p v-if="sizeNotice(queuedSize)" class="small" :class="queuedSize > maxBytes ? 'danger' : 'warning'">{{ sizeNotice(queuedSize) }}</p>
+    </div>
+    <template #actions>
+      <button class="btn" :disabled="saving" @click="queued = undefined">取消</button>
+      <button class="btn primary" :disabled="!canSave" @click="saveQueued"><LoaderCircle v-if="saving" class="spin" />保存</button>
+    </template>
+  </Modal>
 </template>
 <style scoped>
 .compose-area { max-width: 830px; width: 100%; min-width: 0; flex: none; margin: 0 auto; padding: 6px clamp(12px, 3vw, 28px) 16px; }
 .compose { position: relative; background: var(--elevated); padding: 13px 13px 11px; border: 1px solid var(--outline); border-radius: 16px; box-shadow: 0 3px 14px #17294a0a, 0 1px 3px #17294a05; }
 .compose:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--raised); }
-textarea { display: block; border: 0; background: none; resize: none; outline: none; width: 100%; min-height: 50px; padding: 0 3px; line-height: 1.6; font-size: var(--reading); }
+.compose textarea { display: block; border: 0; background: none; resize: none; outline: none; width: 100%; min-height: 50px; padding: 0 3px; line-height: 1.6; font-size: var(--reading); }
+.queue-editor { max-height: 40dvh; line-height: 1.6; }
+.drop-hint { position: absolute; inset: 0; z-index: 51; pointer-events: none; justify-content: center; border: 2px dashed var(--accent); color: var(--accent); border-radius: inherit; background: color-mix(in srgb, var(--accent-soft) 90%, transparent); font-weight: 600; }
+.compose-status { grid-column: 1 / -1; order: 1; margin: 3px; row-gap: 1px; }
 .toolbar { margin-top: 7px; gap: 3px; }
 .model { max-width: 100%; gap: 5px; padding: 6px 8px; background: var(--panel); border-radius: 8px; }
 .model:enabled:hover { color: var(--text); background: var(--hover); }
@@ -270,6 +347,7 @@ textarea { display: block; border: 0; background: none; resize: none; outline: n
 .modes { position: relative; }
 .modes > button { padding: 5px 4px; gap: 4px; }
 .modes .menu { right: 0; bottom: calc(100% + 5px); }
+.modes [aria-checked=true] { color: var(--accent); background: var(--accent-soft); }
 .suggestions { bottom: calc(100% + 6px); left: 0; right: 0; max-height: 240px; max-width: none; }
 .suggestions .chosen { background: var(--active); }
 .attachments { margin-bottom: 8px; max-height: 84px; overflow: auto; }
@@ -282,7 +360,7 @@ html[data-density=compact]:not([data-touch]) .toolbar { margin-top: 3px; }
 @media (max-width:760px) {
   .compose-area { padding: 5px 9px 9px; }
   .compose { padding: 10px 9px 7px; }
-  textarea { font-size: 16px; min-height: 36px; }
+  .compose textarea { font-size: 16px; min-height: 36px; }
   .toolbar { margin-top: 3px; }
 }
 html[data-touch] .compose-area { container-type: inline-size; }

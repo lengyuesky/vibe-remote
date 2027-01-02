@@ -50,15 +50,22 @@ export function relative(ms: number) {
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
-export const toast = ref<{ message: string; error: boolean }>()
 // 授权通过时页面会从登录页切换至工作台，保存恢复码的弹窗需要跨页面保留。
 export const showTwoFactor = ref(false)
 watch(() => state.id, () => { showTwoFactor.value = false })
-let toastTimer: number
+export const toasts = ref<{ id: number; message: string; error: boolean; timer: number }[]>([])
+let toastId = 0
+export function dismissToast(id: number) {
+  const index = toasts.value.findIndex(item => item.id === id)
+  if (index < 0) return
+  const [item] = toasts.value.splice(index, 1)
+  clearTimeout(item.timer)
+}
 export function alertUser(message: string, error = false) {
-  clearTimeout(toastTimer)
-  toast.value = { message, error }
-  toastTimer = window.setTimeout(() => { toast.value = undefined }, error ? 6500 : 3000)
+  if (toasts.value.length >= 3) dismissToast(toasts.value[0].id)
+  const id = ++toastId
+  const timer = window.setTimeout(() => dismissToast(id), error ? 6500 : 3000)
+  toasts.value.push({ id, message, error, timer })
 }
 export function report(error: unknown) { alertUser(errorText(error), true) }
 export async function copyText(text: string) {

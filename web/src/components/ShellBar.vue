@@ -4,6 +4,7 @@ import { Minus, Plus, SquareTerminal } from 'lucide-vue-next'
 import { currentMachine, currentProject, openSession, view } from '../bench'
 import { byRecent, loadProjects, online } from '../catalog'
 import { rpc } from '../bridge'
+import { confirmDialog } from '../dialog'
 import type { Session } from '../groups'
 import { report } from '../ui'
 import SessionPanel from './SessionPanel.vue'
@@ -22,7 +23,8 @@ async function start() {
   busy.value = true
   try {
     if (!currentProject.value.trusted) {
-      if (!confirm('信任此目录并使用本机用户权限启动普通终端？\n' + cwd)) return
+      if (!await confirmDialog('信任此目录并使用本机用户权限启动普通终端？\n' + cwd,
+        { title: '信任项目目录', confirmText: '信任并启动' })) return
       await rpc(hostId, 'project.trust', { path: cwd })
       await loadProjects(hostId)
     }

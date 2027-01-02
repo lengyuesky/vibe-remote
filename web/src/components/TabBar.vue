@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Columns2, Ellipsis, FileCode, GitCompareArrows, List, Maximize2, Minimize2, Plus, Rows2, X } from 'lucide-vue-next'
 import { activate, close, create, moveTab, split, view, type Tab } from '../bench'
 import { online, session } from '../catalog'
@@ -7,15 +7,57 @@ import { prefs, touch } from '../ui'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
 const menu = ref<Tab>()
+const pendingClose = ref<Tab[]>()
 const showTabs = ref(false)
 const mouse = ref(false)
 const scroll = ref<HTMLDivElement>()
+const track = ref<HTMLDivElement>()
+const fadeLeft = ref(false)
+const fadeRight = ref(false)
+const dragging = ref('')
+const insertion = ref<{ key: string; after: boolean }>()
+function updateFades() {
+  const el = scroll.value
+  if (!el) return
+  fadeLeft.value = el.scrollLeft > 1
+  fadeRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+}
+const measure = new ResizeObserver(updateFades)
+onMounted(() => {
+  if (scroll.value) measure.observe(scroll.value)
+  if (track.value) measure.observe(track.value)
+})
+onBeforeUnmount(() => measure.disconnect())
 function title(t: Tab) {
   return t.id ? session(t.hostId, t.id)?.title || t.title : t.title
 }
-function drop(event: DragEvent, key: string) {
-  const source = event.dataTransfer?.getData('vibe/tab')
-  if (source) moveTab(source, key)
+function startDrag(event: DragEvent, key: string) {
+  if (!event.dataTransfer) return
+  dragging.value = key
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('vibe/tab', key)
+}
+function over(event: DragEvent, key: string) {
+  if (!dragging.value) return
+  event.preventDefault()
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  insertion.value = { key, after: event.clientX >= rect.left + rect.width / 2 }
+}
+function endDrag() {
+  dragging.value = ''
+  insertion.value = undefined
+}
+function drop() {
+  const target = insertion.value
+  if (target) {
+    const src = view.tabs.findIndex(t => t.key === dragging.value)
+    const dst = view.tabs.findIndex(t => t.key === target.key)
+    // moveTab 使用移除源标签后的索引。
+    const index = dst + Number(target.after) - Number(src < dst)
+    if (src >= 0 && dst >= 0 && src !== dst && view.tabs[index]) moveTab(dragging.value, view.tabs[index].key)
+  }
+  endDrag()
+  scrollToFocus()
 }
 function scrollToFocus() {
   nextTick(() => scroll.value?.querySelector('.focused')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
@@ -29,9 +71,13 @@ function shiftTab(tab: Tab, direction: number) {
 watch(() => view.focus, scrollToFocus, { immediate: true })
 function closeOthers(tab: Tab) {
   const others = view.tabs.filter(t => t.key !== tab.key)
-  if (prefs.confirmClose && !confirm('关闭其他 ' + others.length + ' 个标签？正在运行的任务将继续。')) return
-  for (const t of others) close(t, true)
   menu.value = undefined
+  if (prefs.confirmClose) pendingClose.value = others
+  else closeTabs(others)
+}
+function closeTabs(tabs: Tab[]) {
+  pendingClose.value = undefined
+  for (const t of tabs) close(t, true)
 }
 function splitTab(tab: Tab) {
   if (view.focus === tab.key) {
@@ -43,18 +89,26 @@ function splitTab(tab: Tab) {
 </script>
 <template>
   <div class="tabs">
-    <div class="scroll grow" ref="scroll" @pointerdown.capture="mouse = $event.pointerType === 'mouse'" @wheel="e => { if (scroll && Math.abs(e.deltaY) > Math.abs(e.deltaX)) scroll.scrollLeft += e.deltaY }">
-      <div v-for="t of view.tabs" class="tab row" :class="{ focused: view.focus === t.key, visible: view.primary === t.key || view.secondary === t.key }" :key="t.key" :draggable="!touch || mouse" @dragstart="e => e.dataTransfer?.setData('vibe/tab', t.key)" @dragover.prevent @drop.prevent="drop($event,t.key)" @contextmenu.prevent="menu = t" @auxclick.middle="close(t)">
-        <button class="target row" :title="t.cwd" @click="activate(t)">
-          <AgentIcon v-if="t.id" :id="session(t.hostId, t.id)?.agent || ''" />
-          <GitCompareArrows v-else-if="t.doc?.kind === 'diff'" /><FileCode v-else />
-          <span class="ellipsis">{{ title(t) }}</span>
-          <i v-if="touch && t.dirty" class="dot" />
-        </button>
-        <button v-if="touch" class="icon" :aria-label="'标签操作 · ' + title(t)" title="标签操作" @click="menu = t"><Ellipsis /></button>
-        <button v-else class="icon x" aria-label="关闭标签" title="关闭标签" @click="close(t)"><i class="dot" v-if="t.dirty" /><X v-else /></button>
+    <div class="strip grow" :class="{ 'fade-left': fadeLeft, 'fade-right': fadeRight }">
+      <div class="scroll" ref="scroll" @scroll="updateFades" @pointerdown.capture="mouse = $event.pointerType === 'mouse'" @wheel="e => { if (scroll && Math.abs(e.deltaY) > Math.abs(e.deltaX)) scroll.scrollLeft += e.deltaY }">
+        <div class="track" ref="track" @dragend="endDrag">
+          <div v-for="t of view.tabs" class="tab row" :key="t.key" :draggable="!touch || mouse"
+            :class="{ focused: view.focus === t.key, visible: view.primary === t.key || view.secondary === t.key,
+              'insert-before': insertion?.key === t.key && !insertion.after, 'insert-after': insertion?.key === t.key && insertion.after }"
+            @dragstart="startDrag($event, t.key)" @dragover="over($event, t.key)" @dragleave="insertion?.key === t.key && (insertion = undefined)"
+            @drop.prevent="drop" @contextmenu.prevent="menu = t" @auxclick.middle="close(t)">
+            <button class="target row" :title="t.cwd" @click="activate(t)">
+              <AgentIcon v-if="t.id" :id="session(t.hostId, t.id)?.agent || ''" />
+              <GitCompareArrows v-else-if="t.doc?.kind === 'diff'" /><FileCode v-else />
+              <span class="ellipsis">{{ title(t) }}</span>
+              <i v-if="touch && t.dirty" class="dot" />
+            </button>
+            <button v-if="touch" class="icon" :aria-label="'标签操作 · ' + title(t)" title="标签操作" @click="menu = t"><Ellipsis /></button>
+            <button v-else class="icon x" aria-label="关闭标签" title="关闭标签" @click="close(t)"><i class="dot" v-if="t.dirty" /><X v-else /></button>
+          </div>
+          <button v-if="!touch || !view.tabs.length" class="icon plus" title="新建会话" :disabled="!online(view.hostId)" @click="create()"><Plus /></button>
+        </div>
       </div>
-      <button v-if="!touch || !view.tabs.length" class="icon plus" title="新建会话" :disabled="!online(view.hostId)" @click="create()"><Plus /></button>
     </div>
     <div class="tools row" v-if="view.tabs.length">
       <button v-if="touch" class="icon" title="新建会话" :disabled="!online(view.hostId)" @click="create()"><Plus /></button>
@@ -84,11 +138,26 @@ function splitTab(tab: Tab) {
       <button class="btn" :disabled="view.tabs.length < 2" @click="closeOthers(menu)">关闭其他标签</button>
     </div>
   </Modal>
+  <Modal v-if="pendingClose" title="关闭其他标签" :width="380" @close="pendingClose = undefined">
+    <p>关闭其他 {{ pendingClose.length }} 个标签？正在运行的任务将继续。</p>
+    <template #actions>
+      <button class="btn" autofocus @click="pendingClose = undefined">取消</button>
+      <button class="btn danger" @click="closeTabs(pendingClose)">关闭其他标签</button>
+    </template>
+  </Modal>
 </template>
 <style scoped>
 .tabs { display: flex; height: 42px; flex: none; align-items: stretch; background: var(--panel); border-bottom: 1px solid var(--border); }
-.scroll { display: flex; align-items: stretch; overflow-x: auto; scrollbar-width: none; }
-.tab { min-width: 108px; max-width: 210px; flex: none; gap: 4px; padding: 0 7px 0 11px; color: var(--muted); border-right: 1px solid var(--border); }
+.strip { position: relative; }
+.fade-left::before,.fade-right::after { content: ''; pointer-events: none; position: absolute; inset-block: 0; width: 20px; z-index: 1; background: linear-gradient(to right, color-mix(in srgb,var(--text) 16%,transparent), transparent); }
+.fade-left::before { left: 0; }
+.fade-right::after { right: 0; transform: scaleX(-1); }
+.scroll { height: 100%; overflow-x: auto; scrollbar-width: none; }
+.track { display: flex; height: 100%; width: max-content; }
+.tab { position: relative; min-width: 108px; max-width: 210px; flex: none; gap: 4px; padding: 0 7px 0 11px; color: var(--muted); border-right: 1px solid var(--border); }
+.insert-before::before,.insert-after::after { content: ''; position: absolute; inset-block: 3px; width: 3px; background: var(--accent); border-radius: 3px; pointer-events: none; }
+.insert-before::before { left: 0; }
+.insert-after::after { right: 0; }
 .tab:hover { background: var(--hover); }
 .tab.visible { background: var(--surface); color: var(--text); }
 .tab.focused { color: var(--accent); font-weight: 550; box-shadow: inset 0 -2px var(--accent); }

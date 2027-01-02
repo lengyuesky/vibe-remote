@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { RefreshCw, RotateCcw, Cpu, MemoryStick, HardDrive, Activity, Database, History } from 'lucide-vue-next'
 import { rpc, state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { machines, online } from '../catalog'
 import type { HostInfo, Settings } from '../groups'
 import { alertUser, bytes, report } from '../ui'
@@ -32,7 +33,8 @@ function setSettings(config: Settings, patch: Partial<Settings> = {}) {
 }
 async function load(reload = false) {
   if (!online(props.id) || busy.value || loading.value) return
-  if (reload && dirty.value && !confirm('放弃未保存的设置并重新读取主机配置？')) return
+  if (reload && dirty.value && !await confirmDialog('放弃未保存的设置并重新读取主机配置？',
+    { title: '刷新主机信息', confirmText: '放弃并刷新', danger: true })) return
   loading.value = true
   try {
     await Promise.all([
@@ -49,7 +51,8 @@ function changedSettings() {
 }
 async function configure(reset = false) {
   if (busy.value || loading.value || !state.admin || !settings.value || !online(props.id)) return
-  if (reset && !confirm('将这台主机的空闲回收时间恢复为 30 分钟、并发上限恢复为 8，并开启所有支持的智能体历史发现？')) return
+  if (reset && !await confirmDialog('将这台主机的空闲回收时间恢复为 30 分钟、并发上限恢复为 8，并开启所有支持的智能体历史发现？',
+    { title: '恢复主机默认设置', confirmText: '恢复', danger: true })) return
   busy.value = true
   try {
     const patch = reset ? Object.fromEntries(supported.value.map(k => [k, defaults[k]])) : changedSettings()
@@ -61,7 +64,8 @@ async function configure(reset = false) {
 }
 async function clear() {
   if (busy.value || !state.admin || !online(props.id)) return
-  if (!confirm('清理这台主机的历史索引缓存和已结束的终端输出？已到回收时间的空闲聊天会释放进程。原生历史和会话记录会保留。')) return
+  if (!await confirmDialog('清理这台主机的历史索引缓存和已结束的终端输出？已到回收时间的空闲聊天会释放进程。原生历史和会话记录会保留。',
+    { title: '清理主机缓存', confirmText: '清理', danger: true })) return
   busy.value = true
   try {
     await rpc(props.id, 'agent.clearCache')

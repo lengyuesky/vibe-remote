@@ -1,5 +1,6 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { cache, cached, rpc, state } from './bridge'
+import { confirmDialog } from './dialog'
 import { fingerprint } from './secure'
 import type { Project, WorkspaceDoc } from './workspace/types'
 import { hosts, host, loadProjects, machines, online, removed, session, upsert } from './catalog'
@@ -121,12 +122,16 @@ export function split(key?: string) {
   view.maximized = false
   activate(candidate)
 }
-export function close(tab: Tab, automatic = false) {
+export async function close(tab: Tab, automatic = false) {
+  if (!view.tabs.includes(tab)) return
+  const title = tab.id ? session(tab.hostId, tab.id)?.title || tab.title : tab.title
+  if (!automatic && !tab.dirty && prefs.confirmClose && !await confirmDialog('关闭“' + title + '”标签？' + (tab.id ? '正在运行的任务将继续。' : ''),
+    { title: '关闭标签', confirmText: '关闭标签' })) return
+  if (tab.dirty && !await confirmDialog('“' + title + '”有未保存的修改，确定放弃并关闭吗？',
+    { title: '未保存的修改', confirmText: '放弃并关闭', danger: true })) return
+  // 等待选择时，主机同步可能已经移除或重排了标签。
   const index = view.tabs.indexOf(tab)
   if (index < 0) return
-  const title = tab.id ? session(tab.hostId, tab.id)?.title || tab.title : tab.title
-  if (!automatic && !tab.dirty && prefs.confirmClose && !confirm('关闭“' + title + '”标签？' + (tab.id ? '正在运行的任务将继续。' : ''))) return
-  if (tab.dirty && !confirm('“' + title + '”有未保存的修改，确定放弃并关闭吗？')) return
   view.tabs.splice(index, 1)
   if (tab.key === view.secondary) view.secondary = ''
   else if (tab.key === view.primary) {
@@ -158,7 +163,8 @@ export async function projectAdded(project: Project) {
 export async function removeProject(path: string, external = false) {
   const id = view.hostId
   const tabs = view.tabs.filter(t => t.hostId === id && t.cwd === path)
-  if (!external && !confirm('移除项目登记？本机目录和原生历史将保留。')) return
+  if (!external && !await confirmDialog('移除项目登记？本机目录和原生历史将保留。\n' + path,
+    { title: '移除项目', confirmText: '移除', danger: true })) return
   try {
     if (!external) await rpc(id, 'project.remove', { path })
     await loadProjects(id)

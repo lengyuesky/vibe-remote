@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { ChevronRight, Globe, UserPlus } from 'lucide-vue-next'
 import { modifyUser, state, type Account, type Browser } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, date, report } from '../ui'
 import AccountPassword from './AccountPassword.vue'
 
@@ -34,7 +35,9 @@ async function manage(user: Account, op: 'disable' | 'enable' | 'logout') {
     enable: '恢复' + name + '？该账号重新登录后可继续使用未到期的主机授权。',
     logout: '让' + name + '退出所有设备？该账号可以重新登录，已有主机授权会保留。',
   }
-  if (!confirm(message[op])) return
+  const action = { disable: '停用账号', enable: '恢复账号', logout: '强制退出' }[op]
+  if (!await confirmDialog(message[op], { title: action, confirmText: action, danger: op !== 'enable' })) return
+  if (!available.value || !state.accounts.some(a => a.id === user.id && a.username === user.username && !a.admin)) return
   busy.value = true
   try {
     await modifyUser(user, op)

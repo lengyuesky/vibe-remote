@@ -1,20 +1,36 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { History as HistoryIcon, LoaderCircle, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { rpc } from '../bridge'
+import { confirmDialog } from '../dialog'
 import type { History, Session } from '../groups'
 import { currentMachine, openSession, show, view } from '../bench'
 import { online, loadProjects, session } from '../catalog'
 import { date, errorText } from '../ui'
 import AgentIcon from './AgentIcon.vue'
 import Modal from './Modal.vue'
-const rows = ref<History[]>([])
+const rows = shallowRef<History[]>([])
 const filter = ref('')
 const agent = ref(view.historyAgent)
 const scope = ref(view.cwd ? 'project' : 'all')
 const busy = ref(false)
 const error = ref('')
-const filtered = computed(() => rows.value.filter(r => [r.title,r.cwd,r.nativeId].join(' ').toLowerCase().includes(filter.value.toLowerCase().trim())))
+const filtered = computed(() => {
+  const query = filter.value.toLowerCase().trim()
+  return query ? rows.value.filter(r => [r.title, r.cwd, r.nativeId].join(' ').toLowerCase().includes(query)) : rows.value
+})
+const batch = 60
+const limit = ref(batch)
+const list = ref<HTMLElement>()
+const visible = computed(() => filtered.value.slice(0, limit.value))
+watch([filter, rows, agent, scope], () => {
+  limit.value = batch
+  if (list.value) list.value.scrollTop = 0
+})
+function onScroll() {
+  const el = list.value
+  if (el && limit.value < filtered.value.length && el.scrollHeight - el.scrollTop - el.clientHeight < 160) limit.value += batch
+}
 const sources = computed(() => currentMachine.value?.agents.filter(a => a.capabilities.includes('history')) || [])
 let request = 0
 async function load(refresh = false) {
@@ -41,12 +57,14 @@ async function run(row: History, action: 'open' | 'attach' | 'delete') {
     const existing = session(hostId, row.sessionId)
     if (existing) { openSession(hostId, existing); return }
   }
-  if (action === 'delete' && !confirm('从主机删除原生历史？该操作会影响原版 CLI。\n' + row.cwd + '\n' + row.title + '\n' + row.nativeId)) return
+  if (action === 'delete' && !await confirmDialog('从主机删除原生历史？该操作会影响原版 CLI。\n' + row.cwd + '\n' + row.title + '\n' + row.nativeId,
+    { title: '删除原生历史', confirmText: '删除', danger: true })) return
   busy.value = true
   error.value = ''
   try {
     if (action === 'attach' && !currentMachine.value?.projects.some(p => p.path === row.cwd && p.trusted)) {
-      if (!confirm('信任该目录并使用本机权限接入原生终端？\n' + row.cwd)) return
+      if (!await confirmDialog('信任该目录并使用本机权限接入原生终端？\n' + row.cwd,
+        { title: '信任项目目录', confirmText: '信任并接入' })) return
       await rpc(hostId, 'project.trust', { path: row.cwd })
       await loadProjects(hostId)
     }
@@ -73,8 +91,8 @@ async function run(row: History, action: 'open' | 'attach' | 'delete') {
       <p class="note error" v-if="error">{{ error }}</p>
       <div class="empty" v-if="busy && !rows.length"><LoaderCircle class="spin" />正在查询本机历史…</div>
       <div class="empty" v-else-if="!filtered.length"><HistoryIcon />暂无可见历史</div>
-      <div class="history-list" v-else>
-        <div class="history-row row" v-for="row of filtered" :key="row.agent + ':' + row.nativeId + ':' + row.cwd">
+      <div class="history-list" v-else ref="list" @scroll.passive="onScroll">
+        <div class="history-row row" v-for="row of visible" :key="row.agent + ':' + row.nativeId + ':' + row.cwd">
           <button class="history-entry grow" :disabled="busy" @click="run(row,'open')">
             <span class="row"><AgentIcon :id="row.agent" /><strong class="ellipsis">{{ row.title || row.nativeId }}</strong></span>
             <span class="small muted ellipsis" :title="row.cwd">{{ row.cwd }}</span>
@@ -84,6 +102,7 @@ async function run(row: History, action: 'open' | 'attach' | 'delete') {
           <button class="icon danger" v-if="canDelete(row)" :disabled="busy" title="删除原生历史" @click="run(row,'delete')"><Trash2 /></button>
         </div>
       </div>
+      <button v-if="limit < filtered.length" class="btn ghost" @click="limit += batch">加载更多（{{ visible.length }} / {{ filtered.length }}）</button>
     </div>
   </Modal>
 </template>

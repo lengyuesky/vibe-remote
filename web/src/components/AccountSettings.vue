@@ -2,13 +2,16 @@
 import { ref } from 'vue'
 import { Globe, KeyRound, ShieldCheck, UserRoundPen } from 'lucide-vue-next'
 import { logoutDevice, state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, date, report, showTwoFactor } from '../ui'
 import AccountPassword from './AccountPassword.vue'
 
 const changing = ref<'change' | 'rename'>()
 const busy = ref(false)
 async function signOut(id: string, name: string) {
-  if (busy.value || !state.connected || !confirm('让「' + name + '」退出登录？已授予的主机权限会保留。')) return
+  if (busy.value || !state.connected) return
+  if (!await confirmDialog('让「' + name + '」退出登录？已授予的主机权限会保留。',
+    { title: '退出此设备', confirmText: '退出登录', danger: true })) return
   busy.value = true
   try {
     await logoutDevice(id)

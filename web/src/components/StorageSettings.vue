@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { Download, RefreshCw, Upload } from 'lucide-vue-next'
 import { exportPreferences, importPreferences } from '../preferences'
+import { confirmDialog } from '../dialog'
 import { cacheCategories, clearCategory, measureCache, type CacheCategory } from '../secure'
 import { alertUser, bytes, report } from '../ui'
 
@@ -11,7 +12,9 @@ const sizes = ref<Awaited<ReturnType<typeof measureCache>>[]>([])
 const total = computed(() => sizes.value.reduce((n, item) => n + item.size, 0))
 const busy = ref(false)
 async function measure(clear?: CacheCategory) {
-  if (busy.value || (clear && !confirm('清理此浏览器中的“' + cacheCategories[clear] + '”缓存？重新联网后可生成新缓存。'))) return
+  if (busy.value) return
+  if (clear && !await confirmDialog('清理此浏览器中的“' + cacheCategories[clear] + '”缓存？重新联网后可生成新缓存。',
+    { title: '清理本地缓存', confirmText: '清理', danger: true })) return
   busy.value = true
   try {
     if (clear) await clearCategory(clear)
@@ -36,7 +39,8 @@ async function load() {
   try {
     if (selected.size > 64 * 1024) throw new Error('偏好文件不能超过 64 KB')
     const text = await selected.text()
-    if (!confirm('用文件中的偏好更新当前设置？已开启同步的账号偏好也会更新。')) return
+    if (!await confirmDialog('用文件中的偏好更新当前设置？已开启同步的账号偏好也会更新。',
+      { title: '导入偏好', confirmText: '导入' })) return
     importPreferences(text)
     alertUser('已导入个人偏好')
   } catch (err) { report(err instanceof SyntaxError ? '无法解析偏好文件' : err) }

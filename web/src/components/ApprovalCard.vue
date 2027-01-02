@@ -4,6 +4,7 @@ import { ShieldQuestion, LoaderCircle } from 'lucide-vue-next'
 import { updateSession } from '../catalog'
 import type { Approval, Session } from '../groups'
 import { errorText } from '../ui'
+import ReviewText from './ReviewText.vue'
 const props = defineProps<{ request: Approval; session: Session; hostId: string; enabled: boolean }>()
 const choices = reactive<Record<string, string[]>>({})
 const custom = reactive<Record<string, string>>({})
@@ -34,7 +35,7 @@ async function answer(allow: boolean) {
 <template>
   <div class="approval-box stack">
     <strong class="row warning"><ShieldQuestion />{{ request.title }}</strong>
-    <pre v-if="request.detail" tabindex="0" aria-label="请求详情" dir="ltr">{{ request.detail }}</pre>
+    <ReviewText v-if="request.detail" :text="request.detail" aria-label="请求详情" />
     <div v-for="q of request.questions" :key="q.id" class="question">
       <strong>{{ q.text }}</strong><span v-if="q.multi" class="small muted">（可多选）</span>
       <label class="check" v-for="option in q.options" :key="option"><input :type="q.multi ? 'checkbox' : 'radio'" :disabled="!enabled || busy" :name="group + q.id" :checked="!custom[q.id] && choices[q.id]?.includes(option)" @change="choose(q.id, option, q.multi)" />{{ option }}</label>

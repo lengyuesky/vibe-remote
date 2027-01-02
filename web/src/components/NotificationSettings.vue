@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { LoaderCircle, RotateCcw } from 'lucide-vue-next'
 import { push, state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, errorText } from '../ui'
 
 const kinds = { approval: '等待审批', question: '等待回答', complete: '任务完成', error: '任务失败', offline: '主机离线' }
@@ -45,7 +46,9 @@ watch([stale, dirty], () => {
 defineExpose({ dirty, busy })
 async function save(reset = false) {
   if (!state.connected || busy.value || stale.value) return
-  if (reset && !confirm('恢复通知默认值并取消此浏览器的推送订阅？')) return
+  if (reset && !await confirmDialog('恢复通知默认值并取消此浏览器的推送订阅？',
+    { title: '恢复通知默认值', confirmText: '恢复并取消订阅', danger: true })) return
+  if (stale.value || !state.connected) return
   const events = reset ? [] : [...selected.value]
   const quiet = events.length && muted.value ? { start: minutes(start.value), end: minutes(end.value), offset } : null
   if (quiet && (!start.value || !end.value || quiet.start === quiet.end)) {

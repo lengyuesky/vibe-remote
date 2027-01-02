@@ -6,16 +6,17 @@ import { indentWithTab } from '@codemirror/commands'
 import { languages } from '@codemirror/language-data'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { basicSetup } from 'codemirror'
-import { ArrowDownToLine, Columns2, Copy, FileCode2, LoaderCircle, RefreshCw, Save, WrapText, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronDown, ChevronUp, Columns2, Copy, FileCode2, FileSymlink, LoaderCircle, RefreshCw, Save, WrapText, X } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { rpc } from '../bridge'
-import { alertUser, bytes, copyText, errorText, prefs, theme } from '../ui'
-import { splitDiff } from './diff'
+import Modal from '../components/Modal.vue'
+import { alertUser, bytes, copyText, errorText, mobile, prefs, theme } from '../ui'
+import { parseDiff } from './diff'
 import { download, receive, upload } from './files'
 import type { WorkspaceDoc } from './types'
 
 const props = defineProps<{ hostId: string; doc: WorkspaceDoc }>()
-const emit = defineEmits<{ dirty: [value: boolean] }>()
+const emit = defineEmits<{ dirty: [value: boolean]; open: [doc: WorkspaceDoc] }>()
 const editorRoot = ref<HTMLElement>()
 const image = ref('')
 const binary = ref(false)
@@ -28,17 +29,20 @@ const conflict = ref(false)
 const external = shallowRef<string>()
 const source = shallowRef<string>()
 const changed = ref(false)
+const confirmReload = ref(false)
 const delta = ref('')
 const location = ref('')
 const panel = ref<HTMLDivElement>()
 const diff = computed(() => props.doc.kind === 'diff')
 const defaultWrap = computed(() => diff.value ? prefs.gitWrap : prefs.editorWrap)
 const wrapped = ref(defaultWrap.value)
-const split = computed(() => prefs.gitDiff === 'split')
-const lines = computed(() => {
-  const lines = delta.value.split('\n')
-  return split.value ? splitDiff(lines) : lines
-})
+const panelWidth = ref(0)
+let measure: ResizeObserver | undefined
+const split = computed(() => prefs.gitDiff === 'split' && !mobile.value && panelWidth.value >= 640)
+const patch = computed(() => parseDiff(delta.value))
+const lines = computed(() => split.value ? patch.value.split : patch.value.unified)
+const hunk = ref(-1)
+watch(delta, () => { hunk.value = -1 })
 const mime: Record<string, string> = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', png: 'image/png', gif: 'image/gif', avif: 'image/avif',
 }
@@ -146,7 +150,7 @@ async function refreshDiff() {
 
 async function load() {
   if (loading.value || saving.value) return
-  if (changed.value && !confirm('重新载入会放弃未保存的修改，确定继续吗？')) return
+  confirmReload.value = false
   loading.value = true
   error.value = ''
   try {
@@ -228,12 +232,17 @@ async function downloadFile() {
   finally { loading.value = false; progress.value = '' }
 }
 
-function kind(line: string) {
-  if (line.startsWith('+++') || line.startsWith('---')) return 'filename'
-  if (line.startsWith('+')) return 'added'
-  if (line.startsWith('-')) return 'removed'
-  if (line.startsWith('@@')) return 'hunk'
-  return ''
+function jump(step: number) {
+  const count = patch.value.hunks.length
+  if (!count) return
+  const from = hunk.value < 0 && step < 0 ? 0 : hunk.value
+  hunk.value = (from + count + step) % count
+  panel.value?.querySelector(`[data-hunk="${hunk.value}"]`)?.scrollIntoView({ block: 'start', inline: 'nearest' })
+}
+
+function openFile() {
+  const { project, path, name } = props.doc
+  emit('open', { kind: 'file', project, path, name, line: patch.value.hunks[hunk.value] })
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
@@ -243,13 +252,18 @@ function beforeUnload(event: BeforeUnloadEvent) {
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   load()
-  if (diff.value) {
+  if (diff.value && panel.value) {
+    measure = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width) panelWidth.value = entry.contentRect.width
+    })
+    measure.observe(panel.value)
     timer = window.setInterval(() => {
       if (!syncing && prefs.gitRefresh === 'auto' && !document.hidden && panel.value?.getClientRects().length) refreshDiff()
     }, 4000)
   }
 })
 onBeforeUnmount(() => {
+  measure?.disconnect()
   clearInterval(timer)
   lifetime.abort()
   release()
@@ -264,8 +278,14 @@ defineExpose({ save })
       <FileCode2 class="subtle" />
       <span class="ellipsis grow mono" :title="doc.path">{{ doc.file || doc.name }}</span>
       <LoaderCircle v-if="loading || saving" class="spin subtle" />
+      <template v-if="diff">
+        <button class="icon" title="上一处变更" aria-label="上一处变更" :disabled="!patch.hunks.length" @click="jump(-1)"><ChevronUp /></button>
+        <small v-if="patch.hunks.length" class="hunk-count muted" aria-live="polite">{{ hunk < 0 ? '–' : hunk + 1 }}/{{ patch.hunks.length }}</small>
+        <button class="icon" title="下一处变更" aria-label="下一处变更" :disabled="!patch.hunks.length" @click="jump(1)"><ChevronDown /></button>
+        <button class="icon" title="打开原文件" aria-label="打开原文件" @click="openFile"><FileSymlink /></button>
+      </template>
       <button class="icon" title="复制完整路径" aria-label="复制完整路径" @click="copyText(doc.path)"><Copy /></button>
-      <button class="icon" title="从磁盘重新加载" aria-label="重新加载" :disabled="loading || saving" @click="load"><RefreshCw /></button>
+      <button class="icon" title="从磁盘重新加载" aria-label="重新加载" :disabled="loading || saving" @click="changed ? confirmReload = true : load()"><RefreshCw /></button>
       <button v-if="editor || diff" class="icon" :class="{ on: wrapped }" title="自动换行" aria-label="自动换行" @click="wrapped = !wrapped"><WrapText /></button>
       <button v-if="!diff" class="icon" title="下载当前内容" aria-label="下载当前内容" :disabled="loading" @click="downloadFile"><ArrowDownToLine /></button>
       <button v-if="editor" class="btn small" :class="{ primary: changed }" :disabled="loading || saving || !changed" @click="save"><Save />保存</button>
@@ -275,12 +295,23 @@ defineExpose({ save })
       <button v-if="conflict" class="btn small" @click="compare"><Columns2 />查看磁盘版本</button>
     </div>
     <div v-if="diff && delta" class="diff mono" :class="{ wrapped }">
-      <div class="diff-body" :class="{ split }">
-        <template v-for="(line, n) in lines" :key="n">
-          <div v-if="typeof line === 'string'" class="full" :class="kind(line)">{{ line || ' ' }}</div>
+      <div class="diff-body" :class="{ split }" :style="{ '--digits': patch.digits + 'ch' }">
+        <template v-for="(row, n) in lines" :key="n">
+          <div v-if="'full' in row" class="full" :class="row.kind" :data-hunk="row.hunk" :aria-current="row.hunk === hunk || undefined">{{ row.full || ' ' }}</div>
           <template v-else>
-            <div :class="{ removed: line.before?.startsWith('-') }">{{ line.before || ' ' }}</div>
-            <div :class="{ added: line.after?.startsWith('+') }">{{ line.after || ' ' }}</div>
+            <div v-for="(line, side) in row.cells" :key="side" class="diff-line" :class="line?.kind">
+              <span v-if="!split || side === 0" class="number old" aria-hidden="true">{{ line?.old }}</span>
+              <span v-if="!split || side === 1" class="number new" aria-hidden="true">{{ line?.next }}</span>
+              <span v-if="line" class="content">
+                <template v-if="line.parts">
+                  <template v-for="(part, i) in line.parts" :key="i">
+                    <mark v-if="part.changed">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+                  </template>
+                </template>
+                <template v-else>{{ line.text }}</template>
+                <span v-if="line.marker" class="marker muted">{{ line.marker }}</span>
+              </span>
+            </div>
           </template>
         </template>
       </div>
@@ -301,12 +332,21 @@ defineExpose({ save })
       <span v-if="diff">{{ doc.staged ? '已暂存' : '工作区' }}</span>
     </footer>
   </div>
+  <Modal v-if="confirmReload" title="重新加载文件" :width="400" @close="confirmReload = false">
+    <p>重新加载将放弃“{{ doc.name }}”未保存的修改，确定继续吗？</p>
+    <template #actions>
+      <button class="btn" autofocus @click="confirmReload = false">取消</button>
+      <button class="btn danger" @click="load">放弃修改并重新加载</button>
+    </template>
+  </Modal>
 </template>
 
 <style scoped>
 .workspace-editor { display:flex; flex-direction:column; width:100%; height:100%; min-width:0; min-height:0; background:var(--surface); }
 header, footer { flex:none; padding:5px 10px; border-bottom:1px solid var(--border); gap:4px; font-size:12px; }
+header { overflow-x:auto; }
 header > span { margin-left: 3px; }
+.hunk-count { font-variant-numeric:tabular-nums; white-space:nowrap; }
 footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto; padding-block:3px; font-variant-numeric: tabular-nums; }
 .panes, .code, .disk { display:flex; flex:1; min-width:0; min-height:0; overflow:hidden; }
 .disk { flex-direction:column; border-left:1px solid var(--border); }
@@ -324,7 +364,13 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 .preview img { max-width:100%; max-height:100%; }
 .diff { flex:1; min-width:0; overflow:auto; white-space:pre; line-height:1.65; tab-size:4; font-size:var(--reading); }
 .diff-body { min-width:100%; width:max-content; }
-.diff-body > div { padding:0 14px; color:var(--muted); }
+.diff-body > div { color:var(--muted); }
+.full { padding:0 14px; }
+.diff-line { display:flex; min-width:0; }
+.number { flex:none; width:calc(var(--digits) + 1.2em); padding:0 .6em; text-align:right; font-variant-numeric:tabular-nums; user-select:none; color:var(--subtle); border-right:1px solid var(--border); }
+.content { min-width:0; padding-inline:8px 14px; }
+.marker { display:block; font-style:italic; }
+.diff mark { color:inherit; background:color-mix(in srgb,currentColor 23%,transparent); border-radius:2px; }
 .diff-body.split { display:grid; grid-template-columns:1fr 1fr; column-gap:1px; background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat; }
 .split > .full { grid-column:1/-1; background:var(--surface); }
 .diff.wrapped { white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -332,9 +378,10 @@ footer { border:0; border-top:1px solid var(--border); gap:15px; margin-top:auto
 .diff .added { background:color-mix(in srgb,var(--success),transparent 87%); color:var(--success); }
 .diff .removed { background:color-mix(in srgb,var(--danger),transparent 88%); color:var(--danger); }
 .diff .hunk { background:var(--accent-soft); color:var(--accent); }
+.diff .hunk[aria-current] { box-shadow:inset 3px 0 var(--accent); background:var(--active); }
 .diff .filename { color:var(--text); }
 @media(max-width:760px) { .panes { flex-direction:column; } .disk { border-top:1px solid var(--border); } }
-html[data-touch] header { overflow-x:auto; gap:0; padding:2px 5px; }
+html[data-touch] header { gap:0; padding:2px 5px; }
 html[data-touch] header .btn { min-height:40px; }
 html[data-touch] .code :deep(.cm-scroller) { font-size:max(16px, calc(16px / var(--zoom)), var(--editor-size)); }
 html[data-keyboard] footer { display:none; }

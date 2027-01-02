@@ -2,6 +2,7 @@
 import { onActivated, onBeforeUnmount, ref, watch } from 'vue'
 import { AtSign, FileText, LoaderCircle, Search as SearchIcon } from 'lucide-vue-next'
 import { rpc } from '../bridge'
+import MatchText from '../components/MatchText.vue'
 import { errorText, touch } from '../ui'
 import type { Search, WorkspaceDoc } from './types'
 
@@ -58,9 +59,9 @@ onBeforeUnmount(() => { ++request; clearTimeout(timer) })
       <p class="hint muted small">{{ results.hits.length }} 个结果{{ results.truncated ? ' · 请缩小搜索范围' : '' }}</p>
       <div v-for="hit in results.hits" :key="hit.path + ':' + hit.line" class="row match">
         <button class="hit grow" :title="hit.path" @click="emit('open', { kind: 'file', project: path, name: hit.name, path: hit.path, line: hit.line })">
-          <span class="row"><FileText class="subtle" /><span class="ellipsis">{{ hit.name }}</span><span class="subtle" v-if="hit.line">{{ hit.line }}</span></span>
-          <code v-if="hit.preview" class="ellipsis">{{ hit.preview }}</code>
-          <span v-if="hit.relative !== hit.name" class="ellipsis small muted">{{ hit.relative }}</span>
+          <span class="row"><FileText class="subtle" /><span class="ellipsis"><MatchText :text="hit.name" :query="term" /></span><span class="subtle" v-if="hit.line">{{ hit.line }}</span></span>
+          <code v-if="hit.preview" class="ellipsis"><MatchText :text="hit.preview" :query="term" /></code>
+          <span v-if="hit.relative !== hit.name" class="ellipsis small muted"><MatchText :text="hit.relative" :query="term" /></span>
         </button>
         <button class="icon" title="引用到聊天" aria-label="引用到聊天" @click="emit('mention', hit.path)"><AtSign /></button>
       </div>

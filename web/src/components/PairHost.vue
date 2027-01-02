@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Copy, Fingerprint, Laptop, LoaderCircle, RefreshCw } from 'lucide-vue-next'
 import { confirmHost, pair, revoke, state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { pendingHosts } from '../catalog'
 import { show, switchHost } from '../bench'
 import { alertUser, copyText, errorText } from '../ui'
@@ -22,7 +23,8 @@ async function generate() {
   finally { busy.value = false }
 }
 async function handle(id: string, accept: boolean) {
-  if (!accept && !confirm('拒绝这台主机的配对请求？')) return
+  if (!accept && !await confirmDialog('拒绝这台主机的配对请求？',
+    { title: '拒绝主机配对', confirmText: '拒绝', danger: true })) return
   busy.value = true
   error.value = ''
   try {

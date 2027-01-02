@@ -4,6 +4,7 @@ import { Inbox, Laptop, LoaderCircle, ShieldCheck, Square } from 'lucide-vue-nex
 import { activity, hosts, online, pendingHosts, requests, machines, updateSession } from '../catalog'
 import { openSession, show } from '../bench'
 import { state } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { alertUser, basename, controls, relative, report } from '../ui'
 import Status from './Status.vue'
 import AgentIcon from './AgentIcon.vue'
@@ -59,7 +60,8 @@ const idleHint = computed(() => {
 async function stopIdleSessions() {
   const targets = idleSessions.value
   if (!targets.length || stoppingIdle.value) return
-  if (!confirm(`确定释放 ${targets.length} 个空闲聊天进程？会话记录和原生历史会保留，常驻会话不会被处理。`)) return
+  if (!await confirmDialog(`确定释放 ${targets.length} 个空闲聊天进程？会话记录和原生历史会保留，常驻会话不会被处理。`,
+    { title: '释放空闲进程', confirmText: '释放', danger: true })) return
   stoppingIdle.value = true
   try {
     const results = await Promise.allSettled(targets.map(({ host: h, session: s }) =>

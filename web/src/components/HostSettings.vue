@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Laptop, Plus } from 'lucide-vue-next'
 import { state } from '../bridge'
 import { show, view } from '../bench'
+import { confirmDialog } from '../dialog'
 import { host, hosts, online, pendingHosts } from '../catalog'
 import AgentStatus from './AgentStatus.vue'
 import HostInfo from './HostInfo.vue'
@@ -18,13 +19,18 @@ defineExpose({ dirty, busy })
 watch(hosts, list => {
   if (!list.some(h => h.id === selected.value)) selected.value = (list.find(h => h.ready) || list[0])?.id || ''
 }, { immediate: true })
-function canLeave() {
-  return !busy.value && (!dirty.value || confirm('放弃这台主机尚未保存的设置？'))
+async function canLeave() {
+  return !busy.value && (!dirty.value || await confirmDialog('放弃这台主机尚未保存的设置？',
+    { title: '未保存的主机设置', confirmText: '放弃更改', danger: true }))
 }
-function selectHost(event: Event) {
+async function selectHost(event: Event) {
   const input = event.target as HTMLSelectElement
-  if (canLeave()) selected.value = input.value
-  else input.value = selected.value
+  const next = input.value
+  input.value = selected.value
+  if (await canLeave() && host(next)) selected.value = next
+}
+async function navigate(target: 'devices' | 'pair') {
+  if (await canLeave()) show(target)
 }
 </script>
 <template>
@@ -50,8 +56,8 @@ function selectHost(event: Event) {
       </template>
       <p v-else class="muted">{{ state.admin ? '尚未配对开发主机。' : '暂无可访问的主机，请联系管理员授权。' }}</p>
       <div v-if="section === 'hosts' || !current" class="row spread wrap">
-        <button class="btn small" :disabled="busy" @click="canLeave() && show('devices')">设备管理</button>
-        <button v-if="state.admin" class="btn small" :disabled="busy || !state.connected" @click="canLeave() && show('pair')"><Plus />{{ pendingHosts.length ? '确认主机配对' : '添加主机' }}</button>
+        <button class="btn small" :disabled="busy" @click="navigate('devices')">设备管理</button>
+        <button v-if="state.admin" class="btn small" :disabled="busy || !state.connected" @click="navigate('pair')"><Plus />{{ pendingHosts.length ? '确认主机配对' : '添加主机' }}</button>
       </div>
     </section>
     <template v-if="current">

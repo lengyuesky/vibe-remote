@@ -5,6 +5,7 @@ import {
   GitFork, LoaderCircle, Minus, Plus, RefreshCw, ShieldCheck, Trash2,
 } from 'lucide-vue-next'
 import { rpc } from '../bridge'
+import { confirmDialog } from '../dialog'
 import { host, loadProjects, machines } from '../catalog'
 import Modal from '../components/Modal.vue'
 import { alertUser, basename, errorText, prefs } from '../ui'
@@ -94,8 +95,9 @@ async function run(action: () => Promise<void>) {
   }
 }
 
-function trust() {
-  if (!confirm('允许在以下项目使用 Git 和 Agent？\n\n' + host(props.hostId)?.name + '\n' + props.path + '\n\n项目中的 Hooks 等本地工具可按主机用户权限运行。')) return
+async function trust() {
+  if (!await confirmDialog('允许在以下项目使用 Git 和 Agent？\n\n' + host(props.hostId)?.name + '\n' + props.path + '\n\n项目中的 Hooks 等本地工具可按主机用户权限运行。',
+    { title: '信任项目', confirmText: '信任项目' })) return
   run(async () => {
     await call('project.trust')
     await loadProjects(props.hostId)
@@ -105,10 +107,11 @@ function showFile(file: string, kind: 'file' | 'diff', inIndex = false) {
   emit('open', { project: props.path, path: join(props.path, file), name: basename(file), kind, file,
     staged: kind === 'diff' ? inIndex : undefined })
 }
-function stage(files: Change[], undo: boolean) {
+async function stage(files: Change[], undo: boolean) {
   if (prefs.gitConfirmStage) {
-    const question = [(undo ? '取消暂存' : '暂存') + '以下 ' + files.length + ' 项？', props.path, '', ...files.map(c => c.file)]
-    if (!confirm(question.join('\n'))) return
+    const action = undo ? '取消暂存' : '暂存'
+    const question = [action + '以下 ' + files.length + ' 项？', props.path, '', ...files.map(c => c.file)]
+    if (!await confirmDialog(question.join('\n'), { title: action + '变更', confirmText: action })) return
   }
   run(async () => { await call(undo ? 'git.unstage' : 'git.stage', { files: files.map(c => c.file) }) })
 }
@@ -117,21 +120,23 @@ function commitShortcut(event: KeyboardEvent) {
   event.preventDefault()
   if (!event.repeat) commit()
 }
-function commit() {
+async function commit() {
   const { branch, indexVersion, hidden } = status.value || {}
   const note = message.value.trim()
   if (!branch || !indexVersion || hidden || !note || !staged.value.length) return
   const question = ['提交到 ' + branch + '？', props.path, '', note, '', ...staged.value.map(c => c.file)]
-  if (!confirm(question.join('\n'))) return
+  if (!await confirmDialog(question.join('\n'), { title: '提交变更', confirmText: '提交' })) return
   run(async () => {
     await call('git.commit', { branch, indexVersion, message: note, confirm: true })
     message.value = ''
     alertUser('已提交到 ' + branch)
   })
 }
-function push() {
+async function push() {
   const { branch, origin, head } = status.value || {}
-  if (!origin || !branch || !head || !confirm('推送 ' + head.slice(0, 12) + ' 到 origin/' + branch + '？\n\n' + props.path + '\n' + origin)) return
+  if (!origin || !branch || !head) return
+  if (!await confirmDialog('推送 ' + head.slice(0, 12) + ' 到 origin/' + branch + '？\n\n' + props.path + '\n' + origin,
+    { title: '推送提交', confirmText: '推送' })) return
   run(async () => {
     await call('git.push', { branch, head, origin, confirm: true })
     alertUser('已推送到 origin/' + branch)
@@ -170,8 +175,9 @@ function addTree() {
 function openTree(tree: Tree) {
   run(async () => { emit('added', await rpc<Project>(props.hostId, 'project.add', { path: tree.path })) })
 }
-function removeTree(tree: Tree) {
-  if (!confirm('删除以下工作树目录？分支仍会保留。\n\n' + tree.path + '\n' + (tree.branch || '分离的 HEAD'))) return
+async function removeTree(tree: Tree) {
+  if (!await confirmDialog('删除以下工作树目录？分支仍会保留。\n\n' + tree.path + '\n' + (tree.branch || '分离的 HEAD'),
+    { title: '删除工作树', confirmText: '删除', danger: true })) return
   run(async () => {
     await call('git.worktree.remove', { target: tree.path, confirm: true })
     emit('removed', tree.path)

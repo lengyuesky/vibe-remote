@@ -74,7 +74,13 @@ button, a, input, select { touch-action: manipulation; }
 button:disabled { cursor: not-allowed; opacity: .52; }
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-reduce-motion]) :is(button, .control, .compose) { transition: background-color .14s, color .14s, box-shadow .14s, border-color .14s; }
+  html:not([data-reduce-motion]) .veil { animation: veil-in .14s ease-out; }
+  html:not([data-reduce-motion]) .veil > .dialog { animation: dialog-in .16s ease-out; }
+  html:not([data-reduce-motion]) :is(.notice-enter-active, .notice-leave-active, .notice-move) { transition: opacity .14s, transform .16s ease-out; }
+  html:not([data-reduce-motion]) :is(.notice-enter-from, .notice-leave-to) { opacity: 0; transform: translateY(6px); }
 }
+@keyframes veil-in { from { opacity: 0; } }
+@keyframes dialog-in { from { transform: translateY(6px); } }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input, textarea, select { accent-color: var(--accent); }
 textarea { resize: vertical; }

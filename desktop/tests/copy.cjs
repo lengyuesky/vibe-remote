@@ -21,7 +21,7 @@ async function codex() {
   if (command === 'generate-json-schema') {
     const methods = ['initialize', 'thread/start', 'thread/list', 'thread/read', 'thread/turns/list',
       'thread/resume', 'thread/fork', 'thread/revert', 'turn/start', 'turn/steer', 'turn/interrupt', 'turn/started', 'turn/completed',
-      'item/commandExecution/requestApproval', 'item/fileChange/requestApproval']
+      'item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/agentMessage/delta', 'thread/compact/start']
     const oneOf = methods.map(name => ({ properties: { method: { enum: [name] } } }))
     for (const file of ['ClientRequest', 'ServerRequest', 'ServerNotification']) {
       writeFileSync(join(out, file + '.json'), JSON.stringify({ oneOf }))
@@ -31,13 +31,24 @@ async function codex() {
   const send = frame => console.log(JSON.stringify(frame))
   const source = '00000000-0000-4000-8000-000000000001'
   let threadId, commandId
+  const changes = [{ kind: { type: 'update' }, path: 'test.txt', diff: '@@ -1 +1 @@\n-旧内容\n+新内容' }]
   const turns = []
   function item(value, event = 'completed') {
     send({ method: 'item/' + event, params: { threadId, item: { id: randomUUID(), ...value } } })
   }
   for await (const line of createInterface({ input: process.stdin })) {
-    const { id, method, params } = JSON.parse(line)
+    const { id, method, params, result } = JSON.parse(line)
     if (id == null) continue
+    if (id === 'review-file' || id === 'review-command') {
+      assert.equal(result.decision, 'decline')
+      if (id === 'review-file') {
+        send({ id: 'review-command', method: 'item/commandExecution/requestApproval', params: { threadId, command: '查看文件' } })
+      } else {
+        item({ type: 'agentMessage', text: '核对结束' })
+        send({ method: 'turn/completed', params: { threadId, turn: turns[0] } })
+      }
+      continue
+    }
     // 休眠后的预检和续聊会分别启动新进程，按原 ID 校验首次启动的目录。
     const saved = join(process.env.HOME, 'source-thread.json')
     if (method === 'thread/read' || method === 'thread/resume') {
@@ -71,15 +82,35 @@ async function codex() {
         item({ type: 'commandExecution', id: commandId, status: 'inProgress', command: '查看文件' }, 'started')
         continue
       }
-      item({ type: 'agentMessage', text })
+      if (params.input[0].text === '核对请求') {
+        send({ id: 'review-file', method: 'item/fileChange/requestApproval', params: { threadId, changes, reason: '长说明\n'.repeat(80) } })
+        continue
+      }
+      if (params.input[0].text === '流式验证') {
+        const itemId = randomUUID()
+        const append = delta => send({ method: 'item/agentMessage/delta', params: { threadId, itemId, delta } })
+        append('**选中的前文**\n\n```js\nconst value = 1\n```\n\n[文档][ref]\n\n活跃段落')
+        const signal = AbortSignal.timeout(30000)
+        while (!existsSync(join(process.env.HOME, 'append-markdown'))) await delay(20, null, { signal })
+        append(' **新增文本**')
+        while (!existsSync(join(process.env.HOME, 'finish-markdown'))) await delay(20, null, { signal })
+        append('\n\n[ref]: https://example.org/\n\n<em>原样显示</em>')
+      } else {
+        if (params.input[0].text === '长对话验证') {
+          for (let i = 0; i < 125; i++) item({ type: 'reasoning', summary: [`摘要 ${i}`] })
+        }
+        item({ type: 'agentMessage', text })
+      }
+      const total = params.input[0].text === '分支' ? 160000 : params.input[0].text === '主线' ? 190000 : 12352
       send({ method: 'thread/tokenUsage/updated', params: { threadId, tokenUsage: {
-        total: { inputTokens: 12345, outputTokens: 7, totalTokens: 12352 }, modelContextWindow: 200000,
+        total: { inputTokens: total - 7, outputTokens: 7, totalTokens: total }, modelContextWindow: 200000,
       } } })
       send({ method: 'turn/completed', params: { threadId, turn } })
     } else if (method === 'turn/steer') {
       assert.equal(params.expectedTurnId, turns[0].id)
       item({ type: 'commandExecution', id: commandId, status: 'failed', command: '查看文件', aggregatedOutput: '未找到文件' })
       item({ type: 'webSearch', query: '测试搜索' })
+      item({ type: 'fileChange', changes })
       send({ id, result: {} })
       item({ type: 'agentMessage', text: '完成补充' })
       send({ method: 'turn/completed', params: { threadId, turn: turns[0] } })
@@ -131,6 +162,33 @@ async function test(web, env, step) {
   assert(await copy.isDisabled())
   await menu.click()
 
+  step('会话菜单跳过禁用项、循环移动和 Esc 归还焦点，重命名使用内建弹窗')
+  assert.equal(await menu.getAttribute('aria-haspopup'), 'menu')
+  await menu.press('ArrowDown')
+  const actions = panel.getByRole('menu', { name: '会话菜单' })
+  await actions.waitFor()
+  assert.equal(await menu.getAttribute('aria-expanded'), 'true')
+  assert.equal(await actions.locator(':focus').innerText(), '复制工作目录')
+  await web.keyboard.press('ArrowUp')
+  assert.equal(await actions.locator(':focus').innerText(), '删除网页记录')
+  await web.keyboard.press('Escape')
+  assert.equal(await menu.getAttribute('aria-expanded'), 'false')
+  assert(await menu.evaluate(el => document.activeElement === el))
+  async function openDialog(item, name = item) {
+    await menu.click()
+    await actions.getByRole('menuitem', { name: item, exact: true }).click()
+    const dialog = web.getByRole('dialog', { name, exact: true })
+    await dialog.waitFor()
+    return dialog
+  }
+  await (await openDialog('删除网页记录')).getByText('取消').click()
+  for (const title of ['临时名称', '原会话']) {
+    const rename = await openDialog('重命名', '重命名会话')
+    await rename.getByLabel('会话名称').fill(title)
+    await rename.getByText('保存').click()
+    await panel.locator('.empty h2').filter({ hasText: title }).waitFor()
+  }
+
   async function send(text, reply) {
     await panel.getByLabel('消息', { exact: true }).fill(text)
     await panel.getByLabel('发送', { exact: true }).click()
@@ -142,6 +200,17 @@ async function test(web, env, step) {
   await turns(1, 2)
   const usage = panel.getByText('输入 12.345k · 输出 0.007k · 合计 12.352k Token · 窗口 200k', { exact: true })
   await usage.waitFor()
+  const meter = panel.getByRole('progressbar', { name: '上下文窗口占比' })
+  assert.equal(await meter.getAttribute('aria-valuenow'), '6.2')
+  assert.match(await meter.getAttribute('class'), /accent/)
+  step('回退轮数限制和破坏性操作取消后保留会话')
+  const rollback = await openDialog('回退对话')
+  await rollback.getByRole('spinbutton').fill('101')
+  assert(await rollback.getByText('确认回退').isDisabled())
+  await rollback.getByRole('spinbutton').fill('1')
+  assert(await rollback.getByText('确认回退').isEnabled())
+  await rollback.getByText('取消').click()
+  for (const name of ['压缩上下文', '结束进程']) await (await openDialog(name)).getByText('取消').click()
   const desktop = web.viewportSize()
   await web.setViewportSize({ width: 320, height: 568 })
   await web.locator('.mobile-title').filter({ hasText: '原会话' }).waitFor()
@@ -162,10 +231,12 @@ async function test(web, env, step) {
   await turns(1, 2)
   await send('分支', '副本')
   await turns(2, 4)
+  await panel.locator('.context-meter.warning[aria-valuenow="80"]').waitFor()
   await web.setViewportSize(desktop)
   const tabs = web.locator('.tabs')
   await tabs.getByText('原会话', { exact: true }).click()
   await send('主线', '原文')
+  await panel.locator('.context-meter.danger[aria-valuenow="95"]').waitFor()
   const prompts = panel.locator('article.user .plain')
   assert.deepEqual(await prompts.allInnerTexts(), ['起点', '主线'])
   await tabs.getByText('副本 · 原会话', { exact: true }).click()
@@ -174,9 +245,37 @@ async function test(web, env, step) {
   step('切回手机布局后引用临时项目文件')
   await web.setViewportSize({ width: 320, height: 568 })
   await web.locator('.mobile-title').filter({ hasText: '副本 · 原会话' }).waitFor()
-  const press = await web.evaluate(() => navigator.maxTouchPoints) ? node => node.tap() : node => node.click()
+  const touch = await web.evaluate(() => navigator.maxTouchPoints > 0)
+  const press = touch ? node => node.tap() : node => node.click()
   const input = panel.getByLabel('消息', { exact: true })
   const submit = panel.getByLabel('发送', { exact: true })
+  step('多字节正文预警、嵌套拖入不闪烁，批量上传到附件上限')
+  await input.fill('字'.repeat(32768))
+  await panel.getByText('正文 96.0 / 96 KiB').waitFor()
+  assert(await submit.isEnabled())
+  await input.fill('字'.repeat(32769))
+  await panel.getByText(/超过 96 KiB/).waitFor()
+  assert(await submit.isDisabled())
+  await input.fill('')
+  const drag = (target, type) => target.evaluate(async (el, type) => {
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    const files = type === 'drop' ? Array.from({ length: 16 }, (_, i) => new File(['文本'], `file-${i}.txt`)) : []
+    Object.assign(event, { dataTransfer: { types: ['Files'], files } })
+    el.dispatchEvent(event)
+    await Promise.resolve()
+    return el.closest('.compose-area').querySelector('.compose-status')?.textContent
+  }, type)
+  const compose = panel.locator('.compose')
+  await drag(compose, 'dragenter')
+  await drag(input, 'dragenter')
+  await drag(compose, 'dragleave')
+  await panel.getByText('松开以上传附件').waitFor()
+  assert.match(await drag(input, 'drop'), /正在上传附件 1\/16/)
+  assert.equal(await panel.locator('.drop-hint').count(), 0)
+  await panel.getByText('附件 16/16，已达上限').waitFor()
+  assert(await panel.getByLabel('上传附件').isDisabled())
+  await panel.locator('.attachments .chip').evaluateAll(chips => chips.forEach(chip => chip.click()))
+  assert.equal(await panel.locator('.attachments .chip').count(), 0)
   await input.fill('@before')
   await press(panel.locator('.suggestions button').filter({ hasText: 'before.txt' }))
   const attachment = panel.locator('.attachments .chip').filter({ hasText: 'before.txt' })
@@ -192,17 +291,55 @@ async function test(web, env, step) {
   await press(group)
   const items = panel.locator('.tool-item')
   assert.equal(await items.count(), 2)
+  await items.nth(1).locator('.lucide-square-terminal').waitFor()
+  await press(items.nth(1).locator('.tool-toggle'))
+  await items.nth(1).locator('pre .accent').filter({ hasText: '$ 查看文件' }).waitFor()
+  await press(items.nth(1).locator('.tool-toggle'))
   await press(items.first().locator('.tool-toggle'))
   const detail = items.first().locator('pre')
   assert((await detail.innerText()).includes('记录'.repeat(2000)))
   assert(await panel.locator('.messages').evaluate(el => el.scrollWidth <= el.clientWidth))
+  step('键盘选择发送方式、排队消息多行编辑和取消排队')
+  const mode = panel.locator('.modes > button')
+  await mode.press('ArrowUp')
+  assert.equal(await mode.getAttribute('aria-expanded'), 'true')
+  assert.equal(await panel.locator('.modes :focus').innerText(), '停止并发送')
+  await web.keyboard.press('Escape')
+  assert.equal(await mode.getAttribute('aria-expanded'), 'false')
+  await mode.press('ArrowDown')
+  await web.keyboard.press('ArrowDown')
+  await web.keyboard.press('Enter')
+  await mode.filter({ hasText: '排到下一轮' }).waitFor()
+  await input.fill('原始队列')
+  await press(submit)
+  const editQueued = panel.getByLabel('编辑排队消息')
+  await press(editQueued)
+  const queueDialog = web.getByRole('dialog', { name: '编辑排队消息' })
+  await queueDialog.getByRole('textbox').fill('放弃修改')
+  await press(queueDialog.getByText('取消'))
+  await press(editQueued)
+  assert.equal(await queueDialog.getByRole('textbox').inputValue(), '原始队列')
+  await queueDialog.getByRole('textbox').fill('第一行\n第二行')
+  await press(queueDialog.getByText('保存'))
+  await queueDialog.waitFor({ state: 'hidden' })
+  assert.equal(await panel.locator('.queue .ellipsis').textContent(), '第一行\n第二行')
+  await press(panel.getByTitle('取消排队'))
+  await editQueued.waitFor({ state: 'hidden' })
+  if (touch) await input.tap()
+  await press(mode)
+  await press(panel.getByRole('menuitemradio', { name: '尽快补充' }))
+  if (touch) assert(await input.evaluate(el => el === document.activeElement))
   step('流式更新不收起工具详情，失败标记保持可见')
   await input.fill('轮内补充')
   await press(submit)
-  await group.filter({ hasText: '1 条失败' }).filter({ hasText: '3 条工具记录' }).waitFor()
-  assert.equal(await items.count(), 3)
+  await group.filter({ hasText: '1 条失败' }).filter({ hasText: '4 条工具记录' }).waitFor()
+  assert.equal(await items.count(), 4)
   await items.nth(1).locator('.tool-toggle').filter({ hasText: '查看文件' }).waitFor()
   assert(await detail.isVisible())
+  await items.nth(2).locator('.lucide-search').waitFor()
+  await items.last().locator('.lucide-file-pen-line').waitFor()
+  await press(items.last().locator('.tool-toggle'))
+  await checkDiff(items.last().locator('pre'))
   await press(group)
   await panel.locator('.session-status.idle').waitFor()
   await turns(3, 6)
@@ -262,6 +399,83 @@ async function test(web, env, step) {
   await press(tabs.getByText('副本 · 原会话', { exact: true }))
   await turns(3, 6)
   assert.equal(await input.inputValue(), '副本草稿')
+
+  step('审批补丁保留滚动、行首颜色与完整原文，命令可单独核对')
+  await input.fill('核对请求')
+  await press(submit)
+  const review = panel.getByLabel('请求详情')
+  await checkDiff(review)
+  assert(await review.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth))
+  await press(panel.getByText('拒绝', { exact: true }))
+  await review.locator('.accent').filter({ hasText: '$ 查看文件' }).waitFor()
+  await press(panel.getByText('拒绝', { exact: true }))
+  await panel.getByText('核对结束').waitFor()
+  await panel.locator('.session-status.idle').waitFor()
+
+  step('连续 Markdown 增量保留前文 DOM 与选区，引用定义回填，代码和消息分别反馈复制状态')
+  await input.fill('流式验证')
+  await press(submit)
+  const stream = panel.locator('article.assistant').filter({ hasText: '选中的前文' })
+  const prefix = await stream.getByText('选中的前文', { exact: true }).elementHandle()
+  await prefix.evaluate(el => {
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    getSelection().removeAllRanges()
+    getSelection().addRange(range)
+  })
+  writeFileSync(join(env.HOME, 'append-markdown'), '')
+  await stream.locator('.prose strong').filter({ hasText: '新增文本' }).waitFor()
+  assert(await prefix.evaluate(el => el.isConnected && getSelection().toString() === '选中的前文'))
+  writeFileSync(join(env.HOME, 'finish-markdown'), '')
+  await stream.getByRole('link', { name: '文档' }).waitFor()
+  assert(await prefix.evaluate(el => el.isConnected && getSelection().toString() === '选中的前文'))
+  assert.equal(await stream.locator('.prose em').count(), 0)
+  await stream.getByText('<em>原样显示</em>').waitFor()
+  // 复制仅写入本页内存，不触碰系统剪贴板。
+  await web.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true,
+    value: { async writeText(text) { this.text = text } } }))
+  const code = stream.locator('.copy-code')
+  await press(code)
+  await code.filter({ hasText: '已复制 ✓' }).waitFor()
+  assert.equal(await web.evaluate(() => navigator.clipboard.text), 'const value = 1')
+  await press(stream.getByLabel('复制消息'))
+  await stream.getByLabel('已复制').waitFor()
+  assert.match(await web.evaluate(() => navigator.clipboard.text), /^\*\*选中的前文\*\*/)
+  await stream.getByLabel('复制消息').waitFor()
+  assert.equal(await code.innerText(), '复制')
+  await web.evaluate(() => { delete navigator.clipboard })
+
+  step('长对话先挂载末尾 120 条，加载更早消息保持定位，上翻后新消息单独计数')
+  await send('长对话验证', '副本')
+  const earlier = panel.getByRole('button', { name: /加载更早消息/ })
+  await earlier.waitFor()
+  const mounted = await panel.locator('article').count()
+  if (mounted !== 120) step(`长对话预期挂载 120 条，实际 ${mounted} 条，回到底部按钮可见：${await panel.locator('.jump').isVisible()}`)
+  assert.equal(mounted, 120)
+  await panel.locator('.messages').evaluate(el => { el.scrollTop = 0 })
+  const jump = panel.locator('.jump button')
+  await jump.waitFor()
+  const anchor = await panel.locator('article').first().elementHandle()
+  const before = await anchor.boundingBox()
+  await press(earlier)
+  await earlier.waitFor({ state: 'hidden' })
+  assert(Math.abs((await anchor.boundingBox()).y - before.y) < 2)
+  await send('上翻时续聊', '副本')
+  await jump.getByText('2 条新消息').waitFor()
+  await press(jump)
+  await jump.waitFor({ state: 'hidden' })
+  await turns(7, 14)
+  await edit('已修改')
+  await press(rewind)
+  await dialog.getByText(/共 5 轮/).waitFor()
+  await press(dialog.getByText('取消'))
+}
+
+async function checkDiff(pre) {
+  await pre.locator('.accent').filter({ hasText: '@@ -1 +1 @@' }).waitFor()
+  await pre.locator('.danger').filter({ hasText: '-旧内容' }).waitFor()
+  await pre.locator('.success').filter({ hasText: '+新内容' }).waitFor()
+  assert((await pre.textContent()).includes('@@ -1 +1 @@\n-旧内容\n+新内容'))
 }
 
 if (require.main === module) codex()

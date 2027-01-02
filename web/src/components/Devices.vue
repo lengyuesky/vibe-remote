@@ -4,6 +4,7 @@ import { Check, ChevronDown, ChevronRight, Copy, Globe, Laptop, Pencil, Plus, Re
 import { approve, refresh, rename, revoke, state } from '../bridge'
 import { hosts, pendingHosts, requests } from '../catalog'
 import { show, view } from '../bench'
+import { confirmDialog, promptDialog } from '../dialog'
 import { alertUser, copyText, date, report } from '../ui'
 import HostInfo from './HostInfo.vue'
 import DeviceTopology from './DeviceTopology.vue'
@@ -58,12 +59,21 @@ async function run(action: () => Promise<void>) {
   catch (err) { report(err) }
   finally { busy.value = false }
 }
-function edit(id: string, current: string) {
-  const name = prompt('设备名称', current)?.trim()
+async function edit(id: string, current: string) {
+  const name = (await promptDialog('重命名设备', {
+    label: '设备名称', initialValue: current, confirmText: '保存',
+    validate(value) {
+      const text = value.trim()
+      if (!text) return '请输入设备名称'
+      if (/\p{Cc}/u.test(text)) return '设备名称不能包含控制字符'
+      if (new TextEncoder().encode(text).length > 200) return '设备名称不能超过 200 字节'
+    },
+  }))?.trim()
   if (name && name !== current) run(() => rename(id, name))
 }
-function remove(id: string, name: string) {
-  if (confirm('撤销“' + name + '”的访问权限并断开连接？')) run(() => revoke(id))
+async function remove(id: string, name: string) {
+  if (await confirmDialog('撤销“' + name + '”的访问权限并断开连接？',
+    { title: '撤销设备访问权限', confirmText: '撤销', danger: true })) run(() => revoke(id))
 }
 function confirmBrowser(id: string) {
   const browser = state.browsers.find(b => b.id === id)
@@ -96,7 +106,7 @@ function confirmBrowser(id: string) {
           <p id="edit-grant" class="small muted">{{ b.status === 'pending' ? '与新浏览器显示的指纹核对一致后，选择允许访问的主机。' : '保存后该浏览器会重新连接，只能访问选中的主机。' }}</p>
           <code class="accent">{{ b.fingerprint }}</code>
           <div>
-            <label v-for="h in hosts" :key="h.id" :id="'device-' + h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
+            <label v-for="h in hosts" :key="h.id" class="check"><input type="checkbox" v-model="selected" :value="h.id" />{{ h.name }}</label>
             <span v-if="!hosts.length" class="muted">请先添加一台主机。</span>
           </div>
           <p class="small muted" v-if="editing && !b.expires && !permanent">现有长期授权仍然有效。重新授权时需设置有效期。</p>

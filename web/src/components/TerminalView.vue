@@ -9,6 +9,7 @@ import { online } from '../catalog'
 import type { Session } from '../groups'
 import { validTerminalFamily } from '../toolPreferences'
 import { controls, copyText, mobile, prefs, report, theme, touch } from '../ui'
+import Modal from './Modal.vue'
 
 const props = defineProps<{
   hostId: string; session: Session; content: string; offset: number; reset: number; active: boolean; loaded: boolean
@@ -29,8 +30,15 @@ const options = computed(() => ({
 }))
 const keys = [
   { key: 'Esc', data: '\x1b' }, { key: 'Tab', data: '\t' }, { key: 'Ctrl C', data: '\x03' },
-  { key: '↑', data: '\x1b[A' }, { key: '↓', data: '\x1b[B' }, { key: '←', data: '\x1b[D' }, { key: '→', data: '\x1b[C' },
+  { key: 'Ctrl D', data: '\x04' }, { key: 'Ctrl L', data: '\x0c' },
+  { key: '/', data: '/' }, { key: 'Enter', data: '\r' },
+  { key: '↑', data: '\x1b[A', repeat: true }, { key: '↓', data: '\x1b[B', repeat: true },
+  { key: '←', data: '\x1b[D', repeat: true }, { key: '→', data: '\x1b[C', repeat: true },
 ]
+const ctrl = ref(false)
+const pendingPaste = ref('')
+let repeatTimer = 0
+let repeated = false
 const fitAddon = new FitAddon()
 let term: Terminal | undefined
 let resizeTimer: number
@@ -47,12 +55,50 @@ function toggleKeyboard() {
 }
 
 function checkPaste(event: ClipboardEvent) {
+  ctrl.value = false
   if (!prefs.terminalPaste || !canWrite.value) return
   const text = event.clipboardData?.getData('text/plain') || ''
-  if (/[\r\n]/.test(text) && !confirm('粘贴内容包含换行，可能立即执行命令。继续粘贴到终端？')) {
+  if (/[\r\n]/.test(text)) {
     event.preventDefault()
     event.stopPropagation()
+    stopRepeat()
+    pendingPaste.value = text
   }
+}
+function paste() {
+  const text = pendingPaste.value
+  pendingPaste.value = ''
+  if (text && canWrite.value && props.active) term?.paste(text)
+}
+
+function sendKey(data: string) {
+  if (ctrl.value) {
+    ctrl.value = false
+    if (/^[\x40-\x5fa-z]$/.test(data)) data = String.fromCharCode(data.charCodeAt(0) & 31)
+    else if (data === ' ') data = '\x00'
+    else if (data === '/') data = '\x1f'
+    else if (/^\x1b\[[A-D]$/.test(data)) data = '\x1b[1;5' + data.at(-1)
+  }
+  input(data)
+}
+function stopRepeat() {
+  clearTimeout(repeatTimer)
+}
+function hold(event: PointerEvent, key: typeof keys[number]) {
+  stopRepeat()
+  repeated = false
+  if (!key.repeat || event.pointerType !== 'touch' || !event.isPrimary) return
+  function repeat() {
+    if (!canWrite.value || !props.active || disposed) return
+    repeated = true
+    sendKey(key.data)
+    repeatTimer = window.setTimeout(repeat, 80)
+  }
+  repeatTimer = window.setTimeout(repeat, 380)
+}
+function tap(event: MouseEvent, data: string) {
+  if (!repeated || !event.detail) sendKey(data)
+  repeated = false
 }
 
 async function input(data: string) {
@@ -109,7 +155,9 @@ onMounted(() => {
   })
   term.loadAddon(fitAddon)
   term.open(container.value)
-  term.onData(input)
+  term.onData(sendKey)
+  window.addEventListener('blur', stopRepeat)
+  document.addEventListener('visibilitychange', stopRepeat)
   term.onSelectionChange(() => {
     if (prefs.terminalCopy && props.active && term?.hasSelection()) copyText(term.getSelection())
   })
@@ -124,7 +172,10 @@ watch([() => props.content, () => props.offset, () => props.reset], ([content, o
   if (id !== oldId || from < 0 || from > content.length) replay()
   else term.write(content.slice(from))
 })
-watch([canWrite, () => props.active], () => {
+watch([canWrite, () => props.active, () => props.session.epoch, touchKeys], () => {
+  stopRepeat()
+  ctrl.value = false
+  pendingPaste.value = ''
   if (!term) return
   term.options.disableStdin = !canWrite.value
   if (!canWrite.value) { lastSize = ''; buffered = '' }
@@ -139,6 +190,9 @@ watch(options, value => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  stopRepeat()
+  window.removeEventListener('blur', stopRepeat)
+  document.removeEventListener('visibilitychange', stopRepeat)
   clearTimeout(resizeTimer)
   observer.disconnect()
   term?.dispose()
@@ -151,9 +205,19 @@ onBeforeUnmount(() => {
     <!-- 保留终端焦点。阻止 pointerdown 会让 WebKit 跳过轻点后的 click。 -->
     <div class="terminal-keys" v-if="touchKeys && canWrite" role="group" aria-label="终端辅助键" @mousedown.prevent>
       <button class="icon" aria-label="终端键盘" title="显示或收起键盘" @click="toggleKeyboard"><Keyboard /></button>
-      <button v-for="key in keys" :key="key.key" @click="input(key.data)">{{ key.key }}</button>
+      <button :aria-pressed="ctrl" title="将 Ctrl 应用于下一次按键" @click="ctrl = !ctrl">Ctrl</button>
+      <button v-for="key in keys" :key="key.key" @pointerdown="hold($event, key)" @pointerup="stopRepeat"
+        @pointercancel="stopRepeat" @pointerleave="stopRepeat" @lostpointercapture="stopRepeat" @contextmenu.prevent
+        @click="tap($event, key.data)">{{ key.key }}</button>
     </div>
   </div>
+  <Modal v-if="pendingPaste" title="确认粘贴到终端" :width="420" @close="pendingPaste = ''">
+    <p>粘贴内容包含换行，可能立即执行命令。继续粘贴到终端？</p>
+    <template #actions>
+      <button class="btn" autofocus @click="pendingPaste = ''">取消</button>
+      <button class="btn primary" @click="paste">继续粘贴</button>
+    </template>
+  </Modal>
 </template>
 <style scoped>
 .terminal-area { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
@@ -162,6 +226,7 @@ html[data-touch] .terminal-container :deep(.xterm-helper-textarea) { font-size: 
 .terminal-keys { display: flex; flex: none; overflow-x: auto; overscroll-behavior-x: contain; background: var(--panel); gap: 3px; padding: 3px; }
 .terminal-keys button { flex: 1 0 auto; min-width: 44px; height: 44px; background: var(--hover); padding: 0 5px; white-space: nowrap; user-select: none; -webkit-touch-callout: none; }
 .terminal-keys button:active { background: var(--active); }
+.terminal-keys [aria-pressed=true] { background: var(--primary); color: var(--on-primary); }
 html[data-compact] .terminal-container { margin-block: 2px; }
 html[data-compact] .terminal-keys button { height: 36px; }
 </style>

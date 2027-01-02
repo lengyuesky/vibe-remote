@@ -74,13 +74,15 @@ function open(row: Row) {
 }
 
 async function context(event: MouseEvent, row: Entry) {
-  menu.value = { row, left: event.clientX, top: event.clientY }
+  menu.value = { row, left: 0, top: 0 }
   await nextTick()
   if (!menu.value || !popup.value) return
   if (!touch.value) {
     const rect = popup.value.getBoundingClientRect()
-    menu.value.left = Math.max(4, Math.min(innerWidth - rect.width - 6, event.clientX))
-    menu.value.top = Math.max(4, Math.min(innerHeight - rect.height - 6, event.clientY))
+    // Teleport 后由遮罩单独应用 zoom。先在视口坐标内限制边界，再换算为遮罩内的 CSS 坐标。
+    const zoom = Number(getComputedStyle(popup.value).getPropertyValue('--zoom')) || 1
+    menu.value.left = Math.max(4, Math.min(innerWidth - rect.width - 6, event.clientX)) / zoom
+    menu.value.top = Math.max(4, Math.min(innerHeight - rect.height - 6, event.clientY)) / zoom
   }
   popup.value.focus({ preventScroll: true })
 }
@@ -226,7 +228,8 @@ header strong { padding-right:5px; }
 .arrow { width:12px; display:flex; align-items:center; color:var(--muted); flex:none; }
 .arrow svg.lucide { width:12px; height:12px; }
 .backdrop { z-index:170; }
-.backdrop:not(.veil) { position:fixed; inset:0; }
+.backdrop:not(.veil) { position:fixed; inset:0; zoom:var(--zoom); }
+.backdrop:not(.veil) .menu { max-width:min(300px,calc(90vw / var(--zoom))); max-height:min(460px,calc(90dvh / var(--zoom))); }
 .backdrop .menu { max-width:min(300px,90vw); outline:none; }
 .backdrop.veil { grid-template-rows:minmax(0,1fr); align-items:center; }
 .veil .menu { position:static; width:100%; max-height:100%; overscroll-behavior:contain; }
